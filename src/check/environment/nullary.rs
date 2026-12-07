@@ -14,6 +14,7 @@ pub(crate) struct NullaryMetadata<'a> {
     pub family: NameId,
     pub recursor: NameId,
     pub k: bool,
+    pub elimination: EliminationPermissions,
     /// Derived by the checked constructor pass, never copied from export metadata.
     pub nonrecursive: bool,
     /// Derived term-telescope counts, supplied only after exact signature/RHS checks.
@@ -40,6 +41,7 @@ pub(crate) struct RecursorView<'a> {
 /// Borrowed committed family metadata; no additional retained field plan.
 pub(crate) struct InductiveView<'a> {
     pub nonrecursive: bool,
+    pub permissions: InductivePermissions,
     pub num_params: u32,
     pub num_indices: u32,
     pub constructors: &'a [NullaryRule],
@@ -68,8 +70,8 @@ pub(super) struct RecursorRecord {
     slot: u32,
     family: NameId,
     rules: Span,
-    k: bool,
     nonrecursive: bool,
+    permissions: InductivePermissions,
     num_params: u32,
     num_indices: u32,
     common_prefix: u32,
@@ -81,6 +83,75 @@ const _: () = assert!(size_of::<ConstructorRecord>() == 12);
 const _: () = assert!(size_of::<RecursorRecord>() == 36);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<NullaryRule>() == 12);
+
+/// Collected while validating the family result and recursor motive.
+/// Prop-only elimination still admits checked equations in format 3.1.0.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EliminationPermissions(u8);
+
+impl EliminationPermissions {
+    const LARGE: u8 = 1;
+    const IMPREDICATIVE: u8 = 2;
+
+    pub(crate) fn new(large: bool, impredicative: bool) -> Self {
+        Self((u8::from(large) * Self::LARGE) | (u8::from(impredicative) * Self::IMPREDICATIVE))
+    }
+
+    pub(crate) fn has_large_elim(self) -> bool {
+        self.0 & Self::LARGE != 0
+    }
+
+    pub(crate) fn is_impredicative(self) -> bool {
+        self.0 & Self::IMPREDICATIVE != 0
+    }
+}
+
+/// The publication boundary combines the checked elimination facts with the
+/// singleton, index and recursion premises. All permissions fit in one byte.
+#[derive(Clone, Copy)]
+pub(crate) struct InductivePermissions(u8);
+impl InductivePermissions {
+    const K: u8 = 4;
+    const ETA: u8 = 8;
+    const PROJECTIONS: u8 = 16;
+
+    pub(super) fn legacy(
+        elimination: EliminationPermissions,
+        k: bool,
+        nonrecursive: bool,
+        num_indices: u32,
+        constructors: &[NullaryRule],
+    ) -> Self {
+        let has_projections = constructors.len() == 1;
+        let has_eta = has_projections && nonrecursive && num_indices == 0;
+        Self(
+            elimination.0
+                | (u8::from(k) * Self::K)
+                | (u8::from(has_eta) * Self::ETA)
+                | (u8::from(has_projections) * Self::PROJECTIONS),
+        )
+    }
+
+    fn k(self) -> bool {
+        self.0 & Self::K != 0
+    }
+
+    pub(crate) fn has_eta(self) -> bool {
+        self.0 & Self::ETA != 0
+    }
+
+    pub(crate) fn has_projections(self) -> bool {
+        self.0 & Self::PROJECTIONS != 0
+    }
+}
+
+impl<'a> InductiveView<'a> {
+    pub(crate) fn projection_constructor(&self) -> Option<&'a NullaryRule> {
+        self.permissions
+            .has_projections()
+            .then(|| &self.constructors[0])
+    }
+}
 
 fn same_parameters(
     left: &[NameId],
@@ -313,8 +384,14 @@ impl Environment {
                 slot: (recursor_start + member) as u32,
                 family: m.family,
                 rules,
-                k: m.k,
                 nonrecursive: m.nonrecursive,
+                permissions: InductivePermissions::legacy(
+                    m.elimination,
+                    m.k,
+                    m.nonrecursive,
+                    m.num_indices,
+                    m.rules,
+                ),
                 num_params: m.num_params,
                 num_indices: m.num_indices,
                 common_prefix,
@@ -382,6 +459,7 @@ impl Environment {
         }
         Ok(Some(InductiveView {
             nonrecursive: record.nonrecursive,
+            permissions: record.permissions,
             num_params: record.num_params,
             num_indices: record.num_indices,
             constructors: view(&self.rules, record.rules)?,
@@ -411,7 +489,7 @@ impl Environment {
         let record = &self.recursors[index];
         Ok(Some(RecursorView {
             family: record.family,
-            k: record.k,
+            k: record.permissions.k(),
             common_prefix: record.common_prefix,
             constructor_params: record.constructor_params,
             num_indices: record.num_indices,

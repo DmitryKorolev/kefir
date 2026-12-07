@@ -4,6 +4,29 @@ use super::*;
 
 mod keys;
 
+// A complete sequence of original lambda frames with no local definitions
+// determines the original application in this attempt's parameter environment.
+fn original_body_matches(
+    exprs: &Expressions,
+    levels: &Levels,
+    b: &mut Budget,
+    mut root: ExprId,
+    target: ExprId,
+    frames: &[[u32; 2]],
+) -> R<bool> {
+    for &frame in frames {
+        let node = exprs.get(root, b)?;
+        let ExprKind::Lambda(_, domain, tail, _) = node.kind(exprs, levels, b)? else {
+            return Ok(false);
+        };
+        if frame != [domain.slot(), NONE] {
+            return Ok(false);
+        }
+        root = tail;
+    }
+    Ok(root == target)
+}
+
 impl<'e, 'w> Kernel<'e, 'w> {
     pub(super) fn sort_of(&mut self, ty: u32) -> R<LevelId> {
         let w = self.whnf(ty)?;
@@ -105,18 +128,85 @@ impl<'e, 'w> Kernel<'e, 'w> {
             {
                 return self.infer(e, env, 0, false);
             }
+            if let Some((root, target)) = self.equation_body
+                && target == e
+                && scope_ok()
+                && original_body_matches(self.exprs, self.levels, self.b, root, target, frames)?
+            {
+                return self.infer(e, env, 0, false);
+            }
+            if let Some((mut ty, carrier)) = self.equation_carrier
+                && e == carrier
+                && scope_ok()
+            {
+                self.b.charge_work(1 + frames.len() as u64)?;
+                let mut matched = 0;
+                for &frame in frames {
+                    let n = self.exprs.get(ty, self.b)?;
+                    let ExprKind::Pi(_, domain, body, _) =
+                        n.kind(self.exprs, self.levels, self.b)?
+                    else {
+                        break;
+                    };
+                    if frame != [domain.slot(), NONE] {
+                        break;
+                    }
+                    ty = body;
+                    matched += 1;
+                }
+                if matched == frames.len() && ty == carrier {
+                    return self.infer(e, env, 0, false);
+                }
+            }
             let depth = frames.len();
             let start = self.steps;
             let ty = self.infer_miss_body(e, env, li, true, node, key)?;
-            if self.steps - start >= source_judgments::OPEN_MIN_WORK
+            let work = self.steps - start;
+            if let OriginalBodyProbe::Seeking { root, subject } = self.body_probe
+                && subject == e
+                && (source_judgments::MIN_WORK..source_judgments::OPEN_MIN_WORK).contains(&work)
+                && !node.has_free()
+                && (e.slot() as usize) < self.expression_end
+                && self.markers == 0
+                && self.source_judgments.is_some()
+                && let Some(frames) = self.lexical.active(env, self.binders.len())
+                && node.loose_range() as usize <= frames.len()
+            {
+                self.b.charge_work(1 + frames.len() as u64)?;
+                if original_body_matches(self.exprs, self.levels, self.b, root, e, frames)? {
+                    self.body_probe = OriginalBodyProbe::Confirmed;
+                }
+            }
+            if work >= source_judgments::OPEN_MIN_WORK
                 && !node.has_free()
                 && (e.slot() as usize) < self.expression_end
                 && self.markers == 0
                 && node.loose_range() as usize <= depth
                 && let Some(frames) = self.lexical.active(env, self.binders.len())
-                && let Some(rows) = self.source_judgments.as_mut()
+                && self.source_judgments.is_some()
             {
-                rows.open.stage(e.slot(), frames, self.params, self.b)?;
+                if self.steps - start >= source_judgments::EXPENSIVE
+                    && self
+                        .source_judgments
+                        .as_ref()
+                        .is_some_and(|s| s.open.can_stage_overflow())
+                {
+                    let mut original = [[0; 2]; source_judgments::DEPTH];
+                    original[..depth].copy_from_slice(frames);
+                    let frames = &original[..depth];
+                    let dependencies = self.lexical_dependencies(e, frames)?;
+                    if let Some(rows) = self.source_judgments.as_mut() {
+                        rows.open.stage_with_dependencies(
+                            e.slot(),
+                            frames,
+                            self.params,
+                            Some(dependencies),
+                            self.b,
+                        )?;
+                    }
+                } else if let Some(rows) = self.source_judgments.as_mut() {
+                    rows.open.stage(e.slot(), frames, self.params, self.b)?;
+                }
             }
             return Ok(ty);
         }
@@ -145,6 +235,39 @@ impl<'e, 'w> Kernel<'e, 'w> {
             rows.stage(e.slot(), params, self.b)?;
         }
         Ok(t)
+    }
+
+    /// This mask is used only for transporting completed well-typedness.
+    /// A frame at de Bruijn index i was introduced under the preceding
+    /// frames, so index j in its syntax is index i+1+j in the whole chain.
+    pub(super) fn lexical_dependencies(&mut self, e: ExprId, frames: &[[u32; 2]]) -> R<u16> {
+        let depth = frames.len();
+        let mut mask = self.receipt_support(e)?;
+        for (i, frame) in frames.iter().rev().enumerate() {
+            if mask >> depth != 0 {
+                return Ok(u16::MAX);
+            }
+            if mask & (1 << i) != 0 {
+                for &slot in frame {
+                    if slot != NONE {
+                        let id = self.exprs.resolve_slot(slot, self.b)?;
+                        let deps = self.receipt_support(id)?;
+                        if deps >> (depth - i - 1) != 0 {
+                            return Ok(u16::MAX);
+                        }
+                        mask |= deps << (i + 1);
+                    }
+                }
+            }
+        }
+        Ok(mask as u16)
+    }
+
+    // The immutable syntax store already computed this conservative mask.
+    // Missing metadata selects every frame without another traversal.
+    fn receipt_support(&mut self, e: ExprId) -> R<u64> {
+        let row = self.exprs.get(e, self.b)?;
+        Ok(row.plain_binding_mask().map(u64::from).unwrap_or(u64::MAX))
     }
 
     #[inline(always)]
@@ -578,7 +701,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         };
         // Lean types a projection of any one-constructor family without
         // indices, recursive or not; only eta-like rules need `structure_like`.
-        if ind.ctors.len() != 1 || ind.nidx != 0 || idx >= ind.ctors[0].num_fields {
+        if !ind.permissions.has_projections() || ind.nidx != 0 || idx >= ind.ctors[0].num_fields {
             return no();
         }
         // A structure whose sort does not reduce to a Sort is left to the
@@ -671,6 +794,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     let r = self.instantiate(w, x).and_then(|cod| {
                         let env2 = self.env_push(env, x, dv)?;
                         let scope = self.enter_lexical(env, env2, d, None, (e, node), true);
+                        if let OriginalBodyProbe::Seeking { subject, .. } = &mut self.body_probe
+                            && *subject == e
+                        {
+                            *subject = body;
+                        }
                         let result = self.check_expr(body, cod, env2);
                         self.lexical.cursor = scope;
                         result

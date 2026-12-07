@@ -107,16 +107,16 @@ impl Caches {
     fn retire(self, work: &mut Working<'_>) -> Result<(), Stop> {
         let failure = machine::select_failure([
             self.templates
-                .retire(&mut work.caches, work.budget)
+                .retire(&mut work.session.caches, work.budget)
                 .err()
                 .map(Stop::Resource),
             self.heads.retire(work).err().map(Stop::Resource),
             self.plans
-                .retire(&mut work.caches, work.budget)
+                .retire(&mut work.session.caches, work.budget)
                 .err()
                 .map(Stop::Resource),
             self.universes
-                .retire(&mut work.caches, work.budget)
+                .retire(&mut work.session.caches, work.budget)
                 .err()
                 .map(Stop::Resource),
         ]);

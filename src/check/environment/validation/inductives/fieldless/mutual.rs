@@ -308,7 +308,7 @@ impl State {
             formation,
         };
         let mut valid = true;
-        let mut positive = LevelPositive::NotProven;
+        let mut elimination = EliminationPermissions::default();
         let negative = decoder
             .declaration_session(budget, |work| {
                 families::with_set(
@@ -348,10 +348,13 @@ impl State {
                     work.with_pre_staging_sorts(|work| {
                         s.family(work, request, scope(None, parameters), &self.environment)
                     })?;
-                    positive = work
+                    let result = work
                         .levels
-                        .get(s.result.ok_or(ResourceError::Invariant)?, work.budget)?
-                        .positive();
+                        .get(s.result.ok_or(ResourceError::Invariant)?, work.budget)?;
+                    elimination = EliminationPermissions::new(
+                        result.positive() == LevelPositive::Proven,
+                        result.zero() == LevelZero::Zero,
+                    );
                     for (member, family) in request.types.iter().enumerate() {
                         let count = s.family_indices(member)?;
                         plan.indices[member] = count;
@@ -373,7 +376,7 @@ impl State {
         // Direction of use: Proven selects the recursor
         // universe shape; NotProven contributes nothing and selects the plain
         // shape below without a negative conclusion.
-        let universe = if positive == LevelPositive::Proven {
+        let universe = if elimination.has_large_elim() {
             if rec_parameters.len() != parameters.len() + 1
                 || !parameters_equal(decoder.syntax().0, &rec_parameters[1..], parameters, budget)
                     .map_err(resource)?
@@ -600,6 +603,7 @@ impl State {
                     family: family.name,
                     recursor: request.recursors[plan.recursors[member] as usize].name,
                     k: false,
+                    elimination,
                     nonrecursive: !recursive,
                     num_params: first.num_params,
                     num_indices: plan.indices[member],

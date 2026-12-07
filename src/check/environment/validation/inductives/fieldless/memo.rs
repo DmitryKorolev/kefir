@@ -1,6 +1,6 @@
-//! Own-source open-addressing mechanics, specialized to completed raw absence.
-//! One immutable raw family query; exact node/depth keys and fixed family/parameter
-//! scope. Only postorder completed successes enter; no equality closure.
+//! Charged exact membership for (syntax slot, scope). Each owning walk fixes
+//! the meaning of membership and retires the table with that walk. The raw
+//! absence checker inserts only completed matches.
 use super::*;
 use std::hash::{Hash, Hasher};
 #[cfg(target_pointer_width = "64")]

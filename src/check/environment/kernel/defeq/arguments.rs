@@ -183,10 +183,21 @@ impl<'e, 'w> Kernel<'e, 'w> {
         // route before any earlier, possibly expensive, pair is compared.
         // `false` here is not a conclusion: argument-first comparison then
         // unfolds, and anywhere else the attempt may only be abandoned.
+        let mut constant_type = None;
         let (mut fty, mut at) = (NONE, 0usize);
         for i in 0..xs.len() {
-            if (i >= 64 || (skip >> i) & 1 == 0) && self.visibly_distinct(xs[i], ys[i])? {
-                match self.arg_is_proof(&mut fty, &mut at, head, xs, i) {
+            if xs[i] != ys[i]
+                && (i >= 64 || (skip >> i) & 1 == 0)
+                && self.visibly_distinct(xs[i], ys[i])?
+            {
+                match self.arg_is_proof_with_type(
+                    &mut fty,
+                    &mut at,
+                    head,
+                    xs,
+                    i,
+                    &mut constant_type,
+                ) {
                     Ok(Some(false) | None) => return Ok(None),
                     Ok(Some(true)) | Err(KErr::Unsupported) => {}
                     Err(e) => return Err(e),
@@ -206,7 +217,14 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             let mut not_proof = false;
             if typed {
-                match self.arg_is_proof(&mut fty, &mut at, head, xs, i) {
+                match self.arg_is_proof_with_type(
+                    &mut fty,
+                    &mut at,
+                    head,
+                    xs,
+                    i,
+                    &mut constant_type,
+                ) {
                     Ok(Some(true)) => continue,
                     Ok(Some(false)) => not_proof = true,
                     Ok(None) => {}
@@ -233,10 +251,31 @@ impl<'e, 'w> Kernel<'e, 'w> {
         xs: &[u32],
         i: usize,
     ) -> R<Option<bool>> {
+        self.arg_is_proof_with_type(fty, at, head, xs, i, &mut None)
+    }
+    // One same_args call owns constant_type. Both passes compare the same head
+    // and universe instance in one live graph. A successful const_type lookup
+    // installs its result before it returns; subsequent hits cost no budget.
+    fn arg_is_proof_with_type(
+        &mut self,
+        fty: &mut u32,
+        at: &mut usize,
+        head: Result<u32, (u32, u32)>,
+        xs: &[u32],
+        i: usize,
+        constant_type: &mut Option<u32>,
+    ) -> R<Option<bool>> {
         let original = if i < 8 || *fty == NONE {
             Some(match head {
                 Ok(id) => self.locals[id as usize],
-                Err((ci, li)) => self.const_type(ci, li)?,
+                Err((ci, li)) => match *constant_type {
+                    Some(ty) => ty,
+                    None => {
+                        let ty = self.const_type(ci, li)?;
+                        *constant_type = Some(ty);
+                        ty
+                    }
+                },
             })
         } else {
             None

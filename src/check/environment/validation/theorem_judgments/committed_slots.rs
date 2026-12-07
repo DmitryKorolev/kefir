@@ -4,8 +4,9 @@
 use super::{Budget, Kind, MODERATE_ADMISSION, RequestKey, ResourceError, Safety};
 use crate::check::environment::{Environment, StoredKind, view};
 
-const WAYS: usize = 4;
-const WORDS: usize = 1 << 16;
+const WAYS: usize = 8;
+const INITIAL_WORDS: usize = 1 << 16;
+const LARGE_WORDS: usize = 1 << 19;
 
 #[derive(Default)]
 pub(super) struct CommittedSlots {
@@ -19,11 +20,15 @@ impl CommittedSlots {
         !self.poisoned && self.pending.is_none()
     }
 
-    fn start(key: RequestKey<'_>) -> usize {
-        let mut hash = key.value ^ key.ty.wrapping_mul(0x9e37_79b9);
+    fn start(key: RequestKey<'_>, words: usize) -> usize {
+        Self::bucket(key.ty, key.value, words)
+    }
+
+    fn bucket(ty: u32, value: u32, words: usize) -> usize {
+        let mut hash = value ^ ty.wrapping_mul(0x9e37_79b9);
         hash ^= hash >> 16;
         hash = hash.wrapping_mul(0x85eb_ca6b);
-        ((hash ^ (hash >> 13)) as usize & (WORDS / WAYS - 1)) * WAYS
+        ((hash ^ (hash >> 13)) as usize & (words / WAYS - 1)) * WAYS
     }
 
     pub(super) fn lookup(
@@ -48,7 +53,7 @@ impl CommittedSlots {
     }
 
     fn lookup_work(key: RequestKey<'_>) -> Result<u64, ResourceError> {
-        // Bound all four full slice comparisons before inspecting the bucket.
+        // Bound every full slice comparison before inspecting the bucket.
         let names =
             u64::try_from(key.parameters.len().max(4)).map_err(|_| ResourceError::Counter)?;
         names
@@ -92,7 +97,7 @@ impl CommittedSlots {
         key: RequestKey<'_>,
         environment: &Environment,
     ) -> Result<Option<(usize, usize)>, ResourceError> {
-        let start = Self::start(key);
+        let start = Self::start(key, self.words.len());
         let set = self
             .words
             .get(start..start + WAYS)
@@ -136,17 +141,51 @@ impl CommittedSlots {
         Ok(None)
     }
 
+    fn relocate(&mut self, environment: &Environment) -> Result<(), ResourceError> {
+        let committed = environment
+            .entries
+            .get(..environment.len())
+            .ok_or(ResourceError::Invariant)?;
+        for old in (0..INITIAL_WORDS).step_by(WAYS) {
+            let mut previous = [0; WAYS];
+            previous.copy_from_slice(&self.words[old..old + WAYS]);
+            self.words[old..old + WAYS].fill(0);
+            let mut occupied = [0; LARGE_WORDS / INITIAL_WORDS];
+            for word in previous {
+                if word == 0 {
+                    break;
+                }
+                let slot = ((word >> 1) as usize)
+                    .checked_sub(1)
+                    .ok_or(ResourceError::Invariant)?;
+                let entry = committed.get(slot).ok_or(ResourceError::Invariant)?;
+                let value = entry.value.ok_or(ResourceError::Invariant)?;
+                let new = Self::bucket(entry.type_slot, value.slot(), LARGE_WORDS);
+                // Enlarging the mask preserves the old low bits. Each old
+                // set owns these destinations exclusively, including itself.
+                if new % INITIAL_WORDS != old {
+                    return Err(ResourceError::Invariant);
+                }
+                let count = &mut occupied[new / INITIAL_WORDS];
+                self.words[new + *count] = word;
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare(
         &mut self,
         key: Option<RequestKey<'_>>,
         work: u64,
-        slot: usize,
+        environment: &Environment,
         budget: &mut Budget,
     ) -> Result<(), ResourceError> {
         if self.poisoned || self.pending.is_some() {
             return Err(ResourceError::Invariant);
         }
         let Some(key) = key else { return Ok(()) };
+        let slot = environment.len();
         let Some(address) = u32::try_from(slot)
             .ok()
             .and_then(|n| n.checked_add(1))
@@ -163,12 +202,28 @@ impl CommittedSlots {
             {
                 return Ok(());
             }
-            budget.charge_work(WORDS as u64)?;
-            budget.grow_vec(&mut self.words, WORDS)?;
-            self.words.resize(WORDS, 0);
+        }
+        let words = if slot < INITIAL_WORDS {
+            INITIAL_WORDS
+        } else {
+            LARGE_WORDS
+        };
+        if self.words.len() < words {
+            let relocating = self.words.len() == INITIAL_WORDS;
+            let relocation_work = if relocating { 5 * INITIAL_WORDS } else { 0 };
+            budget.charge_work((words - self.words.len() + relocation_work) as u64)?;
+            budget.grow_vec(&mut self.words, words)?;
+            self.words.resize(words, 0);
+            if relocating && let Err(error) = self.relocate(environment) {
+                self.poisoned = true;
+                return Err(error);
+            }
         }
         budget.charge_work(WAYS as u64)?;
-        self.pending = Some((Self::start(key), address | u32::from(key.policy)));
+        self.pending = Some((
+            Self::start(key, self.words.len()),
+            address | u32::from(key.policy),
+        ));
         Ok(())
     }
 
@@ -178,8 +233,12 @@ impl CommittedSlots {
             && installed
         {
             let set = &mut self.words[start..start + WAYS];
-            set.rotate_right(1);
-            set[0] = word;
+            // Slot zero holds the most recently confirmed producer. Seed an
+            // empty set with its first installation to keep all eight slots
+            // usable and the occupied prefix dense before the first hit.
+            let at = usize::from(set[0] != 0);
+            set[at..].rotate_right(1);
+            set[at] = word;
         }
     }
 

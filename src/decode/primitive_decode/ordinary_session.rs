@@ -67,6 +67,15 @@ impl Stop {
         })
     }
 
+    /// Full checking of a copied statement is a sufficient proposition probe.
+    /// Only the completed sort test directly answers the proposition query.
+    pub(crate) fn copied_proposition_failure(self) -> Self {
+        match self.completed_negative() {
+            Some(Negative::ExpectedProposition) | None => self,
+            Some(_) => Self::Unsupported,
+        }
+    }
+
     fn report(self) -> FailureReport {
         match self {
             Self::Resource(error)
@@ -242,6 +251,13 @@ impl Interrupted {
             .unwrap_or(SelectedSource::Synthesized)
     }
 }
+/// A fresh ordinary-session ledger borrowing the stream's reusable evaluator.
+/// One reference keeps Working within its existing stack-size bound.
+pub(crate) struct WorkSession<'a> {
+    pub(crate) lane: &'a mut crate::check::environment::kernel::Lane,
+    caches: SessionCacheBudget,
+}
+
 /// Internal checking work must not export generated handles through captured
 /// state, install generated roots, replace stores/ledger, or retain any context,
 /// memo or frame after returning. Original templates alone may outlive this
@@ -257,7 +273,7 @@ pub(crate) struct Working<'a> {
     pub budget: &'a mut Budget,
     original_expressions: usize,
     original_levels: usize,
-    caches: SessionCacheBudget,
+    pub(crate) session: &'a mut WorkSession<'a>,
     // Maximum charged work at the next ordinary dispatcher boundary. The
     // mandatory budget still admits and charges each complete operation.
     probe_deadline: u64,
@@ -444,7 +460,7 @@ impl Working<'_> {
                     self.levels,
                     self.names,
                     self.context,
-                    &mut self.caches,
+                    &mut self.session.caches,
                     self.budget,
                     work,
                 )
@@ -544,6 +560,10 @@ impl Decoder {
             owned_work: None,
             cleanup: None,
         })?;
+        let mut session = WorkSession {
+            lane: &mut self.lane,
+            caches: SessionCacheBudget::default(),
+        };
         let mut working = Working {
             names: &mut self.names,
             levels: &mut self.levels,
@@ -552,7 +572,7 @@ impl Decoder {
             budget,
             original_expressions: expression_end,
             original_levels: level_end,
-            caches: SessionCacheBudget::default(),
+            session: &mut session,
             probe_deadline: u64::MAX,
             value_force_calls: 0,
             pre_staging_sorts: false,

@@ -292,6 +292,7 @@ impl Working<'_> {
                 self.expressions,
                 self.levels,
                 self.budget,
+                self.session.lane,
             )
             .map_err(Stop::Inference)
         })();
@@ -340,6 +341,7 @@ impl Working<'_> {
                 self.expressions,
                 self.levels,
                 self.budget,
+                self.session.lane,
             )
             .map_err(Stop::Inference)
         })();

@@ -4,7 +4,7 @@ use super::*;
 mod application;
 mod memo;
 mod telescope;
-use crate::check::environment::normalization::Head;
+use crate::check::environment::normalization::{Head, Mode};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Demand {
@@ -172,14 +172,17 @@ impl Machine {
                     if pending.is_some() {
                         return Err(ResourceError::Invariant.into());
                     }
-                    let mut kind = work.expressions.get(root.expression, work.budget)?.kind(
-                        work.expressions,
-                        work.levels,
-                        work.budget,
-                    )?;
+                    let node = work.expressions.get(root.expression, work.budget)?;
+                    let mut kind = node.kind(work.expressions, work.levels, work.budget)?;
                     if !self.observation
                         && scope.formation.is_none()
-                        && scope.mode == crate::check::environment::normalization::Mode::Safe
+                        // In unsafe checking only closed Pi syntax uses the
+                        // memo. In this fixed scope the key has no local
+                        // dependencies, and a hit replays the required height.
+                        && (scope.mode == Mode::Safe
+                            || (matches!(kind, ExprKind::Pi(..))
+                                && node.loose_range() == 0
+                                && !node.has_free()))
                         && matches!(
                             kind,
                             ExprKind::App(..)
@@ -390,6 +393,11 @@ impl Machine {
                     )?;
                     let (pi, name, domain, body, annotation) =
                         work.binder_fields(root.expression)?;
+                    let repeated =
+                        pi && scope.formation.is_some() && !self.observation && domain == body && {
+                            let child = work.expressions.get(domain, work.budget)?;
+                            child.loose_range() == 0 && !child.has_free()
+                        };
                     let domain = work.materialize_view(root.child(domain), environments)?;
                     let local = work.context.enter_checked(
                         // Certificate authority: the machine's completed
@@ -404,6 +412,26 @@ impl Machine {
                         work.names,
                         work.budget,
                     )?;
+                    if repeated {
+                        // The second premise has the same closed syntax, phase
+                        // and incoming path. Weakening leaves its checked Sort
+                        // unchanged. Keep the ordinary context entry and exit.
+                        let level = work.levels.with_helpers(work.names, work.budget, |h| {
+                            h.imax(domain_level, domain_level)
+                        })?;
+                        let ty = work.expressions.append(
+                            ExprKind::Sort(level),
+                            work.levels,
+                            work.names,
+                            work.budget,
+                        )?;
+                        work.context.leave(local, work.budget)?;
+                        *pending = Some(Inferred {
+                            ty,
+                            path: domain_path,
+                        });
+                        continue;
+                    }
                     let opened = work.open_view(body, root.environment, local, environments)?;
                     push(
                         frames,

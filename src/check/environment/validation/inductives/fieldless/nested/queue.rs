@@ -15,6 +15,34 @@ mod restored;
 mod rewrite;
 mod validation;
 
+/// One walk and immutable syntax store. The caller supplies the changing
+/// part of the scope (family frontier or binder depth). Small walks avoid
+/// allocating a table. No entry is a semantic judgment.
+#[derive(Default)]
+struct WalkMemo {
+    calls: u8,
+    slots: super::super::memo::Memo,
+}
+impl WalkMemo {
+    fn contains(
+        &mut self,
+        root: ExprId,
+        scope: u32,
+        b: &mut Budget,
+    ) -> Result<bool, ResourceError> {
+        if self.calls < 64 {
+            self.calls += 1;
+            return Ok(false);
+        }
+        self.slots.contains(root, scope, b)
+    }
+    fn remember(&mut self, root: ExprId, scope: u32, b: &mut Budget) -> Result<(), ResourceError> {
+        if self.calls >= 64 {
+            self.slots.insert(root, scope, b)?;
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Copy)]
 struct Family {
     prior: NameId,
@@ -231,10 +259,20 @@ impl Queue {
         ends: (usize, usize),
     ) -> Result<(), Stop> {
         let mut stack = Vec::new();
+        let mut seen = WalkMemo::default();
         let result = (|| {
             push_frame(&mut stack, root, work.budget)?;
             while let Some(root) = pop_frame(&mut stack, work.budget)? {
                 work.budget.charge_work(1)?;
+                let frontier =
+                    u32::try_from(self.families.len()).map_err(|_| ResourceError::Counter)?;
+                if seen.contains(root, frontier, work.budget)? {
+                    continue;
+                }
+                // All source edges point to earlier nodes. DFS therefore
+                // finishes this subtree before another occurrence can hit.
+                seen.remember(root, frontier, work.budget)?;
+
                 if self.register(root, request, parameters, work, env, before, ends)? {
                     // Discovery follows the replacement boundary: the complete
                     // application would be replaced once, without revisiting its
@@ -249,7 +287,10 @@ impl Queue {
             }
             Ok(())
         })();
-        release_stack(stack, work.budget)?;
+        let stack_cleanup = release_stack(stack, work.budget);
+        let memo_cleanup = seen.slots.retire(work.budget);
+        stack_cleanup?;
+        memo_cleanup?;
         result
     }
     fn occurs(
@@ -259,10 +300,19 @@ impl Queue {
         work: &mut Working<'_>,
     ) -> Result<bool, Stop> {
         let mut stack = Vec::new();
+        let mut seen = WalkMemo::default();
         let result = (|| {
             push_frame(&mut stack, root, work.budget)?;
             while let Some(root) = pop_frame(&mut stack, work.budget)? {
                 work.budget.charge_work(1)?;
+                let frontier = 0;
+                if seen.contains(root, frontier, work.budget)? {
+                    continue;
+                }
+                // All source edges point to earlier nodes. DFS therefore
+                // finishes this subtree before another occurrence can hit.
+                seen.remember(root, frontier, work.budget)?;
+
                 if let ExprKind::Constant(name, _) = work.expressions.get(root, work.budget)?.kind(
                     work.expressions,
                     work.levels,
@@ -285,7 +335,10 @@ impl Queue {
             }
             Ok(false)
         })();
-        release_stack(stack, work.budget)?;
+        let stack_cleanup = release_stack(stack, work.budget);
+        let memo_cleanup = seen.slots.retire(work.budget);
+        stack_cleanup?;
+        memo_cleanup?;
         result
     }
     #[allow(clippy::too_many_arguments)]
@@ -452,10 +505,7 @@ impl Queue {
                 return Ok(Some(i));
             }
         }
-        let hash = work
-            .expressions
-            .get(root, work.budget)?
-            .syntax_fingerprint();
+        let hash = work.expressions.get(root, work.budget)?.alpha_fingerprint();
         for (i, key) in self.keys.iter().enumerate() {
             work.budget.charge_work(1)?;
             // Discovery owns both live roots. A fingerprint match alone cannot
@@ -471,10 +521,7 @@ impl Queue {
         Ok(None)
     }
     fn save(&mut self, root: ExprId, work: &mut Working<'_>) -> Result<u32, Stop> {
-        let hash = work
-            .expressions
-            .get(root, work.budget)?
-            .syntax_fingerprint();
+        let hash = work.expressions.get(root, work.budget)?.alpha_fingerprint();
         let index = u32::try_from(self.keys.len()).map_err(|_| ResourceError::Counter)?;
         push(&mut self.keys, Key { root, hash }, work.budget)?;
         Ok(index)
@@ -491,10 +538,15 @@ impl Queue {
     }
 }
 fn check_public_root(root: ExprId, work: &mut Working<'_>) -> Result<(), Stop> {
+    let mut seen = WalkMemo::default();
     let mut stack = Vec::new();
     let result = (|| {
         push_frame(&mut stack, root, work.budget)?;
         while let Some(root) = pop_frame(&mut stack, work.budget)? {
+            if seen.contains(root, 0, work.budget)? {
+                continue;
+            }
+            seen.remember(root, 0, work.budget)?;
             match work.expressions.get(root, work.budget)?.kind(
                 work.expressions,
                 work.levels,
@@ -511,7 +563,10 @@ fn check_public_root(root: ExprId, work: &mut Working<'_>) -> Result<(), Stop> {
         }
         Ok(())
     })();
-    release_stack(stack, work.budget)?;
+    let stack_cleanup = release_stack(stack, work.budget);
+    let memo_cleanup = seen.slots.retire(work.budget);
+    stack_cleanup?;
+    memo_cleanup?;
     result
 }
 fn application(
@@ -555,7 +610,7 @@ fn specialize(
     let TypeSource::Original(ty) = sig.ty else {
         return Err(ResourceError::Invariant.into());
     };
-    let mut ty = work.expressions.with_uncached_universe_substitution(
+    let mut ty = work.expressions.with_template_universe_substitution(
         work.levels,
         work.names,
         Instance {

@@ -1,0 +1,227 @@
+//! Native node array.
+//!
+//! One contiguous array addressed through a raw pointer, so a read is a bounds
+//! check and an index whichever memory holds it:
+//! - streaming mode allocates from the global allocator and grows like a `Vec`:
+//!   the same doubling, the same charges and one copy per growth;
+//! - renumbered mode uses one reservation of address space ([`Region`]) that
+//!   never moves. Its rows below `len` include export rows not yet decoded and
+//!   alignment gaps; they read as zero rows and no valid id names them.
+//!
+//! Charges follow the logical capacity a streaming vector would have, which in
+//! streaming mode is also the physical capacity. The logical length is the
+//! physical length minus `gap`: in renumbered mode, the rows below the
+//! generated base that are not yet decoded. `has_room` compares the physical
+//! length against `limit` (logical capacity plus gap), so an append costs the
+//! same comparison in both modes.
+use super::super::StoredExpression;
+#[cfg(target_os = "linux")]
+use super::region::Region;
+use crate::resource::{Budget, ResourceError};
+use std::alloc::{Layout, alloc, dealloc, realloc};
+use std::ptr::NonNull;
+
+pub(in crate::syntax::expressions) struct Nodes {
+    // Invariant: `ptr` addresses `cap` rows owned by this value (allocated from
+    // the global allocator with `layout(cap)` when `region` is None, or inside
+    // the region's reservation otherwise); rows `0..len` are initialized and
+    // `len <= cap`. A dangling `ptr` has `cap == 0`.
+    ptr: NonNull<StoredExpression>,
+    len: usize,
+    cap: usize,
+    /// Charged capacity: a streaming vector's capacity after the same requests.
+    logical: usize,
+    /// Physical length minus logical length (zero in streaming mode).
+    gap: usize,
+    /// `logical + gap`: the physical length admitted without growing.
+    limit: usize,
+    #[cfg(target_os = "linux")]
+    region: Option<Region>,
+}
+
+// SAFETY: `Nodes` exclusively owns its rows, like `Vec<StoredExpression>`; the
+// raw pointer is never shared outside a borrow of `self`.
+unsafe impl Send for Nodes {}
+// SAFETY: shared access only reads initialized rows.
+unsafe impl Sync for Nodes {}
+
+impl Default for Nodes {
+    fn default() -> Self {
+        Self {
+            ptr: NonNull::dangling(),
+            len: 0,
+            cap: 0,
+            logical: 0,
+            gap: 0,
+            limit: 0,
+            #[cfg(target_os = "linux")]
+            region: None,
+        }
+    }
+}
+
+fn layout(rows: usize) -> Result<Layout, ResourceError> {
+    Layout::array::<StoredExpression>(rows).map_err(|_| ResourceError::Allocation)
+}
+
+impl Nodes {
+    /// Renumbered mode: rows `0..len` of `region` are readable (zero until
+    /// written), and generated rows are pushed from `len`. None of them is
+    /// decoded yet, so the logical length is zero.
+    #[cfg(target_os = "linux")]
+    pub(in crate::syntax::expressions) fn in_region(region: Region, len: usize) -> Option<Self> {
+        let cap = region.rows();
+        if len > cap {
+            return None;
+        }
+        Some(Self {
+            ptr: region.base(),
+            len,
+            cap,
+            logical: 0,
+            gap: len,
+            limit: len,
+            region: Some(region),
+        })
+    }
+    #[cfg(target_os = "linux")]
+    pub(in crate::syntax::expressions) fn region_mut(&mut self) -> Option<&mut Region> {
+        self.region.as_mut()
+    }
+    #[cfg(target_os = "linux")]
+    pub(in crate::syntax::expressions) fn region(&self) -> Option<&Region> {
+        self.region.as_ref()
+    }
+    #[cfg(target_os = "linux")]
+    fn mapped(&self) -> bool {
+        self.region.is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn mapped(&self) -> bool {
+        false
+    }
+    #[inline(always)]
+    pub(in crate::syntax::expressions) fn len(&self) -> usize {
+        self.len
+    }
+    /// Physical length minus the logical length a streaming store would have.
+    #[inline(always)]
+    pub(in crate::syntax::expressions) fn gap(&self) -> usize {
+        self.gap
+    }
+    /// A renumbered export row below the physical length was written: the
+    /// logical length grows by one and the physical length does not.
+    #[inline(always)]
+    pub(in crate::syntax::expressions) fn exported(&mut self) {
+        self.gap -= 1;
+        self.limit -= 1;
+    }
+    #[inline(always)]
+    pub(in crate::syntax::expressions) fn get(&self, index: usize) -> Option<&StoredExpression> {
+        if index < self.len {
+            // SAFETY: index < len <= cap, and rows below len are initialized.
+            Some(unsafe { &*self.ptr.as_ptr().add(index) })
+        } else {
+            None
+        }
+    }
+    /// Append after `has_room`/`grow` admitted the logical length. Physical
+    /// room is checked here: a renumbered reservation is sized so that the
+    /// storage limit is reached first, and the heap array equals its logical
+    /// capacity, so this never fails in a correct caller.
+    #[inline(always)]
+    pub(in crate::syntax::expressions) fn push(&mut self, node: StoredExpression) {
+        assert!(self.len < self.cap, "node capacity reserved before push");
+        // SAFETY: len < cap; the row is within the owned allocation.
+        unsafe { self.ptr.as_ptr().add(self.len).write(node) };
+        self.len += 1;
+    }
+    pub(in crate::syntax::expressions) fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.len = len;
+        }
+    }
+    /// Physical growth for the heap array: exactly `rows` rows.
+    fn reallocate(&mut self, rows: usize) -> Result<(), ResourceError> {
+        if rows <= self.cap {
+            return Ok(());
+        }
+        let new = layout(rows)?;
+        if new.size() == 0 {
+            return Ok(());
+        }
+        let ptr = if self.cap == 0 {
+            // SAFETY: the layout has a nonzero size.
+            unsafe { alloc(new) }
+        } else {
+            // SAFETY: ptr was allocated with layout(cap) by this allocator and
+            // the new size is nonzero and fits isize (Layout::array checked it).
+            unsafe { realloc(self.ptr.as_ptr().cast(), layout(self.cap)?, new.size()) }
+        };
+        self.ptr = NonNull::new(ptr.cast()).ok_or(ResourceError::Allocation)?;
+        self.cap = rows;
+        Ok(())
+    }
+}
+
+impl Drop for Nodes {
+    fn drop(&mut self) {
+        if self.mapped() || self.cap == 0 {
+            return; // The region unmaps itself.
+        }
+        if let Ok(layout) = layout(self.cap) {
+            // SAFETY: ptr was allocated with this layout and is freed once.
+            unsafe { dealloc(self.ptr.as_ptr().cast(), layout) };
+        }
+    }
+}
+
+impl std::ops::Index<usize> for Nodes {
+    type Output = StoredExpression;
+    #[inline(always)]
+    fn index(&self, index: usize) -> &StoredExpression {
+        self.get(index).expect("node index in range")
+    }
+}
+
+impl std::ops::IndexMut<usize> for Nodes {
+    #[inline(always)]
+    fn index_mut(&mut self, index: usize) -> &mut StoredExpression {
+        assert!(index < self.len, "node index in range");
+        // SAFETY: index < len <= cap; `&mut self` makes the borrow exclusive.
+        unsafe { &mut *self.ptr.as_ptr().add(index) }
+    }
+}
+
+/// Whether a physical length of `required` rows fits without growing.
+#[inline(always)]
+pub(in crate::syntax::expressions) fn has_room(nodes: &Nodes, required: usize) -> bool {
+    required <= nodes.limit
+}
+
+/// Charge growth to a physical length of `required` rows as `Budget::grow_vec`
+/// would for a streaming vector of the corresponding logical length; the heap
+/// array reallocates to the new capacity, and a renumbered reservation needs
+/// no allocation.
+#[inline(never)]
+pub(in crate::syntax::expressions) fn grow(
+    budget: &mut Budget,
+    nodes: &mut Nodes,
+    required: usize,
+) -> Result<(), ResourceError> {
+    let mapped = nodes.mapped();
+    let logical_required = required
+        .checked_sub(nodes.gap)
+        .ok_or(ResourceError::Invariant)?;
+    let mut logical = nodes.logical;
+    budget.grow_logical::<StoredExpression>(&mut logical, logical_required, |capacity| {
+        if mapped {
+            Ok(())
+        } else {
+            nodes.reallocate(capacity)
+        }
+    })?;
+    nodes.logical = logical;
+    nodes.limit = logical + nodes.gap;
+    Ok(())
+}

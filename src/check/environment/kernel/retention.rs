@@ -192,9 +192,10 @@ pub(in crate::check::environment) struct Retention {
 pub(super) struct GraphRetention {
     slot: Vec<Snapshot>,
     published: bool,
+    checked_judgment: bool,
 }
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Retention>() == 128);
+const _: () = assert!(size_of::<Retention>() == 176);
 
 /// Evaluate every cleanup first. An internal failure dominates a resource
 /// decline, matching the existing attempt/session cleanup selection.
@@ -274,7 +275,16 @@ impl Retention {
         (&mut self.graph, &mut self.source)
     }
 
+    pub(super) fn record_checked_judgment(&mut self, checked: bool) {
+        self.graph.checked_judgment = checked;
+    }
+
+    pub(in crate::check::environment) fn take_checked_judgment(&mut self) -> bool {
+        std::mem::take(&mut self.graph.checked_judgment)
+    }
+
     pub(super) fn abandon_source_judgments(&mut self) {
+        self.graph.checked_judgment = false;
         self.source.abandon();
     }
 
@@ -404,7 +414,7 @@ impl GraphRetention {
         let views = std::mem::take(&mut k.consts);
         drop_vec(k, views)?;
         let failures = std::mem::take(&mut k.args_fail);
-        drop_lossy(k, failures)?;
+        drop_map(k, failures)?;
         let comparisons = std::mem::take(&mut k.level_eq);
         drop_map(k, comparisons)?;
         let syntax = std::mem::take(&mut k.syn_ok);
@@ -477,6 +487,7 @@ impl GraphRetention {
     }
 
     fn retire(&mut self, budget: &mut Budget) -> Result<(), ResourceError> {
+        self.checked_judgment = false;
         self.published = false;
         let mut slot = std::mem::take(&mut self.slot);
         let header = (slot.capacity() * crate::resource::charged::bytes::<Snapshot>()) as u64;

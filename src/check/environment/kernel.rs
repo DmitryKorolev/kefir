@@ -183,15 +183,6 @@ pub(crate) const CHECK_STACK: usize = crate::resource::wasm_layout::STACK_BYTES 
 /// Stack the kernel may use below its thread's base before an attempt ends:
 /// the reservation less a margin for the frames between checks.
 const STACK_BUDGET: usize = CHECK_STACK - (64 << 20);
-thread_local! {
-    /// Approximate base of the checking thread's stack (0 when unknown).
-    static STACK_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-/// Record the current frame as the checking thread's stack base.
-pub(crate) fn mark_stack_base() {
-    let probe = 0u8;
-    STACK_BASE.with(|c| c.set(std::ptr::addr_of!(probe) as usize));
-}
 /// Steps one value attempt may take. An abandoned attempt is paid in full
 /// before the ordinary route starts, so this bounds the work it can waste; it
 /// sits well above the largest completed attempt measured.
@@ -204,6 +195,8 @@ fn step_cap() -> u64 {
 const CHARGE_BLOCK: u64 = 4096;
 /// Step allowance for trying a shared head's arguments before unfolding it.
 const ARGS_BUDGET: u64 = 1 << 14;
+/// Maximum number of ordered scheduling facts in one declaration attempt.
+const MAX_FAILED_ARGUMENT_PROBES: usize = 1 << 17;
 /// Allowance for reducing a let-bound operand to a literal before `lazy_delta`
 /// folds it. A value that needs more is left to delta unfolding,
 /// as Lean leaves a let-bound free variable unfolded there.
@@ -470,12 +463,12 @@ struct Ind<'e> {
     nparams: u32,
     nidx: u32,
     nonrecursive: bool,
+    permissions: super::InductivePermissions,
     ctors: &'e [NullaryRule],
 }
 impl Ind<'_> {
-    /// Lean's structure-like families: one constructor, no indices, not
-    /// recursive. Only these get structure eta (in conversion and for iota)
-    /// and unit-like equality.
+    /// Shape premise for the conservative rigid-projection witness.
+    /// Eta reads the permission published with the family.
     fn structure_like(&self) -> bool {
         self.ctors.len() == 1 && self.nidx == 0 && self.nonrecursive
     }
@@ -575,11 +568,23 @@ struct Arena {
     val_index: Lossy<(u32, u32, u32, u32, u32), u32>,
     cell_index: Lossy<(u32, u32, u32), u32>,
     syn_ok: Lossy<(u32, u32, u32, u32, u32, u32), ()>,
-    args_fail: Lossy<(u32, u32), ()>,
+    args_fail: Map<(u32, u32), ()>,
     local_index: Map<(u32, u32), u32>,
 }
-thread_local! {
-    static ARENA: std::cell::RefCell<Option<Arena>> = const { std::cell::RefCell::new(None) };
+
+/// Owns reusable value-kernel capacity for one checking lane. Each attempt
+/// resets all table entries before use, including after a failed trial. No
+/// judgment or handle can be read from these buffers between attempts.
+/// The stack origin belongs to the stack on which this lane is checked.
+#[derive(Default)]
+pub(crate) struct Lane {
+    arena: Option<Arena>,
+    stack_base: usize,
+}
+impl Lane {
+    pub(crate) fn set_stack_base(&mut self, anchor: &u8) {
+        self.stack_base = std::ptr::from_ref(anchor) as usize;
+    }
 }
 
 /// Bounds belong to one attempt. Total scopes count every admission; argument
@@ -591,7 +596,15 @@ struct ProbeBounds {
     arguments: u64,
 }
 
+#[derive(Clone, Copy)]
+enum OriginalBodyProbe {
+    Inactive,
+    Seeking { root: ExprId, subject: ExprId },
+    Confirmed,
+}
+
 pub(crate) struct Kernel<'e, 'w> {
+    body_probe: OriginalBodyProbe,
     env: &'e Environment,
     names: &'w Names,
     exprs: &'w Expressions,
@@ -608,7 +621,7 @@ pub(crate) struct Kernel<'e, 'w> {
     expression_end: usize,
     level_end: usize,
     /// Source bound for universe substitution: original levels plus any
-    /// quotient-schema levels built before this attempt began.
+    /// quotient-schema or frozen auxiliary template levels present at query entry.
     subst_end: usize,
 
     vals: Vec<Val>,
@@ -644,6 +657,12 @@ pub(crate) struct Kernel<'e, 'w> {
     /// Exact: the inference cache is keyed by environment identity.
     env_index: NodeIndex,
     env_lossy: Lossy<EnvKey, u32>,
+    // Original lambda root and its exact application, valid only in this
+    // eligible attempt with the supplier's ordered universe parameters.
+    equation_body: Option<(ExprId, ExprId)>,
+    // Committed definition's original Pi root and terminal application. Valid
+    // only in this attempt after checking the issuer's kind, scope and formals.
+    equation_carrier: Option<(ExprId, ExprId)>,
     // Present only for the eligible positive declaration attempt.
     source_judgments: Option<&'w mut SourceJudgments>,
     /// Exact: DAG-shared subterms must be checked once (losing an entry can
@@ -680,7 +699,7 @@ pub(crate) struct Kernel<'e, 'w> {
     marker_vals: Map<u32, u32>,
     syn_ok: Lossy<(u32, u32, u32, u32, u32, u32), ()>,
     local_index: Map<(u32, u32), u32>,
-    args_fail: Lossy<(u32, u32), ()>,
+    args_fail: Map<(u32, u32), ()>,
     nat_type: u32,
     quot_types: Option<[ExprId; 4]>,
     wants_quot: bool,
@@ -746,16 +765,17 @@ pub(crate) struct Kernel<'e, 'w> {
 
 impl<'e, 'w> Kernel<'e, 'w> {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    fn new_in(
         env: &'e Environment,
         names: &'w Names,
         exprs: &'w Expressions,
         levels: &'w mut Levels,
         b: &'w mut Budget,
         scope: &Scope<'e>,
+        lane: &mut Lane,
     ) -> Self {
         let subst_end = levels.len();
-        let mut a = ARENA.with(|c| c.borrow_mut().take()).unwrap_or_default();
+        let mut a = lane.arena.take().unwrap_or_default();
         a.vals.clear();
         a.meta.clear();
         a.type_cache.directory.clear();
@@ -770,10 +790,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
             &mut a.val_index,
             &mut a.cell_index,
             &mut a.syn_ok,
-            &mut a.args_fail,
         ] {
             l.reset_table();
         }
+        a.args_fail.clear();
         a.memo.reset_table();
         a.env_index.clear();
         a.infer_cache.clear();
@@ -813,6 +833,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
             clo_index: a.clo_index,
             env_index: a.env_index,
             env_lossy: a.env_lossy,
+            body_probe: OriginalBodyProbe::Inactive,
+            equation_body: None,
+            equation_carrier: None,
             source_judgments: None,
             infer_cache: a.infer_cache,
             const_type: Map::default(),
@@ -843,7 +866,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             nat_ctors: None,
             scratch: Vec::new(),
             depth: 0,
-            stack_base: STACK_BASE.with(std::cell::Cell::get),
+            stack_base: lane.stack_base,
             steps: 0,
             charged: 0,
             reserved: 0,
@@ -958,6 +981,24 @@ impl<'e, 'w> Kernel<'e, 'w> {
     fn step(&mut self) -> R<()> {
         self.steps_by(1)
     }
+    /// The original loop contains only unit steps. Between two charge flushes
+    /// those steps only advance the counter. At any possible flush, local limit
+    /// or overflow, preserve the original ordering and partial progress.
+    #[inline]
+    fn precharge_congruence_spine(&mut self, count: u64) -> R<()> {
+        if let Some(end) = self.steps.checked_add(count)
+            && end <= self.limit
+            && end - self.charged < CHARGE_BLOCK
+        {
+            self.steps = end;
+            return Ok(());
+        }
+        for _ in 0..count {
+            self.step()?;
+        }
+        Ok(())
+    }
+
     /// One coarse admission for known traversal work. Lookups include their
     /// final entry read. The existing local allowance and global block flush
     /// count this work even on the cheap Bound-thunk path.
@@ -1007,9 +1048,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
     fn leave(&mut self) {
         self.depth -= 1;
     }
-    /// Return reusable capacity to the thread arena (contents are cleared on
-    /// the next attempt's start).
-    fn retire_arena(&mut self) {
+
+    /// Transfer reusable capacity to the lane. The next attempt clears it
+    /// before use.
+    fn retire_into(&mut self, arena: &mut Option<Arena>) {
         self.read_environments = Map::default();
         self.wide_read_environments = Map::default();
         // Attempt-local judgments are dead before value stores retire. Free
@@ -1019,7 +1061,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.large_read_nodes = Map::default();
         self.large_read_types = Map::default();
         // Keep only small stores between attempts: their capacity is not
-        // charged to later attempts, so it stays a fixed per-thread amount
+        // charged to later attempts, so it stays a fixed per-lane amount
         // (at most `RETAIN` bytes per store; 16 stores, two buffers per lossy
         // table, so under 8 MiB). Larger stores are freed now.
         fn vec<T: crate::resource::charged::Charged>(v: &mut Vec<T>) -> Vec<T> {
@@ -1052,7 +1094,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 Lossy::default()
             }
         }
-        let a = Arena {
+        *arena = None;
+        *arena = Some(Arena {
             vals: vec(&mut self.vals),
             meta: vec(&mut self.meta),
             type_cache: TypePages {
@@ -1078,10 +1121,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
             val_index: lossy(&mut self.val_index),
             cell_index: lossy(&mut self.cell_index),
             syn_ok: lossy(&mut self.syn_ok),
-            args_fail: lossy(&mut self.args_fail),
+            args_fail: map(&mut self.args_fail),
             local_index: map(&mut self.local_index),
-        };
-        ARENA.with(|c| *c.borrow_mut() = Some(a));
+        });
     }
 
     // ---------- values ----------
@@ -1104,6 +1146,7 @@ pub(super) fn check(
     levels: &mut Levels,
     budget: &mut Budget,
     retention: Option<&mut Retention>,
+    lane: &mut Lane,
 ) -> Result<bool, super::normalization::HeadError> {
     if !eligible(request, scope) {
         return Ok(false);
@@ -1117,6 +1160,7 @@ pub(super) fn check(
         levels,
         budget,
         retention,
+        lane,
     )?;
     Ok(checked)
 }
@@ -1131,6 +1175,7 @@ fn check_inner(
     levels: &mut Levels,
     budget: &mut Budget,
     retention: Option<&mut Retention>,
+    lane: &mut Lane,
 ) -> Result<bool, super::normalization::HeadError> {
     let (ok, wants_quot) = attempt(
         environment,
@@ -1142,6 +1187,7 @@ fn check_inner(
         budget,
         None,
         retention,
+        lane,
     )?;
     if ok || !wants_quot {
         return Ok(ok);
@@ -1195,6 +1241,7 @@ fn check_inner(
         budget,
         Some(types),
         None, // private quotient-schema retry never sees the ordinary cache
+        lane,
     );
     // Nothing built for the attempt survives it; the existing checker, if it
     // runs next, sees the session exactly as before.
@@ -1242,6 +1289,7 @@ pub(crate) fn formation_sort(
     exprs: &Expressions,
     levels: &mut Levels,
     budget: &mut Budget,
+    lane: &mut Lane,
 ) -> Result<Option<LevelId>, super::normalization::HeadError> {
     // A formation-free query needs the inductive pre-staging
     // authority; `check_scope` then requires exactly the committed
@@ -1260,7 +1308,7 @@ pub(crate) fn formation_sort(
         FormationInput::FormedField(field) if scope.formation.is_some() => (field.expr(), false),
         FormationInput::FormedField(_) => return Ok(None),
     };
-    let mut k = Kernel::new(environment, names, exprs, levels, budget, scope);
+    let mut k = Kernel::new_in(environment, names, exprs, levels, budget, scope, lane);
     k.checked_context = Some(context);
     let result = (|| {
         k.init()?;
@@ -1269,7 +1317,7 @@ pub(crate) fn formation_sort(
     })();
     let steps = k.steps - k.charged;
     let reserved = k.reserved;
-    k.retire_arena();
+    k.retire_into(&mut lane.arena);
     drop(k);
     let charge = budget.charge_work(steps);
     let release = budget.release(reserved);
@@ -1295,6 +1343,7 @@ pub(crate) fn formation_check(
     exprs: &Expressions,
     levels: &mut Levels,
     budget: &mut Budget,
+    lane: &mut Lane,
 ) -> Result<bool, super::normalization::HeadError> {
     if scope.formation.is_none() || scope.mode != Mode::Safe {
         return Ok(false);
@@ -1305,7 +1354,7 @@ pub(crate) fn formation_check(
         scope.expression_end,
         scope.level_end,
     )?;
-    let mut k = Kernel::new(environment, names, exprs, levels, budget, scope);
+    let mut k = Kernel::new_in(environment, names, exprs, levels, budget, scope, lane);
     k.checked_context = Some(context);
     let result = (|| {
         k.init()?;
@@ -1318,7 +1367,7 @@ pub(crate) fn formation_check(
     })();
     let steps = k.steps - k.charged;
     let reserved = k.reserved;
-    k.retire_arena();
+    k.retire_into(&mut lane.arena);
     drop(k);
     let charge = budget.charge_work(steps);
     let release = budget.release(reserved);
@@ -1337,8 +1386,9 @@ fn attempt(
     budget: &mut Budget,
     quot_types: Option<[ExprId; 4]>,
     mut retention: Option<&mut Retention>,
+    lane: &mut Lane,
 ) -> Result<(bool, bool), super::normalization::HeadError> {
-    let mut k = Kernel::new(environment, names, exprs, levels, budget, scope);
+    let mut k = Kernel::new_in(environment, names, exprs, levels, budget, scope, lane);
     k.quot_types = quot_types;
     let retain = retention.is_some() && Retention::eligible(&k, request, quot_types.is_some());
     // Borrow the disjoint State-owned stores. Even a panic leaves their
@@ -1355,6 +1405,7 @@ fn attempt(
         graph = Some(snapshot);
     }
     let mut restored_graph = false;
+    let mut checked_original_judgment = false;
     let result = (|| -> R<()> {
         let restored = if retain {
             graph
@@ -1368,14 +1419,85 @@ fn attempt(
         if !restored {
             k.init()?;
         }
-        let tt = k.infer(request.ty, 0, 0, true)?;
-        let s = k.sort_of(tt)?;
-        if request.kind == Kind::Theorem && !k.is_zero(s)? {
-            return no();
+        if retain && request.kind == Kind::Theorem {
+            k.equation_body = k.checked_equation_body(request.name)?;
+        }
+        let alias_source = if retain {
+            k.checked_alias_source(request)?
+        } else {
+            None
+        };
+        let checked_alias = alias_source == Some(true);
+        if checked_alias && request.kind == Kind::Definition {
+            return Ok(());
+        }
+        if !checked_alias {
+            let tt = k.infer(request.ty, 0, 0, true)?;
+            let s = k.sort_of(tt)?;
+            if request.kind == Kind::Theorem && !k.is_zero(s)? {
+                return no();
+            }
         }
         if let Some(value) = request.value {
             let tv = k.eval(request.ty, 0, 0)?;
+            if request.kind == Kind::Theorem && alias_source.is_some() {
+                k.seed_alias_type(value, tv)?;
+            }
+            if retain
+                && request.kind == Kind::Definition
+                && request.all == [request.name]
+                && k.params.len() <= 8
+                && (value.slot() as usize) < k.expression_end
+                && !k.levels.has_raw_imax_rebuild()
+            {
+                k.body_probe = OriginalBodyProbe::Seeking {
+                    root: value,
+                    subject: value,
+                };
+            }
             k.check_expr(value, tv, 0)?;
+            if matches!(k.body_probe, OriginalBodyProbe::Confirmed) {
+                checked_original_judgment = true;
+            }
+            // Issue only from a completed check of both original roots. A
+            // consumer of the formation fact can never certify another donor.
+            if retain
+                && request.kind == Kind::Theorem
+                && !checked_alias
+                && request.all == [request.name]
+            {
+                checked_original_judgment = true;
+            }
+            if !checked_original_judgment
+                && request.kind == Kind::Definition
+                && request.all == [request.name]
+                && let Some(rows) = k.source_judgments.as_deref()
+                && rows.open.has_primary_pending()
+            {
+                let mut id = value;
+                let mut frames = [[NONE; 2]; source_judgments::DEPTH];
+                for depth in 0..=frames.len() {
+                    let node = k.exprs.get(id, k.b)?;
+                    if node.is_application() {
+                        checked_original_judgment = rows.open.pending_original_body(
+                            id.slot(),
+                            &frames[..depth],
+                            k.params,
+                            k.b,
+                        )?;
+                        break;
+                    }
+                    if depth == frames.len() {
+                        break;
+                    }
+                    let ExprKind::Lambda(_, domain, body, _) = node.kind(k.exprs, k.levels, k.b)?
+                    else {
+                        break;
+                    };
+                    frames[depth] = [domain.slot(), NONE];
+                    id = body;
+                }
+            }
         }
         Ok(())
     })();
@@ -1426,15 +1548,17 @@ fn attempt(
             ),
         ],
     );
-    k.retire_arena();
+    k.retire_into(&mut lane.arena);
     drop(k);
     let charge = budget.charge_work(steps);
     let release = budget.release(reserved);
     let finished = finish_attempt(result, charge, release, wants_quot);
-    if !matches!(finished, Ok((true, _)))
-        && let Some(owner) = retention
-    {
-        owner.abandon_source_judgments();
+    if let Some(owner) = retention {
+        if matches!(finished, Ok((true, _))) {
+            owner.record_checked_judgment(checked_original_judgment);
+        } else {
+            owner.abandon_source_judgments();
+        }
     }
     finished
 }
@@ -1479,6 +1603,7 @@ crate::resource::charged::charged! {
     ((u32, u64, u32), u32) => 24,
     (u32, u64) => 16,
     (u64, u32) => 16,
+    ((u32, u32), ()) => 8,
     ((u32, u32), bool) => 12,
     (u32, LevelId) => 8,
     ((u8, u32, u32), LevelId) => 16,

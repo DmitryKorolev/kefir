@@ -10,6 +10,16 @@ mod nat;
 mod syntax;
 
 impl<'e, 'w> Kernel<'e, 'w> {
+    /// Attempt-local scheduling only. Full ordered value IDs name the same
+    /// operands in this graph. A hit skips an optional argument probe and
+    /// continues ordinary comparison. No entry establishes inequality.
+    fn remember_failed_argument_probe(&mut self, a: u32, c: u32) -> R<()> {
+        if self.args_fail.len() < MAX_FAILED_ARGUMENT_PROBES {
+            map_put(self.b, &mut self.reserved, &mut self.args_fail, (a, c), ())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn defeq(&mut self, a: u32, c: u32) -> R<bool> {
         self.defeq_with(a, c, false)
     }

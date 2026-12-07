@@ -6,6 +6,8 @@ use crate::syntax::levels::{LevelId, LevelNames, Levels, NameId};
 
 pub(crate) mod binding;
 mod nodes;
+mod renumber;
+pub(crate) use renumber::Hint;
 
 pub(crate) mod reduction;
 
@@ -104,12 +106,6 @@ impl Descriptor {
 #[repr(C)]
 struct RawExpression {
     descriptor: Descriptor,
-    // Construction invariant: identity under compare_structure's Identity level
-    // rule implies equal fingerprints (a Let matches only a Let with equal nondep
-    // flag, type, value and body). The Universe rule does not use fingerprints.
-    // Pi/lambda and let labels are omitted; raw descriptors retain them. Neither a
-    // match nor a mismatch establishes conversion equality or inequality.
-    fingerprint: u32,
 }
 
 // Transient constructor arguments only; never retained with a node or handle.
@@ -121,7 +117,6 @@ struct AppendFacts {
     flags: u32,
     fields: [u32; 3],
     reads: BoundReads,
-    hash_fields: [u32; 3],
 }
 
 // A view borrows a completed row in its originating store. Its loan prevents
@@ -151,11 +146,10 @@ const _: () = assert!(STRUCTURE_DEPTH < (1 << 17));
 struct StoredExpression {
     header: u32,
     fields: [u32; 2],
-    fingerprint: u32,
     loose: u32,
 }
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<StoredExpression>() == 20);
+const _: () = assert!(std::mem::size_of::<StoredExpression>() == 16);
 
 // The depth field has 17 bits and valid depths end at 65536. Keep the
 // top two valid depths in range-only mode. For smaller depths there are
@@ -217,6 +211,22 @@ impl StoredExpression {
     fn flags(&self) -> u32 {
         (self.header >> FLAGS_SHIFT) & FLAGS_MASK
     }
+    // Shallow fingerprints derived from the row instead of a stored subtree
+    // hash. Construction invariant: tag, the propagated
+    // FREE/PARAM/META flags and the read summary are recomputed from the
+    // children, so C1 alpha identity, which ignores binder and let
+    // labels, implies equal alpha fingerprints. Depth also counts label depth,
+    // so only exact syntactic identity, labels included, implies equal
+    // syntax fingerprints. Neither a match nor a mismatch of either
+    // establishes conversion equality or inequality.
+    fn alpha_fingerprint(&self) -> u32 {
+        let tag = self.header & TAG_MASK;
+        let flags = self.flags() & (FREE | PARAM | META);
+        mix(mix(tag, flags), self.loose)
+    }
+    fn fingerprint(&self) -> u32 {
+        mix(self.alpha_fingerprint(), self.depth())
+    }
 }
 
 // A plan is minted before any fallible side-payload reservation. Its capacities
@@ -224,6 +234,7 @@ impl StoredExpression {
 // node, directory entry or escaped operand has been logically appended.
 struct NodePlan {
     node: StoredExpression,
+    slot: u32,
     block_base: Option<u32>,
     extra: Option<u32>,
 }
@@ -319,9 +330,14 @@ impl Expression<'_> {
     fn flags(self) -> u32 {
         self.stored.flags()
     }
-    /// Necessary condition for structural identity, never semantic evidence.
+    /// Necessary condition for exact syntactic identity including binder and
+    /// let labels, never semantic evidence.
     pub(crate) fn syntax_fingerprint(self) -> u32 {
-        self.stored.fingerprint
+        self.stored.fingerprint()
+    }
+    /// Necessary condition for C1 alpha identity, never semantic evidence.
+    pub(crate) fn alpha_fingerprint(self) -> u32 {
+        self.stored.alpha_fingerprint()
     }
     pub(crate) fn loose_range(self) -> u32 {
         self.stored.reads().range()
@@ -480,6 +496,10 @@ pub(crate) struct Expressions {
     level_lists: Vec<LevelId>,
     lets: Vec<[u32; 5]>,
     bytes: Vec<u8>,
+    /// Renumbered mode; None in streaming mode.
+    renumber: Option<Box<renumber::Plan>>,
+    /// A renumbered decode contradicted the hint (see renumber.rs).
+    contradicted: std::cell::Cell<bool>,
 }
 
 /// O(1) declaration-entry snapshot of node/escape and side-payload frontiers.
@@ -564,8 +584,20 @@ impl Expressions {
         }
         Ok(valid)
     }
+    /// The physical end of the store, the frontier of every id below it. In
+    /// renumbered mode it starts at the generated base: export rows decoded
+    /// later take ids below it, which is sound because no frontier outlives
+    /// the decoding of the next export row.
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
+    }
+    /// No row has been decoded or generated (in either mode).
+    pub(crate) fn is_unused(&self) -> bool {
+        self.nodes.len() == self.nodes.gap()
+            && self
+                .renumber
+                .as_deref()
+                .is_none_or(|plan| plan.exports() == 0)
     }
     /// Reserve the complete private String expansion before appending.
     /// Failure can retain charged capacity but never changes logical lengths.
@@ -574,10 +606,18 @@ impl Expressions {
         scalars: usize,
         budget: &mut Budget,
     ) -> Result<(), ResourceError> {
-        let nodes = scalars
+        let added = scalars
             .checked_mul(4)
             .and_then(|n| n.checked_add(8))
-            .and_then(|n| self.nodes.len().checked_add(n))
+            .ok_or(ResourceError::Counter)?;
+        // Logical rows, as a streaming store counts them.
+        let nodes = (self.nodes.len() - self.nodes.gap())
+            .checked_add(added)
+            .ok_or(ResourceError::Counter)?;
+        let physical = self
+            .nodes
+            .len()
+            .checked_add(added)
             .ok_or(ResourceError::Counter)?;
         let levels = self
             .level_lists
@@ -589,15 +629,29 @@ impl Expressions {
             .and_then(|n| self.bytes.len().checked_add(n))
             .ok_or(ResourceError::Counter)?;
         // Ensure the compact side spans and node handles can represent the plan.
-        u32::try_from(nodes).map_err(|_| ResourceError::Storage)?;
+        u32::try_from(physical).map_err(|_| ResourceError::Storage)?;
+        // The node array converts the physical length to its logical one.
         u32::try_from(levels).map_err(|_| ResourceError::Storage)?;
         u32::try_from(bytes).map_err(|_| ResourceError::Storage)?;
-        nodes::grow(budget, &mut self.nodes, nodes)?;
+        nodes::grow(budget, &mut self.nodes, physical)?;
         // The String expansion caller publishes only constants with 0/1
         // universe arguments, applications and natural literals: every third
         // descriptor word fits inline. Its complete reservation therefore needs
         // directory capacity, but no escaped-operand capacity.
-        budget.grow_vec(&mut self.extra_bases, nodes.div_ceil(OPERAND_BLOCK))?;
+        match self.renumber.as_deref_mut() {
+            None => budget.grow_vec(&mut self.extra_bases, nodes.div_ceil(OPERAND_BLOCK))?,
+            Some(plan) => {
+                budget.grow_logical::<u32>(
+                    &mut plan.bases_logical,
+                    nodes.div_ceil(OPERAND_BLOCK),
+                    |_| Ok(()),
+                )?;
+                let blocks = physical.div_ceil(OPERAND_BLOCK);
+                self.extra_bases
+                    .try_reserve(blocks.saturating_sub(self.extra_bases.len()))
+                    .map_err(|_| ResourceError::Allocation)?;
+            }
+        }
         budget.grow_vec(&mut self.level_lists, levels)?;
         budget.grow_vec(&mut self.bytes, bytes)?;
         Ok(())
@@ -652,6 +706,161 @@ impl Expressions {
         budget.observe(crate::resource::Event::TableLookups, 1);
         self.raw_resolve_slot(slot)
     }
+    /// The id of decoded export row `export`, as the decoder's id index
+    /// holds it: a slot in streaming mode, the export number in renumbered
+    /// mode, where it is translated once here.
+    #[inline(always)]
+    pub(crate) fn resolve_export(
+        &self,
+        export: u32,
+        budget: &mut Budget,
+    ) -> Result<ExprId, ResourceError> {
+        match self.renumber.as_deref() {
+            None => self.resolve_slot(export, budget),
+            Some(plan) => {
+                budget.observe(crate::resource::Event::TableLookups, 1);
+                plan.internal(export)
+                    .map(ExprId)
+                    .ok_or(ResourceError::Invariant)
+            }
+        }
+    }
+
+    /// A declaration record's root. In renumbered mode only a theorem's value
+    /// may name a proof row, and only one of the current block; any other
+    /// proof-row root contradicts the hint.
+    pub(crate) fn resolve_root(
+        &self,
+        export: u32,
+        theorem_value: bool,
+        budget: &mut Budget,
+    ) -> Result<ExprId, ResourceError> {
+        let id = self.resolve_export(export, budget)?;
+        match self.renumber.as_deref() {
+            Some(plan) if !plan.root_allowed(id.0, theorem_value) => Err(self.contradiction()),
+            _ => Ok(id),
+        }
+    }
+
+    /// The id index entry for the export row just appended: its slot in
+    /// streaming mode, its export number in renumbered mode.
+    #[inline(always)]
+    pub(crate) fn index_slot(&self, appended: ExprId) -> u32 {
+        match self.renumber.as_deref() {
+            None => appended.0,
+            Some(plan) => plan.exports() - 1,
+        }
+    }
+
+    /// Whether rows are numbered by a pre-scan hint.
+    #[inline(always)]
+    pub(crate) fn is_renumbered(&self) -> bool {
+        self.renumber.is_some()
+    }
+
+    /// Whether every proof row read back from the backing file was exact: no
+    /// writeback to it has failed. A run publishes no verdict
+    /// otherwise. Always true without a backing file.
+    pub(crate) fn backing_intact(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(region) = self.nodes.region() {
+            return region.intact();
+        }
+        true
+    }
+
+    /// Whether a renumbered decode contradicted its hint. The run must then
+    /// discard every result and restart in streaming mode.
+    pub(crate) fn contradicted(&self) -> bool {
+        self.contradicted.get()
+    }
+
+    /// Switch an empty store to renumbered mode. False, with the
+    /// store still in streaming mode, when the hint is malformed or the
+    /// address-space reservation is refused. With `release`, proof rows are
+    /// backed by a private file in that directory and released after their
+    /// block; a memory-backed or unusable directory releases nothing. Ids and
+    /// charges do not depend on release.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn renumber(&mut self, hint: Hint, release: Option<&std::path::Path>) -> bool {
+        if self.renumber.is_some()
+            || self.nodes.len() != 0
+            || !self.extra_bases.is_empty()
+            || !self.extra_operands.is_empty()
+        {
+            return false;
+        }
+        // Regions start on host page boundaries, which are also operand-block
+        // boundaries (pages hold a power-of-two number of rows, at least 256).
+        let Some(page_rows) = nodes::region::page_bytes()
+            .and_then(|page| u32::try_from(page / std::mem::size_of::<StoredExpression>()).ok())
+        else {
+            return false;
+        };
+        let Some(plan) = renumber::Plan::new(hint, page_rows) else {
+            return false;
+        };
+        let base = plan.generated_base as usize;
+        // Room for every generated row the storage limit admits: the budget
+        // always declines before the reservation is full.
+        let generated =
+            (crate::resource::profile::MANAGED_LIVE_BYTES / 16) as usize + OPERAND_BLOCK;
+        let Some(rows) = base.checked_add(generated) else {
+            return false;
+        };
+        // With release, one private mapping of a private file; without it, or
+        // when the file is unavailable, anonymous memory. Either way one
+        // mapping holds every row (region.rs).
+        let region = release
+            .and_then(|directory| {
+                nodes::region::Region::reserve_backed(
+                    rows,
+                    plan.proof_lo as usize,
+                    plan.proof_hi as usize,
+                    directory,
+                )
+            })
+            .or_else(|| nodes::region::Region::reserve(rows));
+        let Some(region) = region else {
+            return false;
+        };
+        let Some(nodes) = nodes::Nodes::in_region(region, base) else {
+            return false;
+        };
+        // The export blocks' directory entries and escaped operands (by
+        // region, see renumber.rs), pre-sized. Zeroed pages are committed only
+        // when written.
+        let (Some(bases), Some(operands)) =
+            (zeroed(base / OPERAND_BLOCK), zeroed(plan.proof_hi as usize))
+        else {
+            return false;
+        };
+        self.nodes = nodes;
+        self.extra_bases = bases;
+        self.extra_operands = operands;
+        self.renumber = Some(Box::new(plan));
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn renumber(&mut self, _: Hint, _: Option<&std::path::Path>) -> bool {
+        false
+    }
+
+    /// A declaration record was decoded and every earlier declaration is
+    /// checked: proof rows of earlier blocks may leave the process.
+    pub(crate) fn declaration_decoded(&mut self) {
+        let Some(plan) = self.renumber.as_deref_mut() else {
+            return;
+        };
+        let below = plan.declaration();
+        #[cfg(target_os = "linux")]
+        if let Some(region) = self.nodes.region_mut() {
+            region.release_below(below as usize);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = below;
+    }
+
     fn raw_resolve_slot(&self, slot: u32) -> Result<ExprId, ResourceError> {
         self.nodes
             .get(slot as usize)
@@ -677,7 +886,7 @@ impl Expressions {
     }
 
     // Construction needs only child summaries. Do not fetch an escaped operand
-    // just to read depth/flags/hash/loose. This is the same one lookup event as
+    // just to read depth/flags/loose. This is the same one lookup event as
     // get, with no cache or changed semantic charge.
     fn summary(&self, id: ExprId, budget: &mut Budget) -> Result<StoredExpression, ResourceError> {
         budget.observe(crate::resource::Event::TableLookups, 1);
@@ -691,27 +900,33 @@ impl Expressions {
             .ok_or(ResourceError::Invariant)
     }
 
+    /// Plan the row with id `slot`. Generated rows (and, in streaming mode,
+    /// every row) are appended at the physical end; renumbered export rows
+    /// (`EXPORT`, only ever with a plan) are written in their pre-sized
+    /// region. Charges follow the logical length a streaming store would have
+    /// in both cases.
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn plan_node(
+    fn plan_node<const EXPORT: bool>(
         &mut self,
         expression: RawExpression,
         reads: BoundReads,
+        slot: u32,
         budget: &mut Budget,
     ) -> Result<NodePlan, ResourceError> {
+        let export = EXPORT;
         // Only completed raw descriptors enter here; their actual bounded
         // depth and reserved low bits cannot overlap the private encoding.
         debug_assert_eq!(expression.descriptor.header & STORED_BITS, 0);
+        // Physical: the node array converts to its logical length.
         let required = self
             .nodes
             .len()
             .checked_add(1)
             .ok_or(ResourceError::Counter)?;
         let third = expression.descriptor.fields[2];
-        let first = self.nodes.len().is_multiple_of(OPERAND_BLOCK);
+        let first = (slot as usize).is_multiple_of(OPERAND_BLOCK);
         let inline = if matches!(expression.descriptor.header & TAG_MASK, 4 | 5) {
-            u32::try_from(self.nodes.len())
-                .map_err(|_| ResourceError::Storage)?
-                .checked_sub(third)
+            slot.checked_sub(third)
                 .filter(|gap| (1..=16).contains(gap))
                 .map(|gap| gap - 1)
         } else {
@@ -719,14 +934,24 @@ impl Expressions {
         };
         let escape = inline.is_none();
         let frontier = if first || escape {
-            u32::try_from(self.extra_operands.len()).map_err(|_| ResourceError::Storage)?
+            if export {
+                self.renumber
+                    .as_deref()
+                    .ok_or(ResourceError::Invariant)?
+                    .next_escape(slot)
+            } else {
+                u32::try_from(self.extra_operands.len()).map_err(|_| ResourceError::Storage)?
+            }
         } else {
             0
         };
         let base = if first {
             frontier
         } else if escape {
-            *self.extra_bases.last().ok_or(ResourceError::Invariant)?
+            *self
+                .extra_bases
+                .get(slot as usize / OPERAND_BLOCK)
+                .ok_or(ResourceError::Invariant)?
         } else {
             0
         };
@@ -756,15 +981,20 @@ impl Expressions {
             nodes::grow(budget, &mut self.nodes, required)?;
         }
         if first {
-            budget.grow_vec(&mut self.extra_bases, required.div_ceil(OPERAND_BLOCK))?;
+            let logical = required - self.nodes.gap();
+            // Renumbered export blocks need no physical growth: skip the call
+            // while the charged directory already covers them.
+            let charged = export
+                && self
+                    .renumber
+                    .as_deref()
+                    .is_some_and(|plan| logical.div_ceil(OPERAND_BLOCK) <= plan.bases_logical);
+            if !charged {
+                self.grow_bases(export, logical, budget)?;
+            }
         }
         if escape {
-            let required = self
-                .extra_operands
-                .len()
-                .checked_add(1)
-                .ok_or(ResourceError::Counter)?;
-            budget.grow_vec(&mut self.extra_operands, required)?;
+            self.grow_operands(export, budget)?;
         }
         Ok(NodePlan {
             node: StoredExpression {
@@ -773,19 +1003,86 @@ impl Expressions {
                     expression.descriptor.fields[0],
                     expression.descriptor.fields[1],
                 ],
-                fingerprint: expression.fingerprint,
                 loose,
             },
+            slot,
             block_base: first.then_some(base),
             extra: escape.then_some(third),
         })
     }
 
+    /// Directory capacity for a block starting at the next row. Streaming
+    /// mode grows the directory itself; renumbered mode charges the streaming
+    /// directory's growth for `required` logical rows and holds export blocks
+    /// in a pre-sized directory.
+    fn grow_bases(
+        &mut self,
+        export: bool,
+        required: usize,
+        budget: &mut Budget,
+    ) -> Result<(), ResourceError> {
+        let Some(plan) = self.renumber.as_deref_mut() else {
+            return budget.grow_vec(&mut self.extra_bases, required.div_ceil(OPERAND_BLOCK));
+        };
+        budget.grow_logical::<u32>(
+            &mut plan.bases_logical,
+            required.div_ceil(OPERAND_BLOCK),
+            |_| Ok(()),
+        )?;
+        if export {
+            Ok(())
+        } else {
+            self.extra_bases
+                .try_reserve(1)
+                .map_err(|_| ResourceError::Allocation)
+        }
+    }
+
+    /// Room for one more escaped operand, charged as the streaming store's
+    /// single list would be. Export rows write into the pre-sized ranges.
+    #[cold]
+    fn grow_operands(&mut self, export: bool, budget: &mut Budget) -> Result<(), ResourceError> {
+        let physical = self.extra_operands.len();
+        let Some(plan) = self.renumber.as_deref_mut() else {
+            let required = physical.checked_add(1).ok_or(ResourceError::Counter)?;
+            return budget.grow_vec(&mut self.extra_operands, required);
+        };
+        let required = plan
+            .operands(physical)
+            .checked_add(1)
+            .ok_or(ResourceError::Counter)?;
+        budget.grow_logical::<u32>(&mut plan.operands_logical, required, |_| Ok(()))?;
+        if export {
+            Ok(())
+        } else {
+            self.extra_operands
+                .try_reserve(1)
+                .map_err(|_| ResourceError::Allocation)
+        }
+    }
+
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn publish_node(&mut self, plan: NodePlan) {
+    fn publish_node<const EXPORT: bool>(&mut self, plan: NodePlan) {
         // Construction invariant: plan_node reserved every owner, and only
         // unrelated side-payload publication can intervene. These pushes cannot
         // allocate or fail; no partially published node can be observed.
+        debug_assert!(!EXPORT || self.renumber.is_some());
+        if EXPORT && let Some(renumber) = self.renumber.as_deref_mut() {
+            // A renumbered export row fills its pre-sized slot and directory
+            // entry; ids below the generated base are never pushed.
+            if let Some(base) = plan.block_base {
+                self.extra_bases[plan.slot as usize / OPERAND_BLOCK] = base;
+            }
+            if let Some(extra) = plan.extra {
+                let index = renumber.next_escape(plan.slot);
+                self.extra_operands[index as usize] = extra;
+                renumber.escaped(plan.slot);
+            }
+            self.nodes[plan.slot as usize] = plan.node;
+            renumber.advance();
+            self.nodes.exported();
+            return;
+        }
         if let Some(base) = plan.block_base {
             self.extra_bases.push(base);
         }
@@ -798,7 +1095,7 @@ impl Expressions {
     /// No simplification or interning; every successful append has a fresh id.
     /// Derive summaries from actual completed children before publishing the node.
     /// Loose range is max(domain range, body range minus one) at a binder:
-    /// the binder does not bind its own domain. Names affect depth/hash, not scope.
+    /// the binder does not bind its own domain. Names affect depth, not scope.
     pub(crate) fn append(
         &mut self,
         kind: ExprKind<'_>,
@@ -808,8 +1105,8 @@ impl Expressions {
     ) -> Result<ExprId, ExpressionError> {
         budget.charge_work(1)?;
         match kind {
-            ExprKind::App(a, b) => self.append_app(a, b, budget),
-            _ => self.append_general(kind, levels, names, budget),
+            ExprKind::App(a, b) => self.append_app::<false>(a, b, budget),
+            _ => self.append_general::<false>(kind, levels, names, budget),
         }
     }
 
@@ -822,11 +1119,88 @@ impl Expressions {
         budget: &mut Budget,
     ) -> Result<ExprId, ExpressionError> {
         budget.charge_work(1)?;
-        self.append_app(function, argument, budget)
+        self.append_app::<false>(function, argument, budget)
+    }
+
+    /// The decoder's append of export row `export`: `append` in streaming
+    /// mode. In renumbered mode the row takes its region's next id, after its
+    /// number and its children are checked against the hint.
+    pub(crate) fn append_export(
+        &mut self,
+        export: u32,
+        kind: ExprKind<'_>,
+        levels: &Levels,
+        names: &impl LevelNames,
+        budget: &mut Budget,
+    ) -> Result<ExprId, ExpressionError> {
+        budget.charge_work(1)?;
+        if self.renumber.is_none() {
+            return match kind {
+                ExprKind::App(a, b) => self.append_app::<false>(a, b, budget),
+                _ => self.append_general::<false>(kind, levels, names, budget),
+            };
+        }
+        let children = match kind {
+            ExprKind::Lambda(_, a, b, _) | ExprKind::Pi(_, a, b, _) => [Some(a), Some(b), None],
+            ExprKind::Let(_, a, b, c, _) => [Some(a), Some(b), Some(c)],
+            ExprKind::Projection(_, _, a) | ExprKind::MData(_, a) => [Some(a), None, None],
+            ExprKind::App(a, b) => [Some(a), Some(b), None],
+            _ => [None; 3],
+        };
+        self.verify_export(export, children)?;
+        match kind {
+            ExprKind::App(a, b) => self.append_app::<true>(a, b, budget),
+            _ => self.append_general::<true>(kind, levels, names, budget),
+        }
+    }
+
+    /// The decoder's append of application row `export`; see append_export.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn append_application_export(
+        &mut self,
+        export: u32,
+        function: ExprId,
+        argument: ExprId,
+        budget: &mut Budget,
+    ) -> Result<ExprId, ExpressionError> {
+        budget.charge_work(1)?;
+        if self.renumber.is_none() {
+            return self.append_app::<false>(function, argument, budget);
+        }
+        self.verify_export(export, [Some(function), Some(argument), None])?;
+        self.append_app::<true>(function, argument, budget)
+    }
+
+    /// Check the next export row's number and children against the hint.
+    #[inline(always)]
+    fn verify_export(
+        &self,
+        export: u32,
+        children: [Option<ExprId>; 3],
+    ) -> Result<(), ResourceError> {
+        let Some(plan) = self.renumber.as_deref() else {
+            return Ok(());
+        };
+        if plan.expected(export)
+            && children
+                .into_iter()
+                .flatten()
+                .all(|child| plan.child_allowed(child.0))
+        {
+            Ok(())
+        } else {
+            Err(self.contradiction())
+        }
+    }
+
+    #[cold]
+    fn contradiction(&self) -> ResourceError {
+        self.contradicted.set(true);
+        ResourceError::Invariant
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn append_app(
+    fn append_app<const EXPORT: bool>(
         &mut self,
         a: ExprId,
         b: ExprId,
@@ -840,7 +1214,7 @@ impl Expressions {
             .max(y.depth())
             .checked_add(1)
             .ok_or(ResourceError::Counter)?;
-        let (slot, plan) = self.prepare_append(
+        let (slot, plan) = self.prepare_append::<EXPORT>(
             AppendFacts {
                 tag: 3,
                 binder: BinderInfo::Default,
@@ -848,17 +1222,16 @@ impl Expressions {
                 flags: x.flags() | y.flags(),
                 fields: [a.0, b.0, 0],
                 reads: x.reads().union(y.reads()),
-                hash_fields: [x.fingerprint, y.fingerprint, 0],
             },
             budget,
         )?;
-        self.publish_node(plan);
+        self.publish_node::<EXPORT>(plan);
         Ok(ExprId(slot))
     }
 
     // Keep the multi-kind payload frame out of the small application route.
     #[inline(never)]
-    fn append_general(
+    fn append_general<const EXPORT: bool>(
         &mut self,
         kind: ExprKind<'_>,
         levels: &Levels,
@@ -871,7 +1244,7 @@ impl Expressions {
         // Whole-span work is charged before scans, hashing or copying. All stores
         // keep their logical lengths until every required allocation succeeds.
         let mut literal: &[u8] = &[];
-        let (depth, reads, flags, hash_fields) = match kind {
+        let (depth, reads, flags) = match kind {
             ExprKind::Bound(index) => {
                 fields[0] = index;
                 (
@@ -884,13 +1257,12 @@ impl Expressions {
                         )
                     },
                     0,
-                    [index, 0, 0],
                 )
             }
             ExprKind::Free(id) => {
                 tag = 1;
                 fields[0] = id;
-                (0, BoundReads::Mask(0), FREE, [id, 0, 0])
+                (0, BoundReads::Mask(0), FREE)
             }
             ExprKind::Sort(id) => {
                 let level = levels.get(id, budget)?;
@@ -900,11 +1272,10 @@ impl Expressions {
                     level.depth(),
                     BoundReads::Mask(0),
                     if level.has_param() { PARAM } else { 0 },
-                    [level.structural_hash(), 0, 0],
                 )
             }
             ExprKind::App(a, b) => {
-                return self.append_app(a, b, budget);
+                return self.append_app::<EXPORT>(a, b, budget);
             }
             ExprKind::Lambda(name, domain, body, annotation)
             | ExprKind::Pi(name, domain, body, annotation) => {
@@ -925,7 +1296,6 @@ impl Expressions {
                         .max(body_node.depth()),
                     domain_node.reads().union(body_node.reads().under_binder()),
                     domain_node.flags() | body_node.flags(),
-                    [0, domain_node.fingerprint, body_node.fingerprint],
                 )
             }
             ExprKind::Constant(name, args) => {
@@ -937,21 +1307,14 @@ impl Expressions {
                 fields = [name.0, offset, count];
                 let mut depth = n.depth;
                 let mut flags = 0;
-                let mut hash = 0;
                 for arg in args {
                     let l = levels.get(*arg, budget)?;
                     depth = depth.max(l.depth());
                     flags |= if l.has_param() { PARAM } else { 0 };
-                    hash = mix(hash, l.structural_hash());
                 }
-                (
-                    depth,
-                    BoundReads::Mask(0),
-                    flags,
-                    [n.canonical, count, hash],
-                )
+                (depth, BoundReads::Mask(0), flags)
             }
-            ExprKind::Let(name, ty, value, body, nondep) => {
+            ExprKind::Let(name, ty, value, body, _) => {
                 let n = names.summary(name, budget)?;
                 let (t, v, r) = (
                     self.summary(ty, budget)?,
@@ -965,13 +1328,6 @@ impl Expressions {
                     n.depth.max(t.depth()).max(v.depth()).max(r.depth()),
                     t.reads().union(v.reads()).union(r.reads().under_binder()),
                     t.flags() | v.flags() | r.flags(),
-                    [
-                        // Let display names are irrelevant to C1 identity. Retain
-                        // the raw name in the descriptor and its depth above.
-                        0,
-                        t.fingerprint,
-                        mix(mix(v.fingerprint, r.fingerprint), u32::from(nondep)),
-                    ],
                 )
             }
             ExprKind::Projection(name, index, target) => {
@@ -979,12 +1335,7 @@ impl Expressions {
                 let t = self.summary(target, budget)?;
                 tag = 8;
                 fields = [name.0, index, target.0];
-                (
-                    n.depth.max(t.depth()),
-                    t.reads(),
-                    t.flags(),
-                    [n.canonical, index, t.fingerprint],
-                )
+                (n.depth.max(t.depth()), t.reads(), t.flags())
             }
             ExprKind::Natural(text) | ExprKind::String(text) => {
                 budget
@@ -1007,17 +1358,14 @@ impl Expressions {
                     10
                 };
                 fields = [offset, count, 0];
-                let hash = literal
-                    .iter()
-                    .fold(0, |hash, byte| mix(hash, u32::from(*byte)));
-                (0, BoundReads::Mask(0), 0, [count, hash, 0])
+                (0, BoundReads::Mask(0), 0)
             }
             ExprKind::MData(payload, wrapped) => {
                 // The payload is already a validated JSON object when it
                 // reaches this store; copy it verbatim. Identity invariants and
                 // the cache rules treat metadata nodes as ordinary composites:
-                // byte-identical payloads rebuild to the same fingerprint, and
-                // any payload difference changes both hash and identity level.
+                // byte-identical payloads rebuild to the same row, and any
+                // payload difference changes the identity level.
                 let child = self.summary(wrapped, budget)?;
                 budget.charge_work(
                     u64::try_from(payload.len()).map_err(|_| ResourceError::Counter)? + 1,
@@ -1026,15 +1374,7 @@ impl Expressions {
                 let (offset, count) = new_span(self.bytes.len(), literal.len())?;
                 tag = 11;
                 fields = [wrapped.0, offset, count];
-                let hash = literal
-                    .iter()
-                    .fold(0, |hash, byte| mix(hash, u32::from(*byte)));
-                (
-                    child.depth(),
-                    child.reads(),
-                    child.flags() | META,
-                    [child.fingerprint, count, hash],
-                )
+                (child.depth(), child.reads(), child.flags() | META)
             }
         };
         let depth = if matches!(
@@ -1045,7 +1385,7 @@ impl Expressions {
         } else {
             depth.checked_add(1).ok_or(ResourceError::Counter)?
         };
-        let (slot, plan) = self.prepare_append(
+        let (slot, plan) = self.prepare_append::<EXPORT>(
             AppendFacts {
                 tag,
                 binder,
@@ -1053,7 +1393,6 @@ impl Expressions {
                 flags,
                 fields,
                 reads,
-                hash_fields,
             },
             budget,
         )?;
@@ -1091,12 +1430,12 @@ impl Expressions {
             }
             _ => {}
         }
-        self.publish_node(plan);
+        self.publish_node::<EXPORT>(plan);
         Ok(ExprId(slot))
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn prepare_append(
+    fn prepare_append<const EXPORT: bool>(
         &mut self,
         facts: AppendFacts,
         budget: &mut Budget,
@@ -1108,31 +1447,28 @@ impl Expressions {
             flags,
             fields,
             reads,
-            hash_fields,
         } = facts;
         if crate::resource::traced!("expressions.limit", (depth, STRUCTURE_DEPTH), {
             depth > STRUCTURE_DEPTH
         }) {
             return Err(ResourceError::StructureDepth.into());
         }
-        let slot = crate::resource::traced!("expressions.slot_limit", self.nodes.len(), {
-            u32::try_from(self.nodes.len()).map_err(|_| ResourceError::Storage)
-        })?;
-        // Alpha identity omits display names and annotations as before. All
-        // constructors use this same checked slot and fingerprint derivation.
-        let mut hash = u32::from(tag);
-        for field in hash_fields {
-            hash = hash
-                .rotate_left(7)
-                .wrapping_add(field)
-                .wrapping_mul(0x85eb_ca6b);
-        }
-        let plan = self.plan_node(
+        let slot = if EXPORT {
+            self.renumber
+                .as_deref()
+                .ok_or(ResourceError::Invariant)?
+                .next_internal()
+        } else {
+            crate::resource::traced!("expressions.slot_limit", self.nodes.len(), {
+                u32::try_from(self.nodes.len()).map_err(|_| ResourceError::Storage)
+            })?
+        };
+        let plan = self.plan_node::<EXPORT>(
             RawExpression {
                 descriptor: Descriptor::new(tag, binder, depth, flags, fields),
-                fingerprint: hash,
             },
             reads,
+            slot,
             budget,
         )?;
         Ok((slot, plan))
@@ -1141,7 +1477,7 @@ impl Expressions {
     /// Rebuild a metadata wrapper around a changed child, reusing the retained
     /// payload span instead of copying its bytes a second time. The span must
     /// lie inside this store's current bytes and below every later truncation;
-    /// revalidation and rehashing charge it once more. A rebuilt wrapper whose
+    /// the span is charged once more as when it was first copied. A rebuilt wrapper whose
     /// payload and child equal the original is byte-identical to it, so the
     /// Identity and cache rules see no difference.
     pub(crate) fn append_metadata_span(
@@ -1153,17 +1489,6 @@ impl Expressions {
         budget.charge_work(u64::from(payload.1) + 2)?;
         span(&self.bytes, payload.0, payload.1)?;
         let child = self.summary(wrapped, budget)?;
-        let bytes_hash = self.bytes[payload.0 as usize..payload.0 as usize + payload.1 as usize]
-            .iter()
-            .fold(0, |hash, byte| mix(hash, u32::from(*byte)));
-        let hash = u32::from(11u8);
-        let hash = [child.fingerprint, payload.1, bytes_hash]
-            .into_iter()
-            .fold(hash, |h, field| {
-                h.rotate_left(7)
-                    .wrapping_add(field)
-                    .wrapping_mul(0x85eb_ca6b)
-            });
         let depth = child.depth().checked_add(1).ok_or(ResourceError::Counter)?;
         if crate::resource::traced!("expressions.limit", (depth, STRUCTURE_DEPTH), {
             depth > STRUCTURE_DEPTH
@@ -1173,7 +1498,7 @@ impl Expressions {
         let slot = crate::resource::traced!("expressions.slot_limit", self.nodes.len(), {
             u32::try_from(self.nodes.len()).map_err(|_| ResourceError::Storage)
         })?;
-        let plan = self.plan_node(
+        let plan = self.plan_node::<false>(
             RawExpression {
                 descriptor: Descriptor::new(
                     11,
@@ -1182,14 +1507,32 @@ impl Expressions {
                     child.flags() | META,
                     [wrapped.0, payload.0, payload.1],
                 ),
-                fingerprint: hash,
             },
             child.reads(),
+            slot,
             budget,
         )?;
-        self.publish_node(plan);
+        self.publish_node::<false>(plan);
         Ok(ExprId(slot))
     }
+}
+
+/// `n` zero words from the allocator's zeroed path: large requests are fresh
+/// zero pages, committed only when written. None when the allocation fails.
+#[cfg(target_os = "linux")]
+fn zeroed(n: usize) -> Option<Vec<u32>> {
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<u32>(n).ok()?;
+    // SAFETY: the layout has a nonzero size.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<u32>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: allocated by the global allocator with the layout of n u32s,
+    // all initialized to zero; the Vec takes ownership of that allocation.
+    Some(unsafe { Vec::from_raw_parts(ptr, n, n) })
 }
 
 fn mix(hash: u32, field: u32) -> u32 {
@@ -1221,7 +1564,7 @@ fn span<T>(values: &[T], start: u32, len: u32) -> Result<&[T], ResourceError> {
 // Charged sizes (64-bit layout) of this module's stored types.
 crate::resource::charged::charged! {
     ExprId => 4,
-    StoredExpression => 20,
+    StoredExpression => 16,
     Option<ExprId> => 8,
     (ExprId, ExprId) => 8,
     (NameId, ExprId, BinderInfo) => 12,

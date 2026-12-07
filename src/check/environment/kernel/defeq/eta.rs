@@ -70,7 +70,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let Some(ind) = self.const_view(fci)?.ind else {
             return Ok(false);
         };
-        if !ind.structure_like() {
+        if !ind.permissions.has_eta() {
             return Ok(false);
         }
         let nf = ind.ctors[0].num_fields;
@@ -140,7 +140,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let Some(ind) = self.const_view(ci)?.ind else {
             return Ok(false);
         };
-        if !ind.structure_like() || ind.ctors[0].num_fields != 0 {
+        if !ind.permissions.has_eta() || ind.ctors[0].num_fields != 0 {
             return Ok(false);
         }
         let Some(tc) = self.infer_value(c)? else {

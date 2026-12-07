@@ -390,8 +390,13 @@ impl Exact {
                 for at in range {
                     let s = self.slots[at];
                     if s.val != NONE {
-                        self.slots[at].val = NONE;
                         let mut i = Self::home(&s.key, grown);
+                        // At its new home the original loop clears this row, observes
+                        // that vacancy on its first probe, and writes the same row back.
+                        if i == at {
+                            continue;
+                        }
+                        self.slots[at].val = NONE;
                         while self.slots[i].val != NONE {
                             i = (i + 1) & (grown - 1);
                         }

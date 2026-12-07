@@ -1,34 +1,25 @@
 //! Node storage for the expression store.
 //!
-//! Native builds keep one `Vec`. On wasm32 (4 GiB address space, at most 2 GiB per
+//! Native builds keep one contiguous array ([`native`]): heap-allocated in
+//! streaming mode, or one address-space reservation ([`region`], Linux) in
+//! The renumbered mode. On wasm32 (4 GiB address space, at most 2 GiB per
 //! allocation, memory never returned) one contiguous node vector cannot hold
 //! Mathlib, and regrowing it needs the old and new buffers at once. Wasm builds
 //! therefore keep fixed chunks of `CHUNK` nodes, allocated only when the last one
 //! is full, so growth never copies. Budget charges follow the native vector's
 //! logical capacity (same doubling, copy charge, reserve and release), so both
 //! builds charge identically for this store.
+#[cfg(target_family = "wasm")]
 use super::StoredExpression;
+#[cfg(target_family = "wasm")]
 use crate::resource::{Budget, ResourceError};
 
 #[cfg(not(target_family = "wasm"))]
-pub(super) type Nodes = Vec<StoredExpression>;
-
-/// Whether `required` nodes fit without growing.
+mod native;
+#[cfg(target_os = "linux")]
+pub(super) mod region;
 #[cfg(not(target_family = "wasm"))]
-#[inline(always)]
-pub(super) fn has_room(nodes: &Nodes, required: usize) -> bool {
-    required <= nodes.capacity()
-}
-
-#[cfg(not(target_family = "wasm"))]
-#[inline(always)]
-pub(super) fn grow(
-    budget: &mut Budget,
-    nodes: &mut Nodes,
-    required: usize,
-) -> Result<(), ResourceError> {
-    budget.grow_vec(nodes, required)
-}
+pub(super) use native::{Nodes, grow, has_room};
 
 #[cfg(target_family = "wasm")]
 pub(super) use chunked::{Nodes, grow, has_room};
@@ -55,6 +46,14 @@ mod chunked {
         pub(in crate::syntax::expressions) fn len(&self) -> usize {
             self.len
         }
+        /// Wasm builds always stream: logical and physical lengths
+        /// are equal.
+        #[inline(always)]
+        pub(in crate::syntax::expressions) fn gap(&self) -> usize {
+            0
+        }
+        /// Unreachable in streaming mode; kept so the export path compiles.
+        pub(in crate::syntax::expressions) fn exported(&mut self) {}
         /// The native-equivalent logical capacity (accounting only).
         #[allow(dead_code)]
         pub(in crate::syntax::expressions) fn capacity(&self) -> usize {

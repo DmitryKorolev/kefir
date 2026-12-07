@@ -120,7 +120,7 @@ impl Memo {
     }
     fn save(&mut self, key: Entry, work: &mut Working<'_>) -> Result<bool, ResourceError> {
         if self.used() + 1 > self.entries.len().saturating_sub(1) / 4 * 3
-            && !self.grow(&mut work.caches, work.budget)?
+            && !self.grow(&mut work.session.caches, work.budget)?
         {
             return Ok(false);
         }

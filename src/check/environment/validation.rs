@@ -14,6 +14,7 @@ use crate::resource::{
 #[cfg(target_pointer_width = "64")]
 use std::mem::size_of;
 
+mod copied_proposition;
 mod inductives;
 mod quotients;
 mod schema_match;
@@ -31,7 +32,7 @@ pub(crate) struct State {
 }
 // Declaration entries remain unchanged.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<State>() == 1064 + size_of::<theorem_judgments::RootCaches>());
+const _: [(); 1120 + size_of::<theorem_judgments::RootCaches>()] = [(); size_of::<State>()];
 fn unsupported() -> FailureReport {
     FailureReport {
         outcome: FailureOutcome::Decline,
@@ -219,6 +220,16 @@ impl State {
         if matches!(result, Ok(Admission::Installed)) {
             // All fallible checks, session rollback, publication and checked-count
             // updates completed. This phase flip cannot allocate or fail.
+            if self.retention.take_checked_judgment() {
+                // check_inner installed this singleton and committed its checked count.
+                let entry = self
+                    .environment
+                    .entries
+                    .last_mut()
+                    .expect("installed declaration");
+                debug_assert_eq!(entry.name, request.name);
+                entry.checked_original_judgment = true;
+            }
             self.retention.publish();
         } else if let Err(cleanup) = self.retention.retire(budget) {
             let cleanup = cleanup.failure_report();
@@ -312,10 +323,18 @@ impl State {
         };
         // Original decoded roots only. This State is paired with the stream's
         // single Decoder throughout; generated/staged requests never enter here.
-        let root_key = self.theorem_judgments.key(request, axiom_policy);
+        let raw_imax_rebuild = levels.has_raw_imax_rebuild();
+        let root_key = if raw_imax_rebuild {
+            None
+        } else {
+            self.theorem_judgments.key(request, axiom_policy)
+        };
         let mut producer_key = root_key;
         let root_work_before = budget.snapshot().work_charged;
         let witness = |work: &mut Working<'_>, bound_naturals| {
+            if raw_imax_rebuild {
+                return Ok(super::kernel::Witness::Inconclusive);
+            }
             super::kernel::different_theorem(
                 &self.environment,
                 request,
@@ -325,6 +344,7 @@ impl State {
                 work.levels,
                 work.budget,
                 bound_naturals,
+                work.session.lane,
             )
             .map_err(Stop::Normalization)
         };
@@ -354,16 +374,77 @@ impl State {
                         work.check_root_scope(request.parameters, &[ty])?;
                     }
                 }
-                let type_path = work.check_type(
-                    ty,
-                    request.kind == Kind::Theorem,
-                    ReductionPath::start(),
-                    scope(),
-                    &self.environment,
-                )?;
+                let sensitive_theorem = raw_imax_rebuild && request.kind == Kind::Theorem;
+                let original_path = if sensitive_theorem {
+                    work.check_type(
+                        request.ty,
+                        false,
+                        ReductionPath::start(),
+                        scope(),
+                        &self.environment,
+                    )?
+                } else {
+                    ReductionPath::start()
+                };
+                let mut checked_body = None;
+                if sensitive_theorem
+                    && let Some(head) = copied_proposition::constant_application(
+                        work,
+                        ty,
+                        scope(),
+                        &self.environment,
+                    )?
+                {
+                    let checked = work.infer_at(
+                        value.ok_or(Stop::Unsupported)?,
+                        ReductionPath::start(),
+                        scope(),
+                        &self.environment,
+                    )?;
+                    // Each independent judgment has enforced its own path limit.
+                    // Raw reflexivity adds no reduction step to their maximum.
+                    if checked.ty == ty || schema_match::nested_key(work, checked.ty, ty)? {
+                        return Ok(());
+                    }
+                    if copied_proposition::sort_against_rigid_proposition(
+                        work,
+                        checked.ty,
+                        head,
+                        original_path,
+                        checked.path,
+                        scope(),
+                        &self.environment,
+                    )? {
+                        return Err(Stop::Judgment(Negative::TypeMismatch));
+                    }
+                    checked_body = Some(checked);
+                }
+                let type_path = work
+                    .check_type(
+                        ty,
+                        request.kind == Kind::Theorem,
+                        ReductionPath::start(),
+                        scope(),
+                        &self.environment,
+                    )
+                    .map_err(|stop| {
+                        if sensitive_theorem {
+                            stop.copied_proposition_failure()
+                        } else {
+                            stop
+                        }
+                    })?
+                    .maximum(original_path);
                 if let Some(value) = value {
-                    let body_type =
-                        work.infer_at(value, ReductionPath::start(), scope(), &self.environment)?;
+                    let body_type = match checked_body {
+                        Some(checked) => checked,
+                        None => work.infer_at(
+                            value,
+                            ReductionPath::start(),
+                            scope(),
+                            &self.environment,
+                        )?,
+                    };
                     let incoming = type_path.maximum(body_type.path);
                     #[cfg(feature = "introspection")]
                     {
@@ -400,7 +481,7 @@ impl State {
                 // The decoded roots themselves, before any route
                 // copies or evaluates them.
                 let kernel_scope = scope();
-                let eligible = super::kernel::eligible(request, &kernel_scope);
+                let eligible = !raw_imax_rebuild && super::kernel::eligible(request, &kernel_scope);
                 if eligible
                     && self
                         .theorem_judgments
@@ -437,6 +518,7 @@ impl State {
                         work.levels,
                         work.budget,
                         Some(&mut self.retention),
+                        work.session.lane,
                     )
                     .map_err(Stop::Normalization)?
                     {
@@ -487,7 +569,7 @@ impl State {
             .work_charged
             .saturating_sub(root_work_before);
         self.theorem_judgments
-            .prepare(producer_key, root_work, self.environment.len(), budget)
+            .prepare(producer_key, root_work, &self.environment, budget)
             .map_err(ResourceError::failure_report)?;
         // Original fields only. All generated syntax/locals/cache retirement
         // succeeded before publication; no fallible check follows insertion.

@@ -30,6 +30,7 @@ pub(super) struct Derived {
     pub phase: Option<Formation>,
     pub checkpoint: Option<SignatureStageCheckpoint>,
     pub recursive: bool,
+    pub elimination: EliminationPermissions,
     pub reflexive: bool,
 }
 impl Derived {
@@ -68,14 +69,17 @@ pub(super) fn derive(
         }
     }
     let parameters = list(request.names, primary.ok_or(Stop::Unsupported)?.parameters)?;
-    let positive = work
+    let result_level = work
         .levels
-        .get(scratch.result.ok_or(ResourceError::Invariant)?, work.budget)?
-        .positive();
+        .get(scratch.result.ok_or(ResourceError::Invariant)?, work.budget)?;
+    output.elimination = EliminationPermissions::new(
+        result_level.positive() == LevelPositive::Proven,
+        result_level.zero() == LevelZero::Zero,
+    );
     // Direction of use: Proven selects the recursor
     // universe shape; NotProven contributes nothing and selects the plain
     // shape below without a negative conclusion.
-    let universe = if positive == LevelPositive::Proven {
+    let universe = if output.elimination.has_large_elim() {
         if parameters.len() != first.parameters.len() + 1
             || !parameters_equal(work.names, &parameters[1..], first.parameters, work.budget)?
             || !fresh_parameter(work.names, first.parameters, parameters[0], work.budget)?

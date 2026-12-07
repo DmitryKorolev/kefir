@@ -93,7 +93,7 @@ answers mean, and how it computes.
 - **Input streams through.** Each declaration is checked as soon as its record
   is read, and the working storage for checking it is released afterwards.
   The export's text is never held whole; each decoded expression is kept as
-  one compact 20-byte row for the rest of the run.
+  one compact 16-byte row for the rest of the run.
 
 ## Build and run
 

@@ -201,23 +201,37 @@ impl Environment {
                 return Err(ResourceError::Invariant.into());
             }
             let ty = expressions.resolve_slot(slot, b)?;
-            return Ok(expressions.with_uncached_universe_substitution(
-                levels,
-                names,
-                Instance {
-                    expression_end: templates.expression_end as usize,
-                    level_end: templates.level_end.get() as usize,
-                    parameters: entry.parameters,
-                    replacements: use_site.arguments,
-                },
-                b,
-                |substitution| substitution.apply(ty),
-            )?);
+            // Empty mapping in this live auxiliary pool: the substitution
+            // visit returns this very handle when its subtree has no parameter.
+            if entry.parameters.is_empty() && !expressions.get(ty, b)?.has_param() {
+                return Ok(ty);
+            }
+            let instance = Instance {
+                expression_end: templates.expression_end as usize,
+                level_end: templates.level_end.get() as usize,
+                parameters: entry.parameters,
+                replacements: use_site.arguments,
+            };
+            let instantiated = if templates.readback {
+                expressions.with_universe_substitution(levels, names, instance, b, |substitution| {
+                    substitution.apply(ty)
+                })
+            } else {
+                expressions.with_template_universe_substitution(
+                    levels,
+                    names,
+                    instance,
+                    b,
+                    |substitution| substitution.apply(ty),
+                )
+            };
+            let instantiated = instantiated?;
+            return Ok(instantiated);
         }
         let TypeSource::Original(ty) = entry.ty else {
             return Err(ResourceError::Invariant.into());
         };
-        if use_site.formation.is_none() {
+        if use_site.formation.is_none() || entry.parameters.is_empty() {
             b.charge_work(1)?;
             if use_site.expression_end > expressions.len()
                 || use_site.level_end > levels.len()
@@ -228,7 +242,7 @@ impl Environment {
             // Installed entries have valid, canonically unique parameters by
             // validation. check_use above still checks every supplied argument,
             // including unused ones. The immutable summary proves transport
-            // identity; no generated/formation template enters this shortcut.
+            // identity. During formation this original source has an empty mapping.
             if !expressions.get(ty, b)?.has_param() {
                 return Ok(ty);
             }
@@ -389,7 +403,9 @@ impl Environment {
         let entry = self.check_use(&site, levels, names, b)?;
         let hint = match entry.kind {
             StoredKind::Ordinary(Kind::Definition) => entry.hint.ok_or(ResourceError::Invariant)?,
-            StoredKind::Ordinary(Kind::Theorem) => Hint::Opaque,
+            StoredKind::Ordinary(Kind::Theorem) if levels.profile().theorems_unfold() => {
+                Hint::Opaque
+            }
             _ => return Ok(None),
         };
         let body = entry.value.ok_or(ResourceError::Invariant)?;
@@ -454,6 +470,9 @@ impl Environment {
             }
             StoredKind::Quotient(role) => return Ok(DeltaStep::Quotient(role)),
             StoredKind::Ordinary(Kind::Axiom | Kind::Opaque) | StoredKind::Signature(_) => {
+                return Ok(DeltaStep::NoDelta);
+            }
+            StoredKind::Ordinary(Kind::Theorem) if !levels.profile().theorems_unfold() => {
                 return Ok(DeltaStep::NoDelta);
             }
             StoredKind::Ordinary(Kind::Definition | Kind::Theorem) => {}

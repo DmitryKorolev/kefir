@@ -92,9 +92,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 // Precharge fixed linear spine passes before extraction. Each
                 // recursive unequal-handle conversion charges its own frame;
                 // nested probes can only narrow this inherited allowance.
-                for _ in 0..n {
-                    self.step()?;
-                }
+                self.precharge_congruence_spine(n)?;
                 let (mut p, mut q) = (sa, sc);
                 for _ in 0..n {
                     let (x, y) = (self.cells[p as usize], self.cells[q as usize]);
@@ -144,7 +142,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         };
         if ca != cc
             || !matches!(self.const_view(ca)?.delta, Some((2, _)))
-            || self.args_fail.contains(&(a, c))
+            || self.args_fail.contains_key(&(a, c))
         {
             return Ok(false);
         }
@@ -169,9 +167,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 }
                 // Preflight before any spine scan/copy. Each unit accounts for
                 // the helper's fixed linear passes; charging flushes coarsely.
-                for _ in 0..n {
-                    self.step()?;
-                }
+                self.precharge_congruence_spine(n)?;
             }
             if self.abbrev_selects_field(ca, n)? {
                 return Ok(false);
@@ -194,8 +190,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 Ok(true)
             }
             Ok(false) => {
-                self.args_fail
-                    .insert((a, c), (), self.b, &mut self.reserved)?;
+                self.remember_failed_argument_probe(a, c)?;
                 Ok(false)
             }
             // Respect the whole attempt's guard even if reached inside this
@@ -203,8 +198,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             Err(KErr::Unsupported) if self.steps <= step_cap() => {
                 // Skip only this optional route for these two values in this
                 // attempt. Ordinary delta still has to establish conversion.
-                self.args_fail
-                    .insert((a, c), (), self.b, &mut self.reserved)?;
+                self.remember_failed_argument_probe(a, c)?;
                 Ok(false)
             }
             Err(KErr::Abort) if self.steps <= self.limit => {

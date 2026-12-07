@@ -1,6 +1,8 @@
 //! One safe family with nonrecursive or supported functional recursive fields and parameters/indices.
 use super::*;
-use crate::check::environment::{Environment, Formation, NullaryMetadata, NullaryRule};
+use crate::check::environment::{
+    EliminationPermissions, Environment, Formation, NullaryMetadata, NullaryRule,
+};
 use crate::decode::primitive_decode::inductives::Inductive;
 use crate::syntax::levels::{LevelPositive, LevelZero};
 mod families;
@@ -755,6 +757,7 @@ impl State {
         let mut matched = true;
         let mut checking_generated = false;
         let mut k = false;
+        let mut elimination = EliminationPermissions::default();
         let mut recursive = false;
         let negative = decoder
             .declaration_session(budget, |work| {
@@ -824,9 +827,12 @@ impl State {
                     // Direction of use: Proven permits the large
                     // recursor shape; NotProven contributes nothing and falls back to the
                     // structural large_fields derivation. `zero` is the total decision.
-                    let large = positive == LevelPositive::Proven
-                        || (constructors.len() <= 1 && s.large_fields);
-                    k = zero == LevelZero::Zero
+                    elimination = EliminationPermissions::new(
+                        positive == LevelPositive::Proven
+                            || (constructors.len() <= 1 && s.large_fields),
+                        zero == LevelZero::Zero,
+                    );
+                    k = elimination.is_impredicative()
                         && constructors.len() == 1
                         && rules[0].num_fields == 0;
                     if recursor.k != k {
@@ -834,7 +840,7 @@ impl State {
                         return Ok(());
                     }
                     let names = &*work.names;
-                    let universe = if large {
+                    let universe = if elimination.has_large_elim() {
                         if rec_parameters.len() != parameters.len() + 1
                             || !parameters_equal(
                                 names,
@@ -1033,6 +1039,7 @@ impl State {
                     num_params: family.num_params,
                     num_indices,
                     k,
+                    elimination,
                     rules,
                 },
                 decoder.syntax().0,

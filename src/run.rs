@@ -12,6 +12,25 @@ use crate::{
 };
 use std::io::{Read, Write};
 
+/// Smallest input that `check_file` pre-scans.
+#[cfg(target_os = "linux")]
+const PRESCAN_MIN_BYTES: u64 = 640 << 20;
+
+/// Whether production pre-scans a regular file of `bytes` bytes.
+#[cfg(target_os = "linux")]
+fn prescan_selected(bytes: u64) -> bool {
+    bytes >= PRESCAN_MIN_BYTES
+}
+
+/// Where release puts its private backing file: the temporary directory.
+fn release_directory() -> std::path::PathBuf {
+    std::env::temp_dir()
+}
+
+/// A renumbered decode contradicted its pre-scan hint: nothing was
+/// published, and the input must be checked again in streaming mode.
+struct Restart;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Ready,
@@ -46,6 +65,7 @@ pub struct Run {
     phase: Phase,
     requested: bool,
     axiom_policy: AxiomPolicy,
+    release: bool,
 }
 impl Run {
     fn identities() -> Identities {
@@ -68,7 +88,27 @@ impl Run {
             phase: Phase::Ready,
             requested: declarations,
             axiom_policy,
+            release: false,
         }
+    }
+    /// Opt in to releasing checked proof rows in `check_file`.
+    ///
+    /// Release keeps each checked theorem's proof rows in a private file in
+    /// the temporary directory instead of in memory, which lowers peak memory
+    /// on large inputs; ids, charges and results are the same with and
+    /// without it. The cost is how storage failures end the run. A failed
+    /// write to the file is found before publishing and reported as an
+    /// internal failure. A proof row that cannot be read back raises SIGBUS,
+    /// whose default action terminates the whole process before `check_file`
+    /// returns an outcome or publishes a report; kefir installs no handler. An
+    /// embedding that cannot accept that should not opt in. The CLI opts in.
+    pub fn with_proof_row_release(mut self) -> Self {
+        self.release = true;
+        self
+    }
+    /// Whether `check_file` may release checked proof rows.
+    pub fn releases_proof_rows(&self) -> bool {
+        self.release
     }
     fn detail(&self) -> Detail {
         if cfg!(feature = "introspection") && self.requested {
@@ -165,24 +205,59 @@ impl Run {
         // whose linear-memory stack is sized at link time to CHECK_STACK.
         #[cfg(target_family = "wasm")]
         {
-            crate::check::environment::kernel::mark_stack_base();
-            return self.check_here(reader, output);
+            return self.check_streaming(reader, output);
         }
         #[cfg(not(target_family = "wasm"))]
+        self.on_check_thread(output, move |this, output| {
+            this.check_streaming(reader, output)
+        })
+    }
+
+    /// Read and check a lean4export file, then publish one report.
+    ///
+    /// On Linux, a regular file of at least 640 MiB is first pre-scanned and
+    /// then checked with renumbered expression ids. Proof rows stay
+    /// in memory unless the run opted in with `with_proof_row_release`; then
+    /// each checked theorem's proof rows are released when the temporary
+    /// directory (`std::env::temp_dir`) is disk-backed. Any other input, a pre-scan that stops, or another
+    /// platform checks the file exactly as `check` would. If the renumbered
+    /// decode contradicts its pre-scan (for example, the file changed), every
+    /// result is discarded and the file is checked again from its start in
+    /// streaming mode; nothing is published before. Verdicts agree in both
+    /// modes with sufficient resources; budget charges may differ slightly.
+    /// Release never changes a charge or a result of a run that completes.
+    pub fn check_file(
+        &mut self,
+        file: &mut std::fs::File,
+        output: &mut (impl Write + Send),
+    ) -> Outcome {
+        #[cfg(target_family = "wasm")]
+        {
+            return self.check_file_here(file, output);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.on_check_thread(output, move |this, output| {
+            this.check_file_here(file, output)
+        })
+    }
+
+    /// Run `check` on one scoped thread with the checking stack.
+    #[cfg(not(target_family = "wasm"))]
+    fn on_check_thread<W: Write + Send>(
+        &mut self,
+        output: &mut W,
+        check: impl FnOnce(&mut Self, &mut W) -> Outcome + Send,
+    ) -> Outcome {
         let checked = std::thread::scope(|scope| {
             let this = &mut *self;
             let output = &mut *output;
             let thread = std::thread::Builder::new()
                 .stack_size(crate::check::environment::kernel::CHECK_STACK)
-                .spawn_scoped(scope, move || {
-                    crate::check::environment::kernel::mark_stack_base();
-                    this.check_here(reader, output)
-                });
+                .spawn_scoped(scope, move || check(this, output));
             thread
                 .ok()
                 .map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
         });
-        #[cfg(not(target_family = "wasm"))]
         match checked {
             Some(outcome) => outcome,
             None => self.emit(
@@ -196,34 +271,131 @@ impl Run {
             ),
         }
     }
-    fn check_here(&mut self, reader: &mut impl Read, output: &mut impl Write) -> Outcome {
+    fn check_streaming(&mut self, reader: &mut impl Read, output: &mut impl Write) -> Outcome {
+        match self.check_here(reader, None, output) {
+            Ok(outcome) => outcome,
+            Err(Restart) => Outcome::InternalError, // no hint, no contradiction
+        }
+    }
+
+    fn check_file_here(&mut self, file: &mut std::fs::File, output: &mut impl Write) -> Outcome {
+        self.check_file_with(file, output, Self::prescan)
+    }
+
+    /// `check_file` with the pre-scan supplied, so tests can give any hint.
+    fn check_file_with(
+        &mut self,
+        file: &mut std::fs::File,
+        output: &mut impl Write,
+        prescan: impl FnOnce(&std::fs::File) -> Option<crate::syntax::expressions::Hint>,
+    ) -> Outcome {
+        use std::io::{Seek, SeekFrom};
         if self.phase != Phase::Ready {
             return Outcome::InternalError;
         }
         if let Some(outcome) = self.bootstrap_error(output) {
             return outcome;
         }
+        // A regular file is checked from byte zero in either mode (the
+        // pre-scan reads at explicit offsets and never moves the position);
+        // any other file is read from where it stands, as `check` reads.
+        let regular = file.metadata().is_ok_and(|m| m.is_file());
+        if regular && file.seek(SeekFrom::Start(0)).is_err() {
+            return self.input_error(InputError::Io, output);
+        }
+        let hint = if regular { prescan(file) } else { None };
+        match self.check_here(file, hint, output) {
+            Ok(outcome) => outcome,
+            Err(Restart) => {
+                // Nothing was published. Discard the attempt whole, including
+                // its budget, and stream the file from its start.
+                let release = self.release;
+                *self = Self::new_with_axiom_policy(self.requested, self.axiom_policy);
+                self.release = release;
+                if file.seek(SeekFrom::Start(0)).is_err() {
+                    return self.input_error(InputError::Io, output);
+                }
+                self.check_streaming(file, output)
+            }
+        }
+    }
+
+    /// Pre-scan of a regular file; None selects streaming mode.
+    /// The production file-size heuristic skips scan overhead on smaller inputs.
+    /// Test builds (unit tests and the six-mode differential's trace test)
+    /// pre-scan every regular file, so renumbered mode is exercised on the
+    /// whole corpus.
+    #[cfg(target_os = "linux")]
+    fn prescan(file: &std::fs::File) -> Option<crate::syntax::expressions::Hint> {
+        const PRESCAN_EVERY_FILE: bool = false;
+        if !PRESCAN_EVERY_FILE && !prescan_selected(file.metadata().ok()?.len()) {
+            return None;
+        }
+        crate::decode::prescan::scan(file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn prescan(_: &std::fs::File) -> Option<crate::syntax::expressions::Hint> {
+        None
+    }
+
+    fn check_here(
+        &mut self,
+        reader: &mut impl Read,
+        hint: Option<crate::syntax::expressions::Hint>,
+        output: &mut impl Write,
+    ) -> Result<Outcome, Restart> {
+        let stack_anchor = 0u8;
+        if self.phase != Phase::Ready {
+            return Ok(Outcome::InternalError);
+        }
+        if let Some(outcome) = self.bootstrap_error(output) {
+            return Ok(outcome);
+        }
         if self.requested && !cfg!(feature = "introspection") {
-            return self.input_error(InputError::Arguments, output);
+            return Ok(self.input_error(InputError::Arguments, output));
         }
         self.phase = Phase::Checking;
         let mut decoder = match Decoder::new(&mut self.budget) {
             Ok(decoder) => decoder,
-            Err(error) => return self.emit(error.failure_report(), None, None, output),
+            Err(error) => return Ok(self.emit(error.failure_report(), None, None, output)),
         };
+        decoder.set_stack_base(&stack_anchor);
+        if let Some(hint) = hint {
+            // A refused reservation leaves the decoder streaming; release
+            // needs the opt-in and a disk-backed temporary directory
+            let directory = self.release.then(release_directory);
+            let _renumbered = decoder.renumber(hint, directory.as_deref());
+        }
         let result = stream::check_with_axiom_policy(
             reader,
             &mut decoder,
             &mut self.budget,
             self.axiom_policy,
         );
+        if decoder.contradicted() {
+            return Err(Restart);
+        }
+        // A failed writeback could have let a released proof row read back
+        // stale: publish an internal failure, never the result.
+        let intact = decoder.backing_intact();
         drop(decoder); // remaining completion owns only report bytes and flat retirement
-        match result {
+        if !intact {
+            return Ok(self.emit(
+                FailureReport {
+                    outcome: FailureOutcome::InternalError,
+                    code: "internal.invariant",
+                },
+                None,
+                None,
+                output,
+            ));
+        }
+        Ok(match result {
             Ok(complete) => {
                 self.phase = Phase::Finished;
                 let detail = self.detail();
                 let Ok(storage) = &mut self.buffers else {
-                    return Outcome::InternalError;
+                    return Ok(Outcome::InternalError);
                 };
                 match storage.publish_acceptance(
                     complete,
@@ -250,7 +422,7 @@ impl Run {
                     output,
                 )
             }
-        }
+        })
     }
     /// CLI unwind boundary only. A begun report attempt can never be retried.
     pub fn report_panic(&mut self, output: &mut impl Write) -> Outcome {

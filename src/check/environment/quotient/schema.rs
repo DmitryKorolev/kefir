@@ -86,7 +86,16 @@ pub(in crate::check::environment) fn build(
     let prop = s.node(ExprKind::Sort(LevelId::ZERO))?;
     let relation = s.relation(&b, prop)?;
     let tail = match role {
-        Role::Type => s.pi(relation, su, false)?,
+        Role::Type => {
+            let quotient_level = s.levels.profile().quotient_level(u);
+            // Keep the sharing between the carrier sort and result sort.
+            let result_sort = if quotient_level == u {
+                su
+            } else {
+                s.node(ExprKind::Sort(quotient_level))?
+            };
+            s.pi(relation, result_sort, false)?
+        }
         Role::Constructor => {
             let quot = s.node(ExprKind::Constant(names[1], &[u]))?;
             // Under A,r,a: Quot A r. The a domain is under A,r.

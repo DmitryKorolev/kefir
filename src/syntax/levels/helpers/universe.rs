@@ -182,6 +182,17 @@ impl<N: OrderedLevelNames> Helpers<'_, N> {
         c: LevelId,
         shared: Option<SharedTable<'_>>,
     ) -> Result<UniverseComparison, ResourceError> {
+        match self.levels.profile() {
+            crate::check::rules::RuleProfile::LeanExport310 => self.compare_ordered(a, c, shared),
+        }
+    }
+
+    fn compare_ordered(
+        &mut self,
+        a: LevelId,
+        c: LevelId,
+        shared: Option<SharedTable<'_>>,
+    ) -> Result<UniverseComparison, ResourceError> {
         self.attempt(|h| {
             if h.structural(a, c)? {
                 return Ok(UniverseComparison::Equal);

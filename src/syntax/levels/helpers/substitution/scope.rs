@@ -246,6 +246,40 @@ impl Expressions {
         })
     }
 }
+impl Map {
+    /// Mark a handle as scheduled in this call's discovery set.
+    #[inline(always)]
+    fn discover(&mut self, a: u32, budget: &mut Budget) -> Result<bool, ResourceError> {
+        if !self.entries.is_empty() {
+            let key = Entry {
+                a,
+                hash: Self::hash(a),
+                value: 0,
+            };
+            let slot = Self::position(&self.entries, key, budget)?;
+            if self.entries[slot].hash != 0 {
+                return Ok(false);
+            }
+            if self.used < self.entries.len() / 4 * 3 {
+                // No mutation or growth separates lookup and insertion. Both
+                // searches visit the same linear run, including its vacant end.
+                // Replay the insertion's unit charges before publishing the key.
+                let mask = self.entries.len() - 1;
+                let home = key.hash as usize & mask;
+                let distance = slot.wrapping_sub(home) & mask;
+                for _ in 0..=distance {
+                    budget.charge_work(1)?;
+                }
+                self.used += 1;
+                self.entries[slot] = key;
+                return Ok(true);
+            }
+        }
+        self.insert(a, 0, budget)?;
+        Ok(true)
+    }
+}
+
 #[inline(always)]
 fn schedule_expression(
     e: &Expressions,
@@ -258,10 +292,9 @@ fn schedule_expression(
     // Discovery has the same scheduled-only meaning as the level set. Coverage
     // depends only on parameters, not binder depth; closedness is checked at each
     // root even if that expression was discovered earlier under a binder.
-    if !e.get(id, b)?.has_param() || discovered.get(id.slot(), b)?.is_some() {
+    if !e.get(id, b)?.has_param() || !discovered.discover(id.slot(), b)? {
         return Ok(());
     }
-    discovered.insert(id.slot(), 0, b)?;
     b.reserve_frames(1)?;
     if let Err(error) = b.grow_vec(pending, pending.len() + 1) {
         b.release_frames(1)?;
@@ -279,12 +312,11 @@ fn schedule(
     b: &mut Budget,
 ) -> Result<(), ResourceError> {
     b.charge_work(1)?;
-    if !levels.get(id, b)?.has_param() || discovered.get(id.slot(), b)?.is_some() {
+    if !levels.get(id, b)?.has_param() || !discovered.discover(id.slot(), b)? {
         return Ok(());
     }
     // A failed insertion/reservation aborts the entire call; it cannot be reused
     // as a completed query. Flat handles avoid occurrence-tree expansion.
-    discovered.insert(id.slot(), 0, b)?;
     b.reserve_frames(1)?;
     if let Err(error) = b.grow_vec(pending, pending.len() + 1) {
         b.release_frames(1)?;

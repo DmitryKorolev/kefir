@@ -515,6 +515,46 @@ impl Budget {
         }
         self.release(old_bytes)
     }
+
+    /// Charge growth of a logical vector of `T` whose charged capacity is
+    /// `*capacity`, exactly as `grow_vec` would for a `Vec<T>` of that capacity:
+    /// the same doubling, copy charge, reserve, release and allocation event.
+    /// `allocate` provides the new capacity physically (or nothing, for storage
+    /// that is already reserved); on its failure the new bytes are released and
+    /// the old capacity kept. Uses this where physical layout differs
+    /// from the streaming vector whose charges it follows.
+    pub(crate) fn grow_logical<T: charged::Charged>(
+        &mut self,
+        capacity: &mut usize,
+        required: usize,
+        allocate: impl FnOnce(usize) -> Result<(), ResourceError>,
+    ) -> Result<(), ResourceError> {
+        if required <= *capacity {
+            return Ok(());
+        }
+        let old = *capacity;
+        let next = old
+            .checked_mul(2)
+            .ok_or(ResourceError::Counter)?
+            .max(required)
+            .max(8);
+        let item = charged::bytes::<T>() as u64;
+        let new_bytes = (next as u64)
+            .checked_mul(item)
+            .ok_or(ResourceError::Counter)?;
+        let old_bytes = (old as u64)
+            .checked_mul(item)
+            .ok_or(ResourceError::Counter)?;
+        self.charge_work(old_bytes.checked_add(1).ok_or(ResourceError::Counter)?)?;
+        self.reserve(new_bytes)?;
+        if let Err(error) = allocate(next) {
+            self.release(new_bytes)?;
+            return Err(error);
+        }
+        self.observe(Event::Allocations, 1);
+        *capacity = next;
+        self.release(old_bytes)
+    }
 }
 
 /// One ledger shared by ALL optional cache tables of one ordinary declaration.

@@ -9,6 +9,7 @@ pub(in super::super) struct RestoredMetadata<'a> {
     pub num_indices: u32,
     pub constructor_params: u32,
     pub nonrecursive: bool,
+    pub elimination: EliminationPermissions,
     pub rules: &'a [NullaryRule],
 }
 
@@ -230,8 +231,14 @@ impl Environment {
                 slot: (recursor_start + member) as u32,
                 family: m.family,
                 rules,
-                k: false,
                 nonrecursive: m.nonrecursive,
+                permissions: InductivePermissions::legacy(
+                    m.elimination,
+                    false,
+                    m.nonrecursive,
+                    m.num_indices,
+                    m.rules,
+                ),
                 num_params,
                 num_indices: m.num_indices,
                 common_prefix,

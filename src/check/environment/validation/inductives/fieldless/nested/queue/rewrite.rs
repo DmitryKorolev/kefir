@@ -1,6 +1,6 @@
 //! Saved-key replacement only. These roots remain unvalidated owner-local syntax.
 //! A replacement keeps every original index handle and is never traversed again.
-//! No result memo is shared between occurrences, constructors, or declarations.
+//! One walk may replay an unchanged handle. Generated replacements remain occurrence-local.
 use super::*;
 use crate::syntax::levels::LevelKind;
 
@@ -151,7 +151,9 @@ impl Queue {
     }
 }
 /// Iterative occurrence walk. Completed pre-replacements are not revisited;
-/// unchanged composites keep exact handles. No expression/result memo exists.
+/// unchanged composites keep exact handles.
+/// Callbacks must give the same result for repeated input handles under
+/// this fixed queue, with no required per-occurrence effects on unchanged nodes.
 pub(super) fn walk(
     root: ExprId,
     work: &mut Working<'_>,
@@ -159,6 +161,7 @@ pub(super) fn walk(
     mut after: impl FnMut(ExprId, &mut Working<'_>) -> Result<ExprId, Stop>,
 ) -> Result<ExprId, Stop> {
     let mut stack = Vec::new();
+    let mut unchanged = WalkMemo::default();
     let mut values = Vec::new();
     let result = (|| {
         push_frame(&mut stack, Frame::Visit(root), work.budget)?;
@@ -166,6 +169,10 @@ pub(super) fn walk(
             work.budget.charge_work(1)?;
             match frame {
                 Frame::Visit(root) => {
+                    if unchanged.contains(root, 0, work.budget)? {
+                        push_frame(&mut values, root, work.budget)?;
+                        continue;
+                    }
                     if let Some(replacement) = before(root, work)? {
                         push_frame(&mut values, replacement, work.budget)?;
                         continue;
@@ -188,9 +195,12 @@ pub(super) fn walk(
                             pop_frame(&mut values, work.budget)?.ok_or(ResourceError::Invariant)?,
                         );
                     }
-                    let root = rebuild(root, changed, work)?;
-                    let root = after(root, work)?;
-                    push_frame(&mut values, root, work.budget)?;
+                    let rebuilt = rebuild(root, changed, work)?;
+                    let output = after(rebuilt, work)?;
+                    if output == root {
+                        unchanged.remember(root, 0, work.budget)?;
+                    }
+                    push_frame(&mut values, output, work.budget)?;
                 }
             }
         }
@@ -202,8 +212,10 @@ pub(super) fn walk(
     })();
     let a = release_stack(stack, work.budget);
     let b = release_stack(values, work.budget);
+    let c = unchanged.slots.retire(work.budget);
     a?;
     b?;
+    c?;
     result
 }
 pub(super) fn rebuild(

@@ -16,7 +16,7 @@ pub(super) fn eligible(
     let metadata = environment
         .inductive(family, scope.before.min(environment.len()), names, b)?
         .ok_or(ResourceError::Invariant)?;
-    if !metadata.nonrecursive || metadata.num_indices != 0 || metadata.constructors.len() != 1 {
+    if !metadata.permissions.has_eta() {
         return Ok(false);
     }
     loop {
@@ -170,8 +170,7 @@ pub(super) fn expand(
                 let [constructor] = metadata.constructors else {
                     return Err(ResourceError::Invariant.into());
                 };
-                if !metadata.nonrecursive
-                    || metadata.num_indices != 0
+                if !metadata.permissions.has_eta()
                     || metadata.num_params as usize != scratch.constructor_arguments.len()
                 {
                     return Err(ResourceError::Invariant.into());

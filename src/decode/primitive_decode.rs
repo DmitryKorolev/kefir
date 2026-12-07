@@ -158,6 +158,7 @@ impl Scratch {
 /// Any failure is terminal: an append followed by failed ID insertion may leave
 /// an unreachable raw node, never a published mapping or reusable session.
 pub(crate) struct Decoder {
+    lane: crate::check::environment::kernel::Lane,
     names: Names,
     levels: Levels,
     expressions: Expressions,
@@ -186,6 +187,22 @@ enum Parsed {
     Inductive,
     Quotient(quotients::Fields),
 }
+/// The value of a canonical decimal spelling (no sign, no leading zero) that
+/// fits u32.
+fn canonical_u32(digits: &[u8]) -> Option<u32> {
+    if digits.is_empty() || digits.len() > 10 || digits.len() > 1 && digits[0] == b'0' {
+        return None;
+    }
+    let mut value = 0u64;
+    for &digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u64::from(digit - b'0');
+    }
+    u32::try_from(value).ok()
+}
+
 impl Decoder {
     /// Read-only original syntax access for the owning semantic validator.
     /// Handles retain this decoder's origin; availability is not checkedness.
@@ -195,6 +212,7 @@ impl Decoder {
 
     pub(crate) fn new(b: &mut Budget) -> Result<Self, ResourceError> {
         Ok(Self {
+            lane: Default::default(),
             names: Names::new(b)?,
             levels: Levels::new(b)?,
             expressions: Expressions::default(),
@@ -206,6 +224,28 @@ impl Decoder {
             metadata_seen: false,
         })
     }
+    /// Number expression rows from a pre-scan hint, before any
+    /// input is decoded. False leaves the decoder in streaming mode.
+    pub(crate) fn renumber(
+        &mut self,
+        hint: crate::syntax::expressions::Hint,
+        release: Option<&std::path::Path>,
+    ) -> bool {
+        self.expressions.renumber(hint, release)
+    }
+    /// The decode contradicted its hint; discard every result.
+    pub(crate) fn contradicted(&self) -> bool {
+        self.expressions.contradicted()
+    }
+    /// Every released proof row was read back exactly (no
+    /// writeback to the backing file failed). False forbids any verdict.
+    pub(crate) fn backing_intact(&self) -> bool {
+        self.expressions.backing_intact()
+    }
+    pub(crate) fn set_stack_base(&mut self, anchor: &u8) {
+        self.lane.set_stack_base(anchor);
+    }
+
     /// One grammar/reference pass selects syntax or a temporary declaration.
     /// The fixed-chunk framer must precharge all record bytes before this call;
     /// lexical scans rely on that invariant. Input spans cannot survive scratch
@@ -221,7 +261,16 @@ impl Decoder {
             return Err(error);
         }
         self.metadata_seen = false;
-        match self.decode(input, scratch, b) {
+        let parsed = self.decode(input, scratch, b);
+        // A declaration record closes its block. Every earlier
+        // declaration has been checked, so earlier blocks' proof rows may go.
+        if matches!(
+            parsed,
+            Ok(Parsed::Quotient(_) | Parsed::Inductive | Parsed::Declaration(_))
+        ) {
+            self.expressions.declaration_decoded();
+        }
+        match parsed {
             Ok(Parsed::Syntax(published)) => Ok(Item::Syntax(published)),
             Ok(Parsed::Quotient(fields)) => Ok(Item::Quotient(quotients::Request {
                 role: fields.role,
@@ -361,6 +410,16 @@ impl Decoder {
                     .levels
                     .append(value, &self.names, b)
                     .map_err(|e| fail(Cause::Resource(e)))?;
+                if let LevelKind::Param(name) = value {
+                    self.levels
+                        .observe_decoded_param(name, level, &self.names, b)
+                        .map_err(|e| fail(Cause::Resource(e)))?;
+                }
+                if matches!(kind, Kind::IMax) {
+                    self.levels
+                        .observe_input_imax(level)
+                        .map_err(|e| fail(Cause::Resource(e)))?;
+                }
                 insert_id(&mut self.level_ids, level.slot(), b)
                     .map_err(|e| fail(index_error(e)))?;
                 Published::Level(level)
@@ -379,12 +438,18 @@ impl Decoder {
                 // Valid schemas fix the named slots: name/type/body/value for
                 // binders and lets, typeName/struct for projections. Their order
                 // in JSON is irrelevant. These handles remain syntax only.
+                // A renumbered row's number must be the next export
+                // number; a non-canonical spelling never is.
+                let export = pending
+                    .id_number
+                    .or_else(|| canonical_u32(id))
+                    .unwrap_or(u32::MAX);
                 let expr = |position: usize, b: &mut Budget| {
                     let slot = pending.refs[position]
                         .ok_or_else(|| fail(Cause::Resource(ResourceError::Invariant)))?
                         .slot;
                     self.expressions
-                        .resolve_slot(slot, b)
+                        .resolve_export(slot, b)
                         .map_err(|e| fail(Cause::Resource(e)))
                 };
                 let appended = if matches!(kind, Kind::App) {
@@ -395,13 +460,14 @@ impl Decoder {
                         .slot;
                     let function = self
                         .expressions
-                        .resolve_slot(first()?, b)
+                        .resolve_export(first()?, b)
                         .map_err(|e| fail(Cause::Resource(e)))?;
                     let argument = self
                         .expressions
-                        .resolve_slot(second, b)
+                        .resolve_export(second, b)
                         .map_err(|e| fail(Cause::Resource(e)))?;
-                    self.expressions.append_application(function, argument, b)
+                    self.expressions
+                        .append_application_export(export, function, argument, b)
                 } else {
                     let value = match kind {
                         Kind::Bvar => {
@@ -433,10 +499,10 @@ impl Decoder {
                                 .slot;
                             ExprKind::App(
                                 self.expressions
-                                    .resolve_slot(first()?, b)
+                                    .resolve_export(first()?, b)
                                     .map_err(|e| fail(Cause::Resource(e)))?,
                                 self.expressions
-                                    .resolve_slot(second, b)
+                                    .resolve_export(second, b)
                                     .map_err(|e| fail(Cause::Resource(e)))?,
                             )
                         }
@@ -523,11 +589,16 @@ impl Decoder {
                         }
                         _ => unreachable!("expression kind matched above"),
                     };
-                    self.expressions.append(value, &self.levels, &self.names, b)
+                    self.expressions
+                        .append_export(export, value, &self.levels, &self.names, b)
                 };
                 let expression = appended.map_err(|error| fail(expression_error(error)))?;
-                insert_id(&mut self.expression_ids, expression.slot(), b)
-                    .map_err(|e| fail(index_error(e)))?;
+                insert_id(
+                    &mut self.expression_ids,
+                    self.expressions.index_slot(expression),
+                    b,
+                )
+                .map_err(|e| fail(index_error(e)))?;
                 Published::Expr(expression)
             }
         };

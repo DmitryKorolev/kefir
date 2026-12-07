@@ -5,7 +5,7 @@
 use super::{Budget, NameId, ResourceError};
 
 mod open;
-pub(super) use open::{Cursor, Lexical};
+pub(super) use open::{Cursor, DEPTH, EXPENSIVE, Lexical};
 
 const SLOTS: usize = 4096;
 const PENDING: usize = 32;
@@ -35,11 +35,11 @@ pub(super) struct SourceJudgments {
 
 impl SourceJudgments {
     pub(super) fn contains(&self, expr: u32, params: &[NameId]) -> bool {
-        self.matching(expr, params).is_some_and(|row| row.confirmed)
+        self.matching(SLOTS + slot(expr), expr, params).is_some()
     }
 
-    fn matching(&self, expr: u32, params: &[NameId]) -> Option<&Key> {
-        self.slots.get(slot(expr)).filter(|row| {
+    fn matching(&self, index: usize, expr: u32, params: &[NameId]) -> Option<&Key> {
+        self.slots.get(index).filter(|row| {
             row.expr == expr
                 && row.arity_plus_one as usize == params.len().saturating_add(1)
                 && row.params.iter().zip(params).all(|(&a, b)| a == b.0)
@@ -59,21 +59,21 @@ impl SourceJudgments {
             expr,
             arity_plus_one: params.len() as u8 + 1,
             // Only installed observations can confirm this completed check.
-            confirmed: self.matching(expr, params).is_some(),
+            confirmed: self.matching(slot(expr), expr, params).is_some(),
             ..Key::default()
         };
         for (a, b) in row.params.iter_mut().zip(params) {
             *a = b.0;
         }
         // Prepay the bounded pending scan and eventual installation write.
-        budget.charge_work(self.pending.len() as u64 + 1)?;
+        budget.charge_work(self.pending.len() as u64 + 1 + u64::from(row.confirmed))?;
         if self.pending.contains(&row) {
             return Ok(());
         }
         if self.slots.is_empty() {
-            budget.grow_vec(&mut self.slots, SLOTS)?;
-            budget.charge_work(SLOTS as u64)?;
-            self.slots.resize(SLOTS, Key::default());
+            budget.grow_vec(&mut self.slots, 2 * SLOTS)?;
+            budget.charge_work((2 * SLOTS) as u64)?;
+            self.slots.resize(2 * SLOTS, Key::default());
         }
         if self.pending.capacity() == 0 {
             budget.grow_vec(&mut self.pending, PENDING)?;
@@ -90,7 +90,14 @@ impl SourceJudgments {
     pub(super) fn publish(&mut self) {
         self.open.publish();
         for row in self.pending.drain(..) {
-            self.slots[slot(row.expr)] = row;
+            let index = slot(row.expr);
+            self.slots[index] = row;
+            // Both banks belong to this same committed State. Only a staged
+            // check with a matching *previously installed* observation may
+            // publish a confirmed key. A first sighting cannot displace one.
+            if row.confirmed {
+                self.slots[SLOTS + index] = row;
+            }
         }
     }
 

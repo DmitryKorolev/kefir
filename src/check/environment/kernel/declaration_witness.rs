@@ -353,6 +353,7 @@ pub(in crate::check::environment) fn different(
     levels: &mut Levels,
     budget: &mut Budget,
     bound_naturals: bool,
+    lane: &mut super::Lane,
 ) -> Result<Witness, super::super::normalization::HeadError> {
     if request.kind != Kind::Theorem || !request.parameters.is_empty() || !eligible(request, scope)
     {
@@ -384,6 +385,7 @@ pub(in crate::check::environment) fn different(
             budget,
             false,
             true,
+            lane,
         )? == Witness::Different
     {
         return Ok(Witness::Different);
@@ -398,6 +400,7 @@ pub(in crate::check::environment) fn different(
         budget,
         bound_naturals,
         false,
+        lane,
     )
 }
 
@@ -412,8 +415,9 @@ fn attempt(
     budget: &mut Budget,
     bound_naturals: bool,
     symbolic: bool,
+    lane: &mut super::Lane,
 ) -> Result<Witness, super::super::normalization::HeadError> {
-    let mut k = Kernel::new(environment, names, exprs, levels, budget, scope);
+    let mut k = Kernel::new_in(environment, names, exprs, levels, budget, scope, lane);
     let mut schedule = Schedule {
         symbolic: symbolic.then_some(NONE),
         bound_naturals,
@@ -427,7 +431,7 @@ fn attempt(
     });
     let steps = k.steps - k.charged;
     let reserved = k.reserved;
-    k.retire_arena();
+    k.retire_into(&mut lane.arena);
     drop(k);
     let charge = budget.charge_work(steps);
     let release = budget.release(reserved);

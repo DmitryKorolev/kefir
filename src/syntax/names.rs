@@ -216,6 +216,26 @@ impl Names {
         self.entries[hole] = Entry::default();
         Ok(())
     }
+    /// Exact suffix lookup for a known spelling. Reading a header suffices
+    /// for a tag or length mismatch. The name owns its immutable payload.
+    pub(crate) fn prefix_with_string(
+        &self,
+        id: NameId,
+        suffix: &str,
+        b: &mut Budget,
+    ) -> Result<Option<NameId>, ResourceError> {
+        b.observe(crate::resource::Event::TableLookups, 1);
+        let n = self.get(id)?;
+        let compare = n.tag == 2 && n.len as usize == suffix.len();
+        b.charge_work(1 + if compare { u64::from(n.len) } else { 0 })?;
+        match n.tag {
+            0..=2 => {
+                Ok((compare && self.payload(n) == suffix.as_bytes()).then_some(NameId(n.prefix)))
+            }
+            _ => Err(ResourceError::Invariant),
+        }
+    }
+
     /// Exact raw prefix/component view; anonymous is the sole absent component.
     pub(crate) fn view(
         &self,

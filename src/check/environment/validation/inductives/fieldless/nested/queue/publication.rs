@@ -21,6 +21,7 @@ impl Queue {
         }
         output.before = environment.len();
         output.recursive = derived.recursive;
+        output.elimination = derived.elimination;
         for &index in &order.families {
             push(&mut output.families, index, work.budget)?;
         }

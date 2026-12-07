@@ -171,7 +171,7 @@ impl Job {
                     work.levels,
                     work.names,
                     work.context,
-                    Some((templates, &mut work.caches)),
+                    Some((templates, &mut work.session.caches)),
                     if scope.formation.is_none() {
                         Some(plans)
                     } else {
@@ -212,10 +212,11 @@ impl Job {
                 work.levels,
                 work.names,
                 work.context,
-                &mut work.caches,
+                &mut work.session.caches,
                 work.budget,
                 universes,
                 prefix_trial,
+                work.session.lane,
             )? {
                 comparison::Demand::Head { root, incoming } => {
                     Step::Need(Seed::Head(root, incoming))
@@ -333,10 +334,10 @@ impl Job {
     fn abandon(self, work: &mut Working<'_>) -> Result<(), Stop> {
         match self.owner {
             Owner::Inference(owner) | Owner::Observation(owner) => {
-                owner.abandon(work.budget, &mut work.caches)
+                owner.abandon(work.budget, &mut work.session.caches)
             }
             Owner::Head(owner, _) => Ok(owner.abandon(work.budget)?),
-            Owner::Comparison(owner) => Ok(owner.abandon(&mut work.caches, work.budget)?),
+            Owner::Comparison(owner) => Ok(owner.abandon(&mut work.session.caches, work.budget)?),
             Owner::Finite(owned) => finite::retire(owned, work),
             Owner::Vacant => Err(ResourceError::Invariant.into()),
         }
@@ -344,10 +345,10 @@ impl Job {
     fn retire(self, work: &mut Working<'_>) -> Result<(), Stop> {
         let result = match self.owner {
             Owner::Inference(owner) | Owner::Observation(owner) => {
-                owner.retire(work.budget, &mut work.caches)
+                owner.retire(work.budget, &mut work.session.caches)
             }
             Owner::Head(owner, _) => Ok(owner.retire(work.budget)?),
-            Owner::Comparison(owner) => Ok(owner.retire(&mut work.caches, work.budget)?),
+            Owner::Comparison(owner) => Ok(owner.retire(&mut work.session.caches, work.budget)?),
             Owner::Finite(owned) => finite::retire(owned, work),
             Owner::Vacant => Err(ResourceError::Invariant.into()),
         };
@@ -981,16 +982,16 @@ pub(super) fn run(
     failure = machine::select_failure([
         failure,
         templates
-            .retire(&mut work.caches, work.budget)
+            .retire(&mut work.session.caches, work.budget)
             .err()
             .map(Stop::Resource),
         heads.retire(work).err().map(Stop::Resource),
         plans
-            .retire(&mut work.caches, work.budget)
+            .retire(&mut work.session.caches, work.budget)
             .err()
             .map(Stop::Resource),
         universes
-            .retire(&mut work.caches, work.budget)
+            .retire(&mut work.session.caches, work.budget)
             .err()
             .map(Stop::Resource),
     ]);

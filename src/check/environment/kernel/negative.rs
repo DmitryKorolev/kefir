@@ -335,6 +335,7 @@ pub(in crate::check::environment) fn different(
     exprs: &Expressions,
     levels: &mut Levels,
     budget: &mut Budget,
+    lane: &mut super::Lane,
 ) -> Result<Option<Evidence>, super::super::normalization::HeadError> {
     if scope.mode != Mode::Safe || scope.formation.is_some() || !scope.parameters.is_empty() {
         return Ok(None);
@@ -364,7 +365,7 @@ pub(in crate::check::environment) fn different(
         scope.expression_end,
         scope.level_end,
     )?;
-    let mut k = Kernel::new(environment, names, exprs, levels, budget, scope);
+    let mut k = Kernel::new_in(environment, names, exprs, levels, budget, scope, lane);
     k.checked_context = open.then_some(locals);
     k.neutral_head_only = open;
     let result = (|| {
@@ -378,7 +379,7 @@ pub(in crate::check::environment) fn different(
     })();
     let steps = k.steps - k.charged;
     let reserved = k.reserved;
-    k.retire_arena();
+    k.retire_into(&mut lane.arena);
     drop(k);
     let charge = budget.charge_work(steps);
     let release = budget.release(reserved);

@@ -215,7 +215,7 @@ impl RootCaches {
         &mut self,
         key: Option<RequestKey<'_>>,
         work: u64,
-        slot: usize,
+        environment: &super::super::Environment,
         budget: &mut Budget,
     ) -> Result<(), ResourceError> {
         self.require_ready()?;
@@ -224,7 +224,7 @@ impl RootCaches {
         {
             self.expensive.prepare(Some(compact), work, budget)
         } else {
-            self.moderate.prepare(key, work, slot, budget)
+            self.moderate.prepare(key, work, environment, budget)
         }
     }
 

@@ -42,26 +42,16 @@ impl Expressions {
         b: &mut Budget,
         body: impl FnOnce(&mut ExpressionSubstitution<'_, '_, '_, '_, N>) -> Result<T, ExpressionError>,
     ) -> Result<T, ExpressionError> {
-        if instance.expression_end > self.len() {
-            return Err(ResourceError::Invariant.into());
-        }
-        levels.with_substitution(
-            names,
-            instance.level_end,
-            instance.parameters,
-            instance.replacements,
-            b,
-            |levels| self.with_expression_substitution(levels, instance.expression_end, body),
-        )?
+        self.with_universe_substitution_mode::<N, T, true>(levels, names, instance, b, body)
     }
 
-    /// Template construction: reconstruct each parameter-dependent
-    /// expression occurrence and every surviving fresh level independently.
-    /// A level result that predates this operation may be returned again.
+    /// Template construction: reconstruct every surviving fresh
+    /// expression and level independently. Reuse of old results is scoped to
+    /// this operation and follows the rules of the owning syntax store.
     /// The caller validates an immutable owned template frontier, including any
     /// generated pool's phase and lifetime. This operation does not grant typing
     /// authority or permit relabeling generated roots as imported templates.
-    pub(crate) fn with_uncached_universe_substitution<N: LevelNames, T>(
+    pub(crate) fn with_template_universe_substitution<N: LevelNames, T>(
         &mut self,
         levels: &mut Levels,
         names: &N,
@@ -135,8 +125,20 @@ impl<N: LevelNames, const CACHED: bool> ExpressionSubstitution<'_, '_, '_, '_, N
     fn cached(&self) -> bool {
         CACHED
     }
-    fn remember(&mut self, source: ExprId, result: ExprId) -> Result<(), ResourceError> {
-        if self.cached() {
+    fn reuse_unchanged(&self, source_depth: u32) -> bool {
+        !CACHED && source_depth >= 8 && self.levels.h.levels.len() == self.levels.existing_end
+    }
+
+    fn remember(
+        &mut self,
+        source: ExprId,
+        result: ExprId,
+        source_depth: u32,
+    ) -> Result<(), ResourceError> {
+        // An unchanged expression witnesses unchanged child handles, and the
+        // watermark excludes fresh levels anywhere earlier in this operation.
+        // Template reconstruction never shares an emitted expression row.
+        if self.cached() || (source == result && self.reuse_unchanged(source_depth)) {
             self.memo
                 .insert(source.slot(), result.slot(), self.levels.h.budget)?;
         }
@@ -207,7 +209,8 @@ impl<N: LevelNames, const CACHED: bool> ExpressionSubstitution<'_, '_, '_, '_, N
                         self.result(id)?;
                         continue;
                     }
-                    if let Some(e) = if self.cached() {
+                    let source_depth = if CACHED { 0 } else { node.depth() };
+                    if let Some(e) = if self.cached() || self.reuse_unchanged(source_depth) {
                         self.memo.get(id.slot(), self.levels.h.budget)?
                     } else {
                         None
@@ -291,13 +294,14 @@ impl<N: LevelNames, const CACHED: bool> ExpressionSubstitution<'_, '_, '_, '_, N
                         }
                     };
                     if let Some(result) = leaf {
-                        self.remember(id, result)?;
+                        self.remember(id, result, source_depth)?;
                         self.result(result)?;
                     }
                 }
                 Frame::Finish(_) => {
                     let last = self.pop()?;
                     let node = self.expressions.get(id, self.levels.h.budget)?;
+                    let source_depth = if CACHED { 0 } else { node.depth() };
                     // Only scalar fields and child handles are borrowed here;
                     // literals/constants finish in the leaf branch above.
                     let result = match node.kind(
@@ -347,7 +351,7 @@ impl<N: LevelNames, const CACHED: bool> ExpressionSubstitution<'_, '_, '_, '_, N
                         }
                         _ => return Err(ResourceError::Invariant.into()),
                     };
-                    self.remember(id, result)?;
+                    self.remember(id, result, source_depth)?;
                     self.result(result)?;
                 }
             }

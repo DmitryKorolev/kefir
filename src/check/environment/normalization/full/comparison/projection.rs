@@ -86,7 +86,7 @@ pub(super) fn field(
     let metadata = environment
         .inductive(family, scope.before.min(environment.len()), names, budget)?
         .ok_or(HeadError::Unsupported)?;
-    let [constructor] = metadata.constructors else {
+    let Some(constructor) = metadata.projection_constructor() else {
         return Err(HeadError::Unsupported);
     };
     if field >= constructor.num_fields {

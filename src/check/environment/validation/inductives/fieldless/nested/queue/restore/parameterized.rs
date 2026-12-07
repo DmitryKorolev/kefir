@@ -34,6 +34,7 @@ impl Restorer<'_> {
             }
         }
         let mut stack = Vec::new();
+        let mut unchanged = WalkMemo::default();
         let mut values = Vec::new();
         let result = (|| {
             push_frame(&mut stack, Frame::Visit(root, 0), work.budget)?;
@@ -41,6 +42,18 @@ impl Restorer<'_> {
                 work.budget.charge_work(1)?;
                 match frame {
                     Frame::Visit(root, depth) => {
+                        if unchanged.contains(root, depth, work.budget)? {
+                            push_frame(
+                                &mut values,
+                                Value {
+                                    root,
+                                    pending: None,
+                                    consumed: 0,
+                                },
+                                work.budget,
+                            )?;
+                            continue;
+                        }
                         let children = children(root, work)?;
                         if children[0].is_none() {
                             let value = self.leaf(root, work)?;
@@ -91,6 +104,7 @@ impl Restorer<'_> {
                         {
                             return Err(Stop::Unsupported);
                         }
+                        let original = root;
                         let root = rewrite::rebuild(root, changed, work)?;
                         let value = if let Some((recipe, consumed)) = pending[0] {
                             if depth < self.term_parameters {
@@ -125,6 +139,9 @@ impl Restorer<'_> {
                                 consumed: 0,
                             }
                         };
+                        if value.root == original && value.pending.is_none() {
+                            unchanged.remember(original, depth, work.budget)?;
+                        }
                         push_frame(&mut values, value, work.budget)?;
                     }
                 }
@@ -141,7 +158,8 @@ impl Restorer<'_> {
         // Both buffers retire on every route, preserving the operation cause.
         let a = release_stack(stack, work.budget);
         let b = release_stack(values, work.budget);
-        for cleanup in [a, b] {
+        let c = unchanged.slots.retire(work.budget);
+        for cleanup in [a, b, c] {
             if let Err(error) = cleanup {
                 work.record_nested_retirement(Err(error));
                 return result.and(Err(error.into()));

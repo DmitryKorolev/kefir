@@ -3,6 +3,169 @@
 use super::*;
 
 impl<'e, 'w> Kernel<'e, 'w> {
+    /// The name selects a supplier. Only its committed issuer bit, original
+    /// source, matching parameters and full lexical comparison authorize reuse.
+    pub(super) fn checked_equation_body(&mut self, theorem: NameId) -> R<Option<(ExprId, ExprId)>> {
+        let Some(parent) = self.names.prefix_with_string(theorem, "eq_1", self.b)? else {
+            return Ok(None);
+        };
+        let Some(sig) = self.env.lookup(parent, self.before, self.names, self.b)? else {
+            return Ok(None);
+        };
+        let (Some(slot), Some(root)) = (sig.slot, sig.value) else {
+            return Ok(None);
+        };
+        if sig.kind != StoredKind::Ordinary(Kind::Definition)
+            || !self.env.entries[slot as usize].checked_original_judgment
+            || sig.parameters.len() != self.params.len()
+        {
+            return Ok(None);
+        }
+        self.b.charge_work(self.params.len() as u64)?;
+        if sig.parameters != self.params {
+            return Ok(None);
+        }
+        let mut id = root;
+        for depth in 0..=source_judgments::DEPTH {
+            let node = self.exprs.get(id, self.b)?;
+            if node.is_application() {
+                if sig.safety == Safety::Safe
+                    && !self.levels.has_raw_imax_rebuild()
+                    && let TypeSource::Original(ty) = sig.ty
+                {
+                    self.equation_carrier = self.original_pi_carrier(ty, depth)?;
+                }
+                return Ok(Some((root, id)));
+            }
+            let ExprKind::Lambda(_, _, body, _) = node.kind(self.exprs, self.levels, self.b)?
+            else {
+                break;
+            };
+            id = body;
+        }
+        Ok(None)
+    }
+
+    // Inversion of the producer's completed original Pi formation establishes
+    // a type at the terminal expression under these exact syntactic domains.
+    // The consumer still has to reconstruct that full context on a hit.
+    fn original_pi_carrier(&mut self, ty: ExprId, depth: usize) -> R<Option<(ExprId, ExprId)>> {
+        let mut id = ty;
+        self.b.charge_work(1 + depth as u64)?;
+        for _ in 0..depth {
+            let n = self.exprs.get(id, self.b)?;
+            let ExprKind::Pi(_, _, body, _) = n.kind(self.exprs, self.levels, self.b)? else {
+                return Ok(None);
+            };
+            id = body;
+        }
+        let n = self.exprs.get(id, self.b)?;
+        Ok((n.is_application() && n.loose_range() != 0 && !n.has_free()).then_some((ty, id)))
+    }
+
+    /// Some means the direct constant has this exact original type and ordered
+    /// identity arguments. The payload says whether its checked source can
+    /// discharge formation. Every theorem still checks its current proof body.
+    pub(super) fn checked_alias_source(&mut self, request: &Request<'_>) -> R<Option<bool>> {
+        let Some(body) = request.value else {
+            return Ok(None);
+        };
+        if !matches!(request.kind, Kind::Definition | Kind::Theorem)
+            || body.slot() as usize >= self.expression_end
+            || request.ty.slot() as usize >= self.expression_end
+        {
+            return Ok(None);
+        }
+        let node = self.exprs.get(body, self.b)?;
+        let ExprKind::Constant(name, arguments) = node.kind(self.exprs, self.levels, self.b)?
+        else {
+            return Ok(None);
+        };
+        let site = ConstantUse {
+            name,
+            arguments,
+            parameters: self.params,
+            before: self.before,
+            formation: None,
+            mode: self.mode,
+            expression_end: self.expression_end,
+            level_end: self.level_end,
+        };
+        let signature = match self.env.check_use(&site, self.levels, self.names, self.b) {
+            Ok(s) => s,
+            Err(UseError::Resource(e)) => return Err(e.into()),
+            Err(_) => return Ok(None),
+        };
+        let Some(slot) = signature.slot else {
+            return Ok(None);
+        };
+        if signature.kind != StoredKind::Ordinary(request.kind)
+            || signature.ty != TypeSource::Original(request.ty)
+            || signature.parameters.len() != self.params.len()
+        {
+            return Ok(None);
+        }
+        // check_use proved arity. Prepay the extra identity comparisons once.
+        self.b.charge_work(arguments.len() as u64)?;
+        for ((&level, &formal), &caller) in
+            arguments.iter().zip(signature.parameters).zip(self.params)
+        {
+            if formal != caller
+                || level.slot() as usize >= self.level_end
+                || !matches!(self.levels.get(level, self.b)?.kind(), LevelKind::Param(n) if n == formal)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(
+            request.kind == Kind::Definition
+                || self.env.entries[slot as usize].checked_original_judgment,
+        ))
+    }
+
+    /// The matcher proved that the alias and its supplier share the original
+    /// statement and ordered formals. Every effective formal must preserve its
+    /// sole decoded handle, so substitution preserves even compound levels in
+    /// this statement. The memo key remains the real constant and instance.
+    pub(super) fn seed_alias_type(&mut self, body: ExprId, expected: u32) -> R<()> {
+        if self.params.is_empty() || self.levels.has_raw_imax_rebuild() {
+            return Ok(());
+        }
+        let value = self.eval(body, 0, 0)?;
+        let Val::Const { ci, li, spine: 0 } = self.vals[value as usize] else {
+            return Ok(());
+        };
+        if li == 0 || self.const_type.contains_key(&(ci, li)) {
+            return Ok(());
+        }
+        let params = self.const_view(ci)?.params;
+        if params.len() != self.li_levels(li).len() {
+            return Err(ResourceError::Invariant.into());
+        }
+        self.b.charge_work(
+            (params.len() as u64)
+                .checked_mul(Levels::DECODED_PARAM_SEARCH_WORK)
+                .ok_or(ResourceError::Counter)?,
+        )?;
+        for (i, &formal) in params.iter().enumerate() {
+            let canonical = self.names.summary(formal, self.b)?.canonical;
+            if !self
+                .levels
+                .unique_decoded_param(canonical, self.li_levels(li)[i])
+            {
+                return Ok(());
+            }
+        }
+        map_put(
+            self.b,
+            &mut self.reserved,
+            &mut self.const_type,
+            (ci, li),
+            expected,
+        )?;
+        Ok(())
+    }
+
     pub(super) fn canon(&mut self, n: NameId) -> R<u32> {
         Ok(self.names.summary(n, self.b)?.canonical)
     }
@@ -102,7 +265,25 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     None
                 }
             },
-            _ => None,
+            TypeSource::Auxiliary(slot) => {
+                // Only this live phase's checked signature supplies a type.
+                // Its template and level pools are immutable until this
+                // query retires. const_type evaluates it at the use's levels.
+                if self.checked_context.is_none() || self.formation.is_none() {
+                    return no();
+                }
+                let pool = env
+                    .stage
+                    .and_then(|stage| stage.auxiliary)
+                    .ok_or(ResourceError::Invariant)?;
+                if slot >= pool.expression_end
+                    || pool.expression_end as usize > self.exprs.len()
+                    || pool.level_end.get() as usize > self.levels.len()
+                {
+                    return Err(ResourceError::Invariant.into());
+                }
+                Some(self.exprs.resolve_slot(slot, self.b)?)
+            }
         };
         let delta = match (sig.kind, sig.value) {
             (StoredKind::Ordinary(Kind::Definition), Some(_)) => Some(match sig.hint {
@@ -127,7 +308,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     (1, h)
                 }
             }),
-            (StoredKind::Ordinary(Kind::Theorem), Some(_)) => Some((0, 0)),
+            (StoredKind::Ordinary(Kind::Theorem), Some(_))
+                if self.levels.profile().theorems_unfold() =>
+            {
+                Some((0, 0))
+            }
             _ => None,
         };
         let mut info = CInfo {
@@ -162,11 +347,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                                     self.names,
                                     self.b,
                                 )?
-                                .is_some_and(|i| {
-                                    i.nonrecursive
-                                        && i.num_indices == 0
-                                        && i.constructors.len() == 1
-                                }),
+                                .is_some_and(|i| i.permissions.has_eta()),
                         common: r.common_prefix,
                         cparams: r.constructor_params,
                         nidx: r.num_indices,
@@ -187,6 +368,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         nparams: i.num_params,
                         nidx: i.num_indices,
                         nonrecursive: i.nonrecursive,
+                        permissions: i.permissions,
                         ctors: i.constructors,
                     });
                 }

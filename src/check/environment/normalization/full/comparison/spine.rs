@@ -29,7 +29,7 @@ pub(super) enum Prepared {
     Unavailable,
 }
 
-pub(super) fn intrinsic_candidate(
+pub(crate) fn intrinsic_candidate(
     name: crate::syntax::levels::NameId,
     names: &Names,
     b: &mut Budget,
@@ -1367,8 +1367,7 @@ pub(super) fn unit_eligible(
                 // Field counts come from the checked constructor telescopes.
                 // With no fields, there cannot be a recursive field. Indices
                 // still forbid unit eta, independently of the field count.
-                return Ok(family.nonrecursive
-                    && family.num_indices == 0
+                return Ok(family.permissions.has_eta()
                     && family.num_params == parameters
                     && matches!(family.constructors, [constructor] if constructor.num_fields == 0));
             }
@@ -1497,8 +1496,7 @@ pub(super) fn local_pair_prepare(
                 if ctor.index != 0 {
                     return Err(ResourceError::Invariant.into());
                 }
-                if !family.nonrecursive
-                    || family.num_indices != 0
+                if !family.permissions.has_eta()
                     || pairs.len() as u64
                         != u64::from(family.num_params) + u64::from(rule.num_fields)
                 {

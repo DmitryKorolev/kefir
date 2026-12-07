@@ -19,6 +19,7 @@ pub(super) struct Publication {
     pub recursors: Vec<Recursor>,
     pub before: usize,
     pub recursive: bool,
+    pub elimination: EliminationPermissions,
     pub ready: bool,
 }
 impl Publication {
@@ -127,6 +128,7 @@ impl Publication {
                     num_indices: row.indices,
                     constructor_params: row.constructor_params,
                     nonrecursive: !self.recursive,
+                    elimination: self.elimination,
                     rules: rule_slice
                         .get(offset..end)
                         .ok_or(ResourceError::Invariant)?,

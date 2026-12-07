@@ -201,7 +201,7 @@ impl Cache {
             let bytes = cap
                 .checked_mul(crate::resource::charged::bytes::<Entry>())
                 .ok_or(ResourceError::Counter)? as u64;
-            if !work.budget.has_storage_headroom(bytes) || !work.caches.reserve(bytes)? {
+            if !work.budget.has_storage_headroom(bytes) || !work.session.caches.reserve(bytes)? {
                 self.stopped = true;
                 return Ok(());
             }
@@ -212,7 +212,7 @@ impl Cache {
                 // excess capacity that was never admitted to either ledger.
                 let allocated = next.capacity() != 0;
                 drop(next);
-                let cache = work.caches.release(bytes);
+                let cache = work.session.caches.release(bytes);
                 let storage = if allocated {
                     work.budget.release(bytes)
                 } else {
@@ -241,12 +241,12 @@ impl Cache {
                 Ok(())
             })();
             if let Err(error) = grown {
-                let cleanup = release(next, &mut work.caches, work.budget).err();
+                let cleanup = release(next, &mut work.session.caches, work.budget).err();
                 return Err(select(error, cleanup));
             }
             release(
                 std::mem::replace(&mut self.entries, next),
-                &mut work.caches,
+                &mut work.session.caches,
                 work.budget,
             )?;
             self.used = retained;
@@ -273,7 +273,7 @@ impl Cache {
         Ok(())
     }
     pub(super) fn retire(self, work: &mut Working<'_>) -> Result<(), ResourceError> {
-        release(self.entries, &mut work.caches, work.budget)
+        release(self.entries, &mut work.session.caches, work.budget)
     }
 }
 fn release(

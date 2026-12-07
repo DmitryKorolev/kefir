@@ -65,7 +65,7 @@ impl<'r, 'd, R: Read, E: Copy> Stream<'r, 'd, R, E> {
         if decoder.failure.is_some()
             || decoder.names.len() != 1
             || decoder.levels.len() != 1
-            || decoder.expressions.len() != 0
+            || !decoder.expressions.is_unused()
         {
             return Err(FrameError::Resource(ResourceError::Invariant));
         }
@@ -188,10 +188,10 @@ impl<'r, 'd, R: Read, E: Copy> Stream<'r, 'd, R, E> {
                 return Ok(Next::End);
             };
             if self.header.is_none() {
-                self.header = Some(
-                    export_header::decode(line, &mut self.header_scratch, b)
-                        .map_err(Failure::Header)?,
-                );
+                let header = export_header::decode(line, &mut self.header_scratch, b)
+                    .map_err(Failure::Header)?;
+                self.decoder.levels.set_profile(header.profile());
+                self.header = Some(header);
                 self.decoded_records = self.decoded_records.checked_add(1).ok_or(
                     Failure::Framing(FrameError::Resource(ResourceError::Counter)),
                 )?;

@@ -21,7 +21,7 @@ const _: () = assert!(size_of::<Pair>() == 12);
 const _: () = assert!(size_of::<Option<Pair>>() == 12);
 
 mod reuse;
-use reuse::Reuse;
+use reuse::{C1_SLOTS, NORMAL_FORM_SLOTS, Reuse};
 
 fn push(stack: &mut Vec<Pair>, pair: Pair, budget: &mut Budget) -> Result<(), ResourceError> {
     // One fixed-alpha, immutable structural conjunction. An exact queued pair
@@ -47,6 +47,9 @@ pub(crate) enum LevelRule<'a> {
     /// C1 identity of original checked operands: raw level syntax, compared
     /// positionally. Max/IMax child order is significant.
     Identity(&'a Levels),
+    /// C1 on checked closed Pi roots in a live unsafe-candidate stage.
+    /// Only Sort pairs may discharge a raw level difference using U.
+    StagedPi(&'a mut Levels, SharedTable<'a>),
     /// Full-normal-form comparison: each whole level
     /// obligation -- one Sort level, or one universe-argument position of a
     /// constant -- is discharged by handle identity, by raw structural equality
@@ -62,6 +65,7 @@ pub(crate) enum LevelRule<'a> {
 // obligation state, fingerprint bypass or U fallback at run time.
 trait Rule {
     const IDENTITY: bool;
+    const SEMANTIC_SORTS: bool = false;
     fn levels(&self) -> &Levels;
     fn decide(
         &mut self,
@@ -73,6 +77,7 @@ trait Rule {
 }
 struct Identity<'a>(&'a Levels);
 struct Universe<'a>(&'a mut Levels, Option<SharedTable<'a>>);
+struct StagedPi<'a>(Universe<'a>);
 impl Rule for Identity<'_> {
     const IDENTITY: bool = true;
     fn levels(&self) -> &Levels {
@@ -102,6 +107,25 @@ impl Rule for Universe<'_> {
         budget: &mut Budget,
     ) -> Result<(), HeadError> {
         universe_obligation(left, right, self.0, self.1.as_mut(), names, budget)
+    }
+}
+
+impl Rule for StagedPi<'_> {
+    const IDENTITY: bool = true;
+    const SEMANTIC_SORTS: bool = true;
+
+    fn levels(&self) -> &Levels {
+        self.0.levels()
+    }
+
+    fn decide(
+        &mut self,
+        left: LevelId,
+        right: LevelId,
+        names: &crate::syntax::names::Names,
+        budget: &mut Budget,
+    ) -> Result<(), HeadError> {
+        self.0.decide(left, right, names, budget)
     }
 }
 
@@ -193,9 +217,17 @@ pub(super) fn compare_structure(
 ) -> Result<(), HeadError> {
     match rule {
         LevelRule::Identity(levels) => {
-            walk(left, right, Identity(levels), expressions, names, budget)
+            walk::<_, C1_SLOTS>(left, right, Identity(levels), expressions, names, budget)
         }
-        LevelRule::Universe(levels, shared) => walk(
+        LevelRule::StagedPi(levels, shared) => walk::<_, C1_SLOTS>(
+            left,
+            right,
+            StagedPi(Universe(levels, Some(shared))),
+            expressions,
+            names,
+            budget,
+        ),
+        LevelRule::Universe(levels, shared) => walk::<_, NORMAL_FORM_SLOTS>(
             left,
             right,
             Universe(levels, shared),
@@ -206,7 +238,7 @@ pub(super) fn compare_structure(
     }
 }
 
-fn walk<R: Rule>(
+fn walk<R: Rule, const SLOTS: usize>(
     left: ExprId,
     right: ExprId,
     mut rule: R,
@@ -218,6 +250,9 @@ fn walk<R: Rule>(
     // Universe compares full normal forms up to Pi/lambda binder metadata
     // and whole-level U; projection names and indices remain significant.
     let alpha = R::IDENTITY;
+    // The raw fingerprint includes level-derived flags. U can erase the
+    // difference between imax u 0 and 0, while those flags still differ.
+    let filter = alpha && !R::SEMANTIC_SORTS;
     // C1 is evidence about original checked operands, not a normal-form
     // certificate. Resolve both kinds before the existing identity authority;
     // fingerprint misses abandon only this route. No scratch survives a call.
@@ -231,8 +266,7 @@ fn walk<R: Rule>(
             if left == right {
                 return Ok(true);
             }
-            let filter = true;
-            if filter && left_node.syntax_fingerprint() != right_node.syntax_fingerprint() {
+            if filter && left_node.alpha_fingerprint() != right_node.alpha_fingerprint() {
                 return Err(HeadError::Unsupported);
             }
             Ok(false)
@@ -246,7 +280,7 @@ fn walk<R: Rule>(
     }
     budget.charge_work(1)?; // prepay flat scratch release
     let mut stack = Vec::new();
-    let mut reuse = Reuse::default();
+    let mut reuse = Reuse::<SLOTS>::default();
     // Universe rule only: the level obligation whose raw structural walk is in
     // progress, and the stack length below its children. The walk pushes only
     // level pairs, so every entry above `base` belongs to it (LIFO). `push` may
@@ -296,20 +330,19 @@ fn walk<R: Rule>(
                     // negative. Collisions still take the full walk below. Raw
                     // theorem identity and level-handle-sensitive keys do not use
                     // this filter. No obligation/result survives this call.
-                    // Fingerprints hash raw level syntax, so under the Universe
-                    // rule a miss can be a U-equal level: walk instead.
-                    let filter = alpha;
-                    if filter && left_node.syntax_fingerprint() != right_node.syntax_fingerprint() {
+                    // The filter is used only under the Identity rule.
+                    if filter && left_node.alpha_fingerprint() != right_node.alpha_fingerprint() {
                         return Err(HeadError::Unsupported);
                     }
-                    if alpha
-                        && reuse.seen(pair, budget, || match (a, b) {
-                            (ExprKind::Bound(_) | ExprKind::Free(_), _) => false,
-                            (ExprKind::Constant(_, []), _) => false,
-                            (ExprKind::Sort(x), ExprKind::Sort(y)) if x == y => false,
-                            _ => true,
-                        })?
-                    {
+                    // Expression obligations remain live through every level
+                    // fallback. A failed raw level walk only drops its own
+                    // pending level children, never expression pairs.
+                    if reuse.seen(pair, budget, || match (a, b) {
+                        (ExprKind::Bound(_) | ExprKind::Free(_), _) => false,
+                        (ExprKind::Constant(_, []), _) => false,
+                        (ExprKind::Sort(x), ExprKind::Sort(y)) if x == y => false,
+                        _ => true,
+                    })? {
                         continue;
                     }
                     match (a, b) {
@@ -317,10 +350,21 @@ fn walk<R: Rule>(
                         | (ExprKind::Free(a), ExprKind::Free(b))
                             if a == b => {}
                         (ExprKind::Sort(a), ExprKind::Sort(b)) => {
-                            push(&mut stack, Pair::Level(a, b), budget)?;
+                            if R::SEMANTIC_SORTS
+                                && a != b
+                                && rule.levels().get(a, budget)?.structural_hash()
+                                    != rule.levels().get(b, budget)?.structural_hash()
+                            {
+                                // A hash miss rules out raw identity only. Ask U
+                                // about the whole Sort pair. A hash match keeps
+                                // the raw C1 obligations and their walk-wide reuse.
+                                rule.decide(a, b, names, budget)?;
+                            } else {
+                                push(&mut stack, Pair::Level(a, b), budget)?;
+                            }
                         }
                         // Syntactic identity only: same canonical structure name and
-                        // field index (both are in the fingerprint), then the targets.
+                        // field index, then the targets.
                         // No projection or iota step is taken.
                         (ExprKind::Projection(an, ai, av), ExprKind::Projection(bn, bi, bv))
                             if ai == bi && same_name(names, an, bn, budget)? =>
@@ -328,7 +372,7 @@ fn walk<R: Rule>(
                             push(&mut stack, Pair::Expression(av, bv), budget)?;
                         }
                         // Checked lets bind by de Bruijn position, not display name.
-                        // C1 retains the nondependent flag in its fingerprint contract;
+                        // C1 compares the nondependent flag in this guard;
                         // Universe congruence also ignores that hint. Both routes
                         // require every type, value and body obligation to complete.
                         (

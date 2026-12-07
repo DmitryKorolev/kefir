@@ -614,7 +614,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             && !self
                 .const_view(fci)?
                 .ind
-                .is_some_and(|info| info.structure_like())
+                .is_some_and(|info| info.permissions.has_eta())
         {
             return Ok(None);
         }
@@ -639,7 +639,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let Some(info) = self.const_view(fci)?.ind else {
             return Ok(None);
         };
-        if !info.structure_like() {
+        if !info.permissions.has_eta() {
             return Ok(None);
         }
         let Some(prop) = self.prop_status(ty)? else {

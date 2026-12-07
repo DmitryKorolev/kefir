@@ -22,6 +22,7 @@ use crate::syntax::expressions::{ExprId, ExprKind, Expressions, binding::Binding
 use crate::syntax::levels::{LevelZero, Levels, SharedMemo, SharedTable, UniverseComparison};
 use crate::syntax::local_context::{CheckedTy, FreeId, LocalContext};
 use crate::syntax::names::Names;
+pub(crate) use spine::intrinsic_candidate;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Evidence {
@@ -365,6 +366,7 @@ impl Machine {
         budget: &mut Budget,
         universes: &mut SharedMemo,
         prefix_trial: &mut PrefixTrial,
+        lane: &mut crate::check::environment::kernel::Lane,
     ) -> Result<Demand, HeadError> {
         if let Some(error) = self.failure {
             return Err(error);
@@ -400,10 +402,34 @@ impl Machine {
             }
 
             if self.phase == Phase::Initial {
+                let staged_pis = if scope.formation.is_some()
+                    && scope.mode == super::super::Mode::Unsafe
+                {
+                    let mut closed_pi = |root| -> Result<bool, HeadError> {
+                        let node = expressions.get(root, budget)?;
+                        Ok(node.loose_range() == 0
+                            && !node.has_free()
+                            && matches!(node.kind(expressions, levels, budget)?, ExprKind::Pi(..)))
+                    };
+                    closed_pi(self.left)? && closed_pi(self.right)?
+                } else {
+                    false
+                };
+                let rule = if staged_pis {
+                    positive::LevelRule::StagedPi(
+                        levels,
+                        SharedTable {
+                            memo: &mut *universes,
+                            ledger: &mut *ledger,
+                        },
+                    )
+                } else {
+                    positive::LevelRule::Identity(levels)
+                };
                 match positive::compare_structure(
                     self.left,
                     self.right,
-                    positive::LevelRule::Identity(levels),
+                    rule,
                     expressions,
                     names,
                     budget,
@@ -411,7 +437,6 @@ impl Machine {
                     Ok(()) => {
                         return self.finish(Decision::Equal(self.incoming), locals, ledger, budget);
                     }
-                    // No C1 evidence; the existing normalization route remains.
                     Err(HeadError::Unsupported) => {}
                     Err(error) => return Err(error),
                 }
@@ -427,6 +452,7 @@ impl Machine {
                         expressions,
                         levels,
                         budget,
+                        lane,
                     )?
                 {
                     return self.finish(Decision::Different(evidence), locals, ledger, budget);

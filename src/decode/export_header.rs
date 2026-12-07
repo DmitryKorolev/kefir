@@ -28,10 +28,14 @@ struct Span {
     len: u32,
 }
 pub(crate) struct Header {
+    profile: crate::check::rules::RuleProfile,
     bytes: Vec<u8>,
     spans: [Span; 5],
 }
 impl Header {
+    pub(super) fn profile(&self) -> crate::check::rules::RuleProfile {
+        self.profile
+    }
     /// Immutable spans were checked before copying all five decoded strings.
     #[allow(
         dead_code,
@@ -72,15 +76,15 @@ pub(crate) fn decode(input: &[u8], _s: &mut Scratch, b: &mut Budget) -> Result<H
 }
 impl Header {
     pub(super) fn from_values(values: [&[u8]; 5], b: &mut Budget) -> Result<Self, Cause> {
-        if values[4] != b"3.1.0" {
-            return Err(Cause::UnsupportedFormat);
-        }
+        let profile = crate::check::rules::RuleProfile::from_export_version(values[4])
+            .ok_or(Cause::UnsupportedFormat)?;
         let total = values
             .iter()
             .try_fold(0usize, |sum, v| sum.checked_add(v.len()))
             .ok_or(Cause::Resource(ResourceError::Counter))?;
         b.charge_work(total as u64 + 1).map_err(Cause::Resource)?;
         let mut header = Self {
+            profile,
             bytes: Vec::new(),
             spans: [Span::default(); 5],
         };

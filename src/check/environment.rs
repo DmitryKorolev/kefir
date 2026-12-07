@@ -38,7 +38,9 @@ mod unsafe_candidate;
 use crate::decode::primitive_decode::quotients::Role as QuotientRole;
 mod nullary;
 use nullary::{ConstructorRecord, FamilyRecord, RecursorRecord};
-pub(crate) use nullary::{NullaryMetadata, NullaryRule};
+pub(crate) use nullary::{
+    EliminationPermissions, InductivePermissions, NullaryMetadata, NullaryRule,
+};
 
 pub(crate) mod normalization;
 
@@ -103,9 +105,10 @@ impl Formation {
 struct AuxiliaryTemplates {
     expression_end: u32,
     level_end: NonZeroU32,
+    readback: bool,
 }
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Option<AuxiliaryTemplates>>() == 8);
+const _: [(); 12] = [(); size_of::<Option<AuxiliaryTemplates>>()];
 #[derive(Clone, Copy)]
 struct Stage {
     phase: Formation,
@@ -135,7 +138,7 @@ impl PreparedCommit<'_> {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Formation>() == 8);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Option<Stage>>() == 24);
+const _: [(); 28] = [(); size_of::<Option<Stage>>()];
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Span {
@@ -151,6 +154,9 @@ enum StoredHint {
 }
 #[derive(Clone, Copy)]
 struct Template {
+    // A definition certifies its checked open application body. A theorem
+    // certifies completed original proposition formation. Readers match kind.
+    checked_original_judgment: bool,
     name: NameId,
     // Interpreted only with kind: original slot, or inert quotient payload.
     type_slot: u32,
@@ -207,7 +213,7 @@ pub(crate) struct Environment {
 // Fixed certificates include the160-byte remaining-Nat certificate, for 744 bytes
 // total. Entry layout remains48bytes; no per-declaration stage/certificate field.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Environment>() == 856);
+const _: [(); 864] = [(); size_of::<Environment>()];
 // Preparation-only, same-owner checkpoint minted before begin_stage. It cannot
 // authorize publication or generated-root lookup; it only bounds retirement.
 struct SignatureStageCheckpoint {
@@ -406,6 +412,7 @@ impl Environment {
             _ => return Err(ResourceError::Invariant),
         };
         let entry = Template {
+            checked_original_judgment: false,
             name: request.name,
             type_slot,
             value: request.value,
@@ -519,6 +526,7 @@ impl Environment {
                 .ok()
                 .and_then(NonZeroU32::new)
                 .ok_or(ResourceError::Invariant)?,
+            readback: false,
         };
         let phase = self.begin_stage(expression_end, level_end, b)?;
         self.stage
@@ -527,6 +535,7 @@ impl Environment {
             .auxiliary = Some(templates);
         Ok(phase)
     }
+
     fn require_public_stage(&self) -> Result<(), ResourceError> {
         if self
             .stage

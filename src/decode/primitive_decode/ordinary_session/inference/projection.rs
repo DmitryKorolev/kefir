@@ -69,7 +69,7 @@ impl Working<'_> {
                                 self.budget,
                             )?
                             .ok_or_else(invalid)?;
-                        let [constructor] = view.constructors else {
+                        let Some(constructor) = view.projection_constructor() else {
                             return Err(invalid());
                         };
                         let count = view

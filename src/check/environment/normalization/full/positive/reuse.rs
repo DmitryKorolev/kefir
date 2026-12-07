@@ -1,19 +1,20 @@
-//! One immutable C1 conjunction only; bounded obligation reuse.
+//! Bounded pair reuse within one immutable structural conjunction.
 use super::{Budget, Pair, ResourceError, release};
 use crate::syntax::hash::FastHasher;
 use std::hash::Hasher;
 
 const ACTIVATE: usize = 4096;
-const SLOTS: usize = 131072;
+pub(super) const C1_SLOTS: usize = 131_072;
+pub(super) const NORMAL_FORM_SLOTS: usize = 1_024;
 const PROBES: usize = 16;
 
 #[derive(Default)]
-pub(super) struct Reuse {
+pub(super) struct Reuse<const SLOTS: usize> {
     slots: Vec<Option<Pair>>,
     visits: usize,
 }
 
-impl Reuse {
+impl<const SLOTS: usize> Reuse<SLOTS> {
     pub(super) fn seen(
         &mut self,
         pair: Pair,

@@ -558,7 +558,7 @@ impl Machine {
                     let metadata = environment
                         .inductive(family, scope.before.min(environment.len()), names, b)?
                         .ok_or(HeadError::Unsupported)?;
-                    let [constructor] = metadata.constructors else {
+                    let Some(constructor) = metadata.projection_constructor() else {
                         return Err(HeadError::Unsupported);
                     };
                     if field >= constructor.num_fields {
@@ -759,7 +759,7 @@ impl Machine {
                         let metadata = environment
                             .inductive(family, scope.before.min(environment.len()), names, b)?
                             .ok_or(HeadError::Unsupported)?;
-                        let [constructor] = metadata.constructors else {
+                        let Some(constructor) = metadata.projection_constructor() else {
                             return Err(HeadError::Unsupported);
                         };
                         let matching =

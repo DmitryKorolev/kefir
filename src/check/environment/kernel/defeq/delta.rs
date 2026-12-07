@@ -64,17 +64,42 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     }
                     // Regular definitions retain their ordinary argument route;
                     // other heads unfold after optional positive probes fail.
-                    if let (Val::Const { ci: ca, li: la, .. }, Val::Const { ci: cc, li: lc, .. }) =
-                        (self.vals[a as usize], self.vals[c as usize])
+                    if let (
+                        Val::Const {
+                            ci: ca,
+                            li: la,
+                            spine: sa,
+                        },
+                        Val::Const {
+                            ci: cc,
+                            li: lc,
+                            spine: sc,
+                        },
+                    ) = (self.vals[a as usize], self.vals[c as usize])
                         && ca == cc
                         && x.0 == 1
-                        && !self.args_fail.contains(&(a, c))
+                        && !self.args_fail.contains_key(&(a, c))
                     {
                         // Outside the argument allowance: computed once per head.
                         let skip = self.absent_args(ca)?;
                         let saved = self.bounds;
                         let depth = self.binders.len();
-                        let deadline = self.begin_argument_congruence();
+                        // Only the last spine step can differ after a shared prefix.
+                        // Give that outer probe one short allowance before unfolding
+                        // duplicates the remaining comparison. Enclosing limits hold.
+                        let deadline = if self.bounds.arguments == u64::MAX
+                            && self.argument_steps() >= self.full_argument_probe_after
+                            && self.cells[sa as usize].prev != 0
+                            && self.cells[sa as usize].prev == self.cells[sc as usize].prev
+                        {
+                            let end = self
+                                .argument_steps()
+                                .saturating_add(ARGS_BUDGET + SYN_BUDGET);
+                            self.limit_arguments(end);
+                            Some(end)
+                        } else {
+                            self.begin_argument_congruence()
+                        };
                         let r = self.same_levels(la, lc).and_then(|eq| {
                             if eq {
                                 self.same_spines_skipping(a, c, skip)
@@ -90,8 +115,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                                 return Ok(Lazy::Decided(true));
                             }
                             Ok(false) => {
-                                self.args_fail
-                                    .insert((a, c), (), self.b, &mut self.reserved)?;
+                                self.remember_failed_argument_probe(a, c)?;
                             }
                             // Our own allowance ran out: unfold instead, which is
                             // the complete route. An outer allowance propagates.
@@ -214,7 +238,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     pub(in super::super) fn try_alternative_exposure(&mut self, a: u32, c: u32) -> R<bool> {
         if self.bounds.total != u64::MAX
             || self.bounds.arguments != u64::MAX
-            || self.args_fail.contains(&(a, c))
+            || self.args_fail.contains_key(&(a, c))
         {
             return Ok(false);
         }
@@ -312,8 +336,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 break;
             }
         }
-        self.args_fail
-            .insert((a, c), (), self.b, &mut self.reserved)?;
+        self.remember_failed_argument_probe(a, c)?;
         Ok(false)
     }
     fn delta_of(&mut self, v: u32) -> R<Option<(u8, u32)>> {

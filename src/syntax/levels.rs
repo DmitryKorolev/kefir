@@ -148,11 +148,19 @@ impl Level {
     }
 }
 
+const DECODED_PARAM_CAPACITY: usize = 256;
+// The binary-search work bound uses the exact base-two logarithm.
+const _: () = assert!(DECODED_PARAM_CAPACITY.is_power_of_two());
+
 /// Whole-input flat syntax storage. Child handles precede the node that owns
 /// them, so traversal and drop never follow Rust ownership recursively. Keep
 /// this store with its ledger; dropping it retires that ledger too. Declaration
 /// watermark compaction remains a separate integration obligation.
 pub(crate) struct Levels {
+    decoded_params: [(u32, LevelId); DECODED_PARAM_CAPACITY],
+    decoded_param_count: usize,
+    raw_imax_rebuild: bool,
+    profile: crate::check::rules::RuleProfile,
     nodes: Vec<Level>,
 }
 
@@ -178,7 +186,84 @@ impl Levels {
             depth: 0,
             flags: ZERO,
         });
-        Ok(Self { nodes })
+        Ok(Self {
+            decoded_params: [(0, LevelId::ZERO); DECODED_PARAM_CAPACITY],
+            decoded_param_count: 0,
+            raw_imax_rebuild: false,
+            profile: crate::check::rules::RuleProfile::LeanExport310,
+            nodes,
+        })
+    }
+
+    /// Called once when the stream admits its header, before any user level
+    /// or checked judgment has entered this store. All helper calls share it.
+    pub(crate) fn set_profile(&mut self, profile: crate::check::rules::RuleProfile) {
+        debug_assert_eq!(self.nodes.len(), 1);
+        self.profile = profile;
+    }
+
+    pub(crate) fn profile(&self) -> crate::check::rules::RuleProfile {
+        self.profile
+    }
+
+    /// Only decoded input levels set this monotone flag. A fresh substitution
+    /// can rebuild imax as max on a positive right, or expose a raw right max
+    /// through cheap I. An outer successor can distinguish the latter shapes.
+    pub(crate) fn observe_input_imax(&mut self, id: LevelId) -> Result<(), ResourceError> {
+        let row = self.raw_get(id)?;
+        let LevelKind::IMax(_, right) = row.kind() else {
+            return Err(ResourceError::Invariant);
+        };
+        if row.has_param() && !self.raw_imax_rebuild {
+            self.raw_imax_rebuild = row.positive() == LevelPositive::Proven
+                || matches!(self.raw_get(right)?.kind(), LevelKind::Max(_, _));
+        }
+        Ok(())
+    }
+
+    /// Only the decoder calls this after appending an input parameter. Slots
+    /// are never evicted. Zero permanently marks a duplicate structured name.
+    pub(crate) fn observe_decoded_param(
+        &mut self,
+        name: NameId,
+        level: LevelId,
+        names: &impl LevelNames,
+        b: &mut Budget,
+    ) -> Result<(), ResourceError> {
+        let canonical = names.summary(name, b)?.canonical;
+        b.charge_work(Self::DECODED_PARAM_SEARCH_WORK)?;
+        match self.decoded_param_position(canonical) {
+            Ok(i) => self.decoded_params[i].1 = LevelId::ZERO,
+            Err(i) if self.decoded_param_count < DECODED_PARAM_CAPACITY => {
+                // Sorting changes physical order only. A full registry still
+                // recognizes all earlier admissions and never replaces one.
+                let len = self.decoded_param_count;
+                b.charge_work((len - i) as u64)?;
+                self.decoded_params.copy_within(i..len, i + 1);
+                self.decoded_params[i] = (canonical, level);
+                self.decoded_param_count += 1;
+            }
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    // At most log2(capacity) decisions and one final key comparison.
+    pub(crate) const DECODED_PARAM_SEARCH_WORK: u64 = DECODED_PARAM_CAPACITY.ilog2() as u64 + 1;
+
+    fn decoded_param_position(&self, canonical: u32) -> Result<usize, usize> {
+        self.decoded_params[..self.decoded_param_count].binary_search_by_key(&canonical, |r| r.0)
+    }
+
+    pub(crate) fn unique_decoded_param(&self, canonical: u32, effective: LevelId) -> bool {
+        effective != LevelId::ZERO
+            && self
+                .decoded_param_position(canonical)
+                .is_ok_and(|i| self.decoded_params[i].1 == effective)
+    }
+
+    pub(crate) fn has_raw_imax_rebuild(&self) -> bool {
+        self.raw_imax_rebuild
     }
 
     pub(crate) fn len(&self) -> usize {
