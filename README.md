@@ -9,8 +9,18 @@ declarations exported by [lean4export](https://github.com/leanprover/lean4export
 (format 3.1.0) and checks every type and proof itself, including inductive types
 and their recursors, which it re-derives rather than taking from the export.
 
-Current instruction and peak-memory standings against other checkers are on the
-[Lean Kernel Arena](https://arena.lean-lang.org).
+![Mathlib: peak memory against instructions for every checker on the Lean Kernel Arena](images/kefir-pareto-mathlib-public-20261208-0014.png)
+
+On the [Lean Kernel Arena](https://arena.lean-lang.org) results of 2026-12-08
+(arena `7ef9802f`, kefir `9c69e55`), kefir has the lowest peak memory of any checker
+on Mathlib, Navier–Stokes, CSLib, Cedar, Std and Init, and is on the
+memory–instruction Pareto frontier for each of them. On con-leche, gruszka uses both
+less memory and fewer instructions. On Reachability, lazylean uses less memory and
+more instructions. kefir is not the fastest: on Mathlib, alien, nano-lean and gruszka
+execute about 5.3×, 4.8× and 3.8× fewer instructions, with 9.9×, 4.6× and 1.7×
+kefir's peak memory. Current standings are on the Arena.
+
+![Memory–instruction Pareto frontiers for the seven library inputs and Reachability](images/kefir-pareto-eight-inputs-public-20261208-0014.png)
 
 Acceptance is relative to the axioms the report lists. It does not establish that
 a theorem states the intended claim or that its assumptions are justified.
