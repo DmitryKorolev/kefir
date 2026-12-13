@@ -18,6 +18,7 @@ pub(super) enum Prepared {
     StructureLeft,
     StructureRight,
     StructureIneligible,
+    PartialStructure { constructor_left: bool },
     LocalApplication,
     RecursorLocal,
     RecursorZero,
@@ -151,6 +152,98 @@ fn rigid(
             _ => false,
         },
     )
+}
+
+/// Both operands reached a completed bare-constant comparison. Distinct
+/// committed nullary families have disjoint type heads in either profile.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn distinct_inductive_types(
+    left: ExprId,
+    right: ExprId,
+    scope: &Scope<'_>,
+    environment: &Environment,
+    expressions: &Expressions,
+    levels: &Levels,
+    names: &Names,
+    budget: &mut Budget,
+) -> Result<bool, HeadError> {
+    if scope.formation.is_some() {
+        return Ok(false);
+    }
+    let constant_name = |root, budget: &mut Budget| {
+        Ok::<_, HeadError>(
+            match expressions
+                .get(root, budget)?
+                .kind(expressions, levels, budget)?
+            {
+                ExprKind::Constant(name, _) => Some(name),
+                _ => None,
+            },
+        )
+    };
+    let (Some(left), Some(right)) = (constant_name(left, budget)?, constant_name(right, budget)?)
+    else {
+        return Ok(false);
+    };
+    if names.summary(left, budget)?.canonical == names.summary(right, budget)?.canonical {
+        return Ok(false);
+    }
+    for name in [left, right] {
+        if !environment
+            .inductive(name, scope.before, names, budget)?
+            .is_some_and(|view| view.num_params == 0 && view.num_indices == 0)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A completed child mismatch transfers only through a rigid, fully
+/// applied inductive type. No reducible or partially applied head qualifies.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn same_saturated_inductive(
+    left: ExprId,
+    right: ExprId,
+    scope: &Scope<'_>,
+    environment: &Environment,
+    expressions: &Expressions,
+    levels: &Levels,
+    names: &Names,
+    budget: &mut Budget,
+) -> Result<bool, HeadError> {
+    if scope.formation.is_some() {
+        return Ok(false);
+    }
+    let head = |mut root, budget: &mut Budget| -> Result<_, HeadError> {
+        let mut arity = 0u32;
+        loop {
+            match expressions
+                .get(root, budget)?
+                .kind(expressions, levels, budget)?
+            {
+                ExprKind::App(function, _) => {
+                    root = function;
+                    arity = arity.checked_add(1).ok_or(ResourceError::Counter)?;
+                }
+                ExprKind::Constant(name, _) => return Ok(Some((name, arity))),
+                _ => return Ok(None),
+            }
+        }
+    };
+    let (Some((left, n)), Some((right, m))) = (head(left, budget)?, head(right, budget)?) else {
+        return Ok(false);
+    };
+    if n == 0
+        || n != m
+        || names.summary(left, budget)?.canonical != names.summary(right, budget)?.canonical
+    {
+        return Ok(false);
+    }
+    let Some(ind) = environment.inductive(left, scope.before, names, budget)? else {
+        return Ok(false);
+    };
+    Ok(ind.num_params.checked_add(ind.num_indices) == Some(n))
 }
 
 fn push(
@@ -1496,11 +1589,16 @@ pub(super) fn local_pair_prepare(
                 if ctor.index != 0 {
                     return Err(ResourceError::Invariant.into());
                 }
-                if !family.permissions.has_eta()
-                    || pairs.len() as u64
-                        != u64::from(family.num_params) + u64::from(rule.num_fields)
-                {
+                if !family.permissions.has_eta() {
                     return Ok(Prepared::StructureIneligible);
+                }
+                let arity = u64::from(family.num_params) + u64::from(rule.num_fields);
+                match (pairs.len() as u64).cmp(&arity) {
+                    std::cmp::Ordering::Less => {
+                        return Ok(Prepared::PartialStructure { constructor_left });
+                    }
+                    std::cmp::Ordering::Greater => return Ok(Prepared::Unavailable),
+                    std::cmp::Ordering::Equal => {}
                 }
                 // Reverse application order puts parameters at the end. Only
                 // fields survive; their original order is restored by popping.

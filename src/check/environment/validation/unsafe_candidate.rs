@@ -43,7 +43,7 @@ impl State {
             })
             .map_err(|error| error.failure_report())?;
         if negative.is_some() {
-            return Ok(Admission::TypeMismatch);
+            return Admission::profile_dependent_mismatch(decoder);
         }
         let type_path = type_path.ok_or_else(|| ResourceError::Invariant.failure_report())?;
         let phase = self
@@ -95,7 +95,7 @@ impl State {
             })
             .map_err(|error| error.failure_report())?;
         if negative.is_some() {
-            return Ok(Admission::TypeMismatch);
+            return Admission::profile_dependent_mismatch(decoder);
         }
         self.environment
             .prepare_unsafe_commit(phase, budget)

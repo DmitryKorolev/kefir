@@ -161,7 +161,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             &mut self.reserved,
             &mut self.const_type,
             (ci, li),
-            expected,
+            (expected, 0),
         )?;
         Ok(())
     }
@@ -338,16 +338,25 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     info.rec = Some(Rec {
                         family: self.canon(r.family)?,
                         k: r.k,
+                        data_major: r.data_major,
                         eta: r.num_indices == 0
                             && r.rules.len() == 1
-                            && env
-                                .inductive(
+                            && if matches!(
+                                self.levels.profile(),
+                                crate::check::rules::RuleProfile::LeanExport320
+                            ) {
+                                // For a restored helper this is the auxiliary
+                                // permission, not the prior target family's eta.
+                                r.eta
+                            } else {
+                                env.inductive(
                                     r.family,
                                     self.before.min(env.len()),
                                     self.names,
                                     self.b,
                                 )?
-                                .is_some_and(|i| i.permissions.has_eta()),
+                                .is_some_and(|i| i.permissions.has_eta())
+                            },
                         common: r.common_prefix,
                         cparams: r.constructor_params,
                         nidx: r.num_indices,
@@ -378,7 +387,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         Ok(info)
     }
     pub(super) fn const_type(&mut self, ci: u32, li: u32) -> R<u32> {
-        if let Some(&v) = self.const_type.get(&(ci, li)) {
+        if let Some(&(v, _)) = self.const_type.get(&(ci, li)) {
             return Ok(v);
         }
         let Some(ty) = self.const_view(ci)?.ty else {
@@ -390,7 +399,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             &mut self.reserved,
             &mut self.const_type,
             (ci, li),
-            v,
+            (v, 0),
         )?;
         Ok(v)
     }

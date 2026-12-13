@@ -89,8 +89,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         // duplicates the remaining comparison. Enclosing limits hold.
                         let deadline = if self.bounds.arguments == u64::MAX
                             && self.argument_steps() >= self.full_argument_probe_after
-                            && self.cells[sa as usize].prev != 0
-                            && self.cells[sa as usize].prev == self.cells[sc as usize].prev
+                            && self.cells[sa as usize].prev() != 0
+                            && self.cells[sa as usize].prev() == self.cells[sc as usize].prev()
                         {
                             let end = self
                                 .argument_steps()
@@ -177,8 +177,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
             _ => return Ok(None),
         };
         let last = self.cells[spine as usize];
-        if ca == cc || ![last, self.cells[last.prev as usize]].iter().any(|cell|
-            cell.len != 0 && cell.tag == 0 &&
+        if ca == cc || ![last, self.cells[last.prev() as usize]].iter().any(|cell|
+            cell.len != 0 && cell.tag() == 0 &&
             matches!(self.vals[cell.item as usize], Val::Const { ci, spine: 0, .. } if ci == target)
         ) {
             return Ok(None);
@@ -347,6 +347,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     // Invariant: synthetic markers belong only to syn_eq environments and
     // are never evaluated here. Cached reductions carry no checkedness.
+    // Out of line: its frame would otherwise join whnf's, which recursion
+    // through literal arithmetic re-enters once per level.
+    #[inline(never)]
     pub(in super::super) fn unfold_value(&mut self, v: u32) -> R<u32> {
         let Val::Const { ci, li, spine } = self.vals[v as usize] else {
             return no();

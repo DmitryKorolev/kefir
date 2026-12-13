@@ -547,11 +547,40 @@ struct InductiveFields<'a> {
     f_is_rec: bool,
     #[serde(rename = "isUnsafe")]
     f_is_unsafe: bool,
-    #[serde(rename = "isReflexive")]
-    f_is_reflexive: bool,
+    #[serde(rename = "isReflexive", default, deserialize_with = "present_bool")]
+    f_is_reflexive: Option<bool>,
+    #[serde(rename = "isImpredicative", default, deserialize_with = "present_bool")]
+    f_is_impredicative: Option<bool>,
+    #[serde(rename = "isK", default, deserialize_with = "present_bool")]
+    f_is_k: Option<bool>,
+    #[serde(rename = "hasProjections", default, deserialize_with = "present_bool")]
+    f_has_projections: Option<bool>,
+    #[serde(rename = "hasEta", default, deserialize_with = "present_bool")]
+    f_has_eta: Option<bool>,
+    #[serde(rename = "hasLargeElim", default, deserialize_with = "present_bool")]
+    f_has_large_elim: Option<bool>,
 }
+fn present_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
 impl Check for Inductive<'_> {
     fn check(&self, d: &Decoder, b: &mut Budget) -> Result<(), Cause> {
+        use crate::check::rules::RuleProfile::{LeanExport310, LeanExport320};
+        let flags = [
+            self.f_is_impredicative,
+            self.f_is_k,
+            self.f_has_projections,
+            self.f_has_eta,
+            self.f_has_large_elim,
+        ];
+        let valid = match d.levels.profile() {
+            LeanExport310 => self.f_is_reflexive.is_some() && flags.iter().all(Option::is_none),
+            LeanExport320 => self.f_is_reflexive.is_none() && flags.iter().all(Option::is_some),
+        };
+        if !valid {
+            return Err(Cause::InvalidRecord);
+        }
         self.f_name.check(Table::Name, d, b)?;
         for v in &self.f_level_params {
             v.check(Table::Name, d, b)?;
@@ -1664,7 +1693,19 @@ fn group(
             num_nested: numeric(&t.f_num_nested)?,
             is_recursive: t.f_is_rec,
             is_unsafe: t.f_is_unsafe,
-            is_reflexive: t.f_is_reflexive,
+            is_reflexive: t.f_is_reflexive.unwrap_or(false),
+            renovation: match d.levels.profile() {
+                crate::check::rules::RuleProfile::LeanExport310 => None,
+                crate::check::rules::RuleProfile::LeanExport320 => {
+                    Some(inductives::RenovationFlags::new(
+                        t.f_is_impredicative.ok_or(Cause::InvalidRecord)?,
+                        t.f_is_k.ok_or(Cause::InvalidRecord)?,
+                        t.f_has_projections.ok_or(Cause::InvalidRecord)?,
+                        t.f_has_eta.ok_or(Cause::InvalidRecord)?,
+                        t.f_has_large_elim.ok_or(Cause::InvalidRecord)?,
+                    ))
+                }
+            },
         };
         s.types.push(row);
     }

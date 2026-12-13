@@ -53,7 +53,10 @@ use node_index::{NodeIndex, Probe};
 mod reduce;
 mod table;
 mod values;
-pub(super) use declaration_witness::{Witness, different as different_theorem, witness_probe_fits};
+pub(super) use declaration_witness::{
+    Witness, different as different_theorem, different_open as different_open_proposition,
+    witness_probe_fits,
+};
 pub(super) mod negative;
 mod read_key_cache;
 mod read_large;
@@ -161,8 +164,10 @@ struct MemoVacancy {
     index: usize,
     key: [u32; 4],
 }
+// A vacant row has no key: every reader tests val before comparing key.
+// Using the same byte throughout permits a bulk fill on resize and reset.
 const MEMO_VACANT: MemoSlot = MemoSlot {
-    key: [0; 4],
+    key: [NONE; 4],
     val: NONE,
 };
 /// Level instances below this bound leave two bits for the read-key tag.
@@ -426,15 +431,44 @@ enum Val {
     Str(ExprId),
 }
 
-/// Persistent spine cell; `tag == 0` is an argument, otherwise projection of
-/// field `tag - 1` of structure constant `item`.
+/// Persistent spine cell. Unmarked rows carry the full projection tag
+/// (zero for ordinary arguments). A linked argument is stored immediately
+/// after its parent. Its payload is zero for a shared prefix, or the
+/// nonzero owning neutral ID for a terminal. Only the index reads this
+/// encoding. All semantic readers see the original parent and tag.
 #[derive(Clone, Copy)]
 struct Cell {
-    prev: u32,
+    parent: u32,
     item: u32,
-    tag: u32,
+    payload: u32,
     len: u32,
 }
+
+impl Cell {
+    const LINK: u32 = 1 << 31;
+
+    #[inline(always)]
+    fn prev(self) -> u32 {
+        self.parent & !Self::LINK
+    }
+
+    #[inline(always)]
+    fn tag(self) -> u32 {
+        if self.parent & Self::LINK == 0 {
+            self.payload
+        } else {
+            0
+        }
+    }
+}
+
+// Every live cell is covered by a logical reservation, including on
+// snapshot restoration. Thus the mark cannot alias a real parent ID.
+const _: () = assert!(
+    crate::resource::profile::MANAGED_LIVE_BYTES
+        / (crate::resource::charged::bytes::<Cell>() as u64)
+        < Cell::LINK as u64
+);
 
 /// Construction invariant: ID zero is the initialized empty environment. Every
 /// nonzero ID names an already appended node whose parent precedes it.
@@ -451,6 +485,7 @@ struct EnvNode {
 struct Rec<'e> {
     family: u32,
     k: bool,
+    data_major: bool,
     /// Validated nonrecursive, zero-index, single-constructor family.
     eta: bool,
     common: u32,
@@ -458,6 +493,13 @@ struct Rec<'e> {
     nidx: u32,
     rules: &'e [NullaryRule],
 }
+struct KCandidate {
+    constructor: u32,
+    spine: u32,
+    constructor_type: u32,
+    major_type: u32,
+}
+
 #[derive(Clone, Copy)]
 struct Ind<'e> {
     nparams: u32,
@@ -668,7 +710,10 @@ pub(crate) struct Kernel<'e, 'w> {
     /// Exact: DAG-shared subterms must be checked once (losing an entry can
     /// make checking exponential), so this one is not lossy.
     infer_cache: Map<(u32, u32, u32), (u32, bool)>,
-    const_type: Map<(u32, u32), u32>,
+    // Exact constant and universe instance in this graph. The second word
+    // is zero or the last ordinary arity proven non-proof under an explicit
+    // Pi prefix. Only whole-graph transfer can preserve it.
+    const_type: Map<(u32, u32), (u32, u32)>,
     const_body: Map<(u32, u32), u32>,
     /// Arguments a definition ignores (see `absent_args`), by constant.
     absent: Map<u32, u64>,
@@ -712,6 +757,10 @@ pub(crate) struct Kernel<'e, 'w> {
     depth: u32,
     /// The checking thread's stack base, read once per attempt (0: unknown).
     stack_base: usize,
+    // Trial. Only this attempt, initialized before evaluating.
+    // Value IDs below this boundary belong to the installed positive graph.
+    restored_end: usize,
+    restored_hits: u64,
     steps: u64,
     charged: u64,
     reserved: u64,
@@ -867,6 +916,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
             scratch: Vec::new(),
             depth: 0,
             stack_base: lane.stack_base,
+            restored_end: 0,
+            restored_hits: 0,
             steps: 0,
             charged: 0,
             reserved: 0,
@@ -913,9 +964,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
         )?;
         room(self.b, &mut self.reserved, &mut self.cells, 1)?;
         self.cells.push(Cell {
-            prev: 0,
+            parent: 0,
             item: 0,
-            tag: 0,
+            payload: 0,
             len: 0,
         });
         room(self.b, &mut self.reserved, &mut self.envs, 1)?;
@@ -1192,10 +1243,48 @@ fn check_inner(
     if ok || !wants_quot {
         return Ok(ok);
     }
-    // Retry once with the validated quotient schemas, generated only for
-    // declarations that need a quotient's type (session syntax, rolled back).
+    with_quotient_types(
+        environment,
+        exprs,
+        levels,
+        names,
+        budget,
+        |exprs, levels, budget, types| {
+            attempt(
+                environment,
+                request,
+                scope,
+                names,
+                exprs,
+                levels,
+                budget,
+                Some(types),
+                None, // private quotient-schema retry never sees the ordinary cache
+                lane,
+            )
+            .map(|(ok, _)| ok)
+        },
+    )
+    .map(Option::unwrap_or_default)
+}
+
+/// Construct session-local types from the committed package and retire the
+/// syntax after the consumer's own local graph has retired.
+fn with_quotient_types<T>(
+    environment: &Environment,
+    exprs: &mut Expressions,
+    levels: &mut Levels,
+    names: &Names,
+    budget: &mut Budget,
+    retry: impl FnOnce(
+        &mut Expressions,
+        &mut Levels,
+        &mut Budget,
+        [ExprId; 4],
+    ) -> Result<T, super::normalization::HeadError>,
+) -> Result<Option<T>, super::normalization::HeadError> {
     let Some(package) = environment.quotient.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let expression_mark = exprs.watermark();
     let level_mark = levels.len();
@@ -1227,22 +1316,11 @@ fn check_inner(
             Err(_) => {
                 exprs.discard_since(expression_mark, budget)?;
                 levels.discard_since(level_mark, budget)?;
-                return Ok(false);
+                return Ok(None);
             }
         };
     }
-    let result = attempt(
-        environment,
-        request,
-        scope,
-        names,
-        exprs,
-        levels,
-        budget,
-        Some(types),
-        None, // private quotient-schema retry never sees the ordinary cache
-        lane,
-    );
+    let result = retry(exprs, levels, budget, types).map(Some);
     // Nothing built for the attempt survives it; the existing checker, if it
     // runs next, sees the session exactly as before.
     // Levels remain referenced if expression rollback fails. Preserve an
@@ -1253,17 +1331,17 @@ fn check_inner(
     finish_rollback(result, cleanup)
 }
 
-fn finish_rollback(
-    result: Result<(bool, bool), super::normalization::HeadError>,
+fn finish_rollback<T>(
+    result: Result<T, super::normalization::HeadError>,
     cleanup: Result<(), ResourceError>,
-) -> Result<bool, super::normalization::HeadError> {
+) -> Result<T, super::normalization::HeadError> {
     if let Some(error) = super::normalization::full::select_failure([
         result.as_ref().err().copied(),
         cleanup.err().map(Into::into),
     ]) {
         return Err(error);
     }
-    result.map(|(ok, _)| ok)
+    result
 }
 
 /// A formed field is scoped to the active staged constructor telescope that
@@ -1610,6 +1688,7 @@ crate::resource::charged::charged! {
     ((u32, u32), LevelId) => 12,
     ((u64, [u32; 16]), u32) => 80,
     ((u32, u32), u32) => 12,
+    ((u32, u32), (u32, u32)) => 16,
     ((u32, u32, u32), (u32, bool)) => 20,
     ((u32, u32, u32), u32) => 16,
     EnvNode => 12,

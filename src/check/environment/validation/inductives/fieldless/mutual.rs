@@ -48,9 +48,13 @@ impl Plan {
         {
             return Err(Stop::Unsupported);
         }
-        if request.recursors.len() != request.types.len()
-            || request.rules.len() != request.constructors.len()
-        {
+        let has_equations = first.renovation.is_none_or(RenovationFlags::large);
+        let rule_count = if has_equations {
+            request.constructors.len()
+        } else {
+            0
+        };
+        if request.recursors.len() != request.types.len() || request.rules.len() != rule_count {
             return Err(mismatch());
         }
         let total = request
@@ -171,7 +175,8 @@ impl Plan {
                     return Err(mismatch());
                 }
                 let constructors = list(request.names, family.constructors)?;
-                if recursor.rules.len as usize != constructors.len() {
+                let expected = if has_equations { constructors.len() } else { 0 };
+                if recursor.rules.len as usize != expected {
                     return Err(mismatch());
                 }
                 for (position, &name) in constructors.iter().enumerate() {
@@ -266,14 +271,39 @@ impl State {
         if ordinal != next {
             return Err(resource(ResourceError::Invariant));
         }
+        let first = request.types.first().ok_or_else(unsupported)?;
+        let flags = first.renovation;
+        let has_equations = flags.is_none_or(RenovationFlags::large);
+        if let Some(flags) = flags {
+            budget
+                .charge_work(request.types.len() as u64)
+                .map_err(resource)?;
+            for family in request.types {
+                let member = family
+                    .renovation
+                    .ok_or_else(|| resource(ResourceError::Invariant))?;
+                if member.impredicative() != flags.impredicative()
+                    || member.large() != flags.large()
+                    || member.k()
+                    || (member.eta() && !member.projections())
+                    || (member.projections() && flags.impredicative())
+                {
+                    return Ok(Admission::RenovationMismatch);
+                }
+            }
+            if (flags.impredicative() && flags.large())
+                || (!has_equations && !request.rules.is_empty())
+            {
+                return Ok(Admission::RenovationMismatch);
+            }
+        }
         if decoder
             .declaration_session(budget, |work| plan.fill(work, request))
             .map_err(|e| e.failure_report())?
             .is_some()
         {
-            return Ok(Admission::TypeMismatch);
+            return Admission::profile_dependent_mismatch(decoder);
         }
-        let first = &request.types[0];
         let parameters = list(request.names, first.parameters).map_err(resource)?;
         let rec_parameters = list(
             request.names,
@@ -309,6 +339,8 @@ impl State {
         };
         let mut valid = true;
         let mut elimination = EliminationPermissions::default();
+        let mut data_major = false;
+        let mut renovation_mismatch = false;
         let negative = decoder
             .declaration_session(budget, |work| {
                 families::with_set(
@@ -323,14 +355,15 @@ impl State {
                                     &request.constructors[plan.constructors[offset] as usize];
                                 offset += 1;
                                 work.check_input_scope(parameters, &[constructor.ty])?;
-                                if !raw_constructor(
+                                if raw_constructor(
                                     work,
                                     family,
                                     members,
                                     request.types,
                                     parameters,
                                     constructor.ty,
-                                )? {
+                                )? != RawConstructor::Valid
+                                {
                                     valid = false;
                                     return Ok(());
                                 }
@@ -348,13 +381,35 @@ impl State {
                     work.with_pre_staging_sorts(|work| {
                         s.family(work, request, scope(None, parameters), &self.environment)
                     })?;
-                    let result = work
-                        .levels
-                        .get(s.result.ok_or(ResourceError::Invariant)?, work.budget)?;
-                    elimination = EliminationPermissions::new(
-                        result.positive() == LevelPositive::Proven,
-                        result.zero() == LevelZero::Zero,
-                    );
+                    let result_level = s.result.ok_or(ResourceError::Invariant)?;
+                    let result = work.levels.get(result_level, work.budget)?;
+                    if let Some(flags) = flags {
+                        data_major = result.positive() == LevelPositive::Proven;
+                        if flags.impredicative() && result.zero() != LevelZero::Zero {
+                            renovation_mismatch = true;
+                            return Ok(());
+                        }
+                        if flags.large() && result.positive() != LevelPositive::Proven {
+                            let one = work.levels.append(
+                                LevelKind::Succ(crate::syntax::levels::LevelId::ZERO),
+                                work.names,
+                                work.budget,
+                            )?;
+                            if !work.levels.with_helpers(work.names, work.budget, |h| {
+                                h.renovation_dominates(result_level, one)
+                            })? {
+                                renovation_mismatch = true;
+                                return Ok(());
+                            }
+                        }
+                        elimination =
+                            EliminationPermissions::new(flags.large(), flags.impredicative());
+                    } else {
+                        elimination = EliminationPermissions::new(
+                            result.positive() == LevelPositive::Proven,
+                            result.zero() == LevelZero::Zero,
+                        );
+                    }
                     for (member, family) in request.types.iter().enumerate() {
                         let count = s.family_indices(member)?;
                         plan.indices[member] = count;
@@ -369,8 +424,11 @@ impl State {
                 })
             })
             .map_err(|e| e.failure_report())?;
+        if renovation_mismatch {
+            return Ok(Admission::RenovationMismatch);
+        }
         if negative.is_some() || !valid {
-            return Ok(Admission::TypeMismatch);
+            return Admission::profile_dependent_mismatch(decoder);
         }
         // Multi-member groups never gain singleton elimination or K authority.
         // Direction of use: Proven selects the recursor
@@ -383,14 +441,14 @@ impl State {
                 || !fresh_parameter(decoder.syntax().0, parameters, rec_parameters[0], budget)
                     .map_err(resource)?
             {
-                return Ok(Admission::TypeMismatch);
+                return Admission::profile_dependent_mismatch(decoder);
             }
             Some(rec_parameters[0])
         } else {
             if !parameters_equal(decoder.syntax().0, rec_parameters, parameters, budget)
                 .map_err(resource)?
             {
-                return Ok(Admission::TypeMismatch);
+                return Admission::profile_dependent_mismatch(decoder);
             }
             None
         };
@@ -403,7 +461,7 @@ impl State {
             )
             .map_err(resource)?
             {
-                return Ok(Admission::TypeMismatch);
+                return Admission::profile_dependent_mismatch(decoder);
             }
         }
         let mut phase = self
@@ -433,41 +491,65 @@ impl State {
                 with_scratch(work, |work, s| {
                     let scope = scope(Some(phase), parameters);
                     s.family(work, request, scope, &self.environment)?;
+                    s.explicit_impredicativity = flags.map(RenovationFlags::impredicative);
                     if !s.constructors(work, request, scope, &self.environment)? {
+                        renovation_mismatch = s.renovation_field_mismatch;
                         valid = false;
                         return Ok(());
                     }
                     recursive = s.recursive;
-                    if request
-                        .types
-                        .iter()
-                        .any(|f| f.is_recursive != s.recursive || f.is_reflexive != s.reflexive)
-                    {
+                    if request.types.iter().any(|f| {
+                        f.is_recursive != s.recursive
+                            || (f.renovation.is_none() && f.is_reflexive != s.reflexive)
+                    }) {
                         valid = false;
                         return Ok(());
                     }
                     let mut offset = 0;
                     for (member, family) in request.types.iter().enumerate() {
                         let recursor = &request.recursors[plan.recursors[member] as usize];
+                        if let Some(flags) = family.renovation
+                            && ((flags.eta() && recursive)
+                                || (flags.projections()
+                                    && (plan.indices[member] != 0 || family.constructors.len != 1)))
+                        {
+                            renovation_mismatch = true;
+                            return Ok(());
+                        }
                         for (local, &name) in
                             list(request.names, family.constructors)?.iter().enumerate()
                         {
                             let c = &request.constructors[plan.constructors[offset] as usize];
-                            let rule = &request.rules[recursor.rules.start as usize + local];
                             let fields = s.field_count(offset)?;
-                            if c.num_fields != fields
-                                || rule.num_fields != fields
-                                || !same(work.names, rule.constructor, name, work.budget)?
-                            {
+                            if c.num_fields != fields {
+                                renovation_mismatch = flags.is_some();
                                 valid = false;
                                 return Ok(());
                             }
+                            let rhs = if has_equations {
+                                let rule = &request.rules[recursor.rules.start as usize + local];
+                                if rule.num_fields != fields {
+                                    renovation_mismatch = flags.is_some()
+                                        && same(work.names, rule.constructor, name, work.budget)?;
+                                    valid = false;
+                                    return Ok(());
+                                }
+                                if !same(work.names, rule.constructor, name, work.budget)? {
+                                    valid = false;
+                                    return Ok(());
+                                }
+                                rule.rhs
+                            } else {
+                                // Constructor metadata only. NO_IOTA excludes the
+                                // placeholder from the committed recursor view.
+                                family.ty
+                            };
                             scheme::push(
                                 work,
                                 rules,
                                 NullaryRule {
                                     constructor: name,
-                                    rhs: rule.rhs,
+                                    rhs,
                                     num_fields: fields,
                                 },
                             )?;
@@ -478,8 +560,11 @@ impl State {
                 })
             })
             .map_err(|e| e.failure_report())?;
+        if renovation_mismatch {
+            return Ok(Admission::RenovationMismatch);
+        }
         if negative.is_some() || !valid {
-            return Ok(Admission::TypeMismatch);
+            return Admission::profile_dependent_mismatch(decoder);
         }
         let all = list(request.names, first.all).map_err(resource)?;
         for &index in &plan.constructors {
@@ -505,6 +590,7 @@ impl State {
                 with_scratch(work, |work, s| {
                     let scope = scope(Some(phase), rec_parameters);
                     s.family(work, request, scope, &self.environment)?;
+                    s.explicit_impredicativity = flags.map(RenovationFlags::impredicative);
                     if !s.constructors(work, request, scope, &self.environment)? {
                         return Err(ResourceError::Invariant.into());
                     }
@@ -536,7 +622,7 @@ impl State {
             return Err(resource(ResourceError::Invariant));
         }
         if !valid {
-            return Ok(Admission::TypeMismatch);
+            return Admission::profile_dependent_mismatch(decoder);
         }
         for &index in &plan.recursors {
             let r = &request.recursors[index as usize];
@@ -556,38 +642,45 @@ impl State {
                 )
                 .map_err(resource)?;
         }
-        let negative = decoder
-            .declaration_session(budget, |work| {
-                with_scratch(work, |work, s| {
-                    let scope = scope(Some(phase), rec_parameters);
-                    s.family(work, request, scope, &self.environment)?;
-                    if !s.constructors(work, request, scope, &self.environment)? {
-                        return Err(ResourceError::Invariant.into());
-                    }
-                    s.add_motives(work, universe, scope, &self.environment)?;
-                    let mut offset = 0;
-                    for (member, family) in request.types.iter().enumerate() {
-                        let recursor = &request.recursors[plan.recursors[member] as usize];
-                        for _ in list(request.names, family.constructors)? {
-                            let generated = s.rhs(work, recursor.name, offset)?;
-                            work.check_root_scope(rec_parameters, &[generated])?;
-                            s.recheck(work, generated, offset, scope, &self.environment)?;
-                            if !scheme::matches(work, generated, rules[offset].rhs)? {
-                                valid = false;
-                                return Ok(());
-                            }
-                            offset += 1;
+        if has_equations {
+            let negative = decoder
+                .declaration_session(budget, |work| {
+                    with_scratch(work, |work, s| {
+                        let scope = scope(Some(phase), rec_parameters);
+                        s.family(work, request, scope, &self.environment)?;
+                        s.explicit_impredicativity = flags.map(RenovationFlags::impredicative);
+                        if !s.constructors(work, request, scope, &self.environment)? {
+                            return Err(ResourceError::Invariant.into());
                         }
-                    }
-                    Ok(())
+                        s.add_motives(work, universe, scope, &self.environment)?;
+                        let mut offset = 0;
+                        for (member, family) in request.types.iter().enumerate() {
+                            let recursor = &request.recursors[plan.recursors[member] as usize];
+                            for _ in list(request.names, family.constructors)? {
+                                let generated = s.rhs(work, recursor.name, offset)?;
+                                work.check_root_scope(rec_parameters, &[generated])?;
+                                s.recheck(work, generated, offset, scope, &self.environment)?;
+                                if !scheme::matches(work, generated, rules[offset].rhs)? {
+                                    renovation_mismatch = flags.is_some();
+                                    valid = false;
+                                    return Ok(());
+                                }
+                                offset += 1;
+                            }
+                        }
+                        Ok(())
+                    })
                 })
-            })
-            .map_err(|e| e.failure_report())?;
-        if negative.is_some() {
-            return Err(resource(ResourceError::Invariant));
-        }
-        if !valid {
-            return Ok(Admission::TypeMismatch);
+                .map_err(|e| e.failure_report())?;
+            if negative.is_some() {
+                return Err(resource(ResourceError::Invariant));
+            }
+            if renovation_mismatch {
+                return Ok(Admission::RenovationMismatch);
+            }
+            if !valid {
+                return Admission::profile_dependent_mismatch(decoder);
+            }
         }
         let mut metadata = Vec::new();
         // All slices refer only to original decoded rules; generated syntax has
@@ -600,6 +693,15 @@ impl State {
             for (member, family) in request.types.iter().enumerate() {
                 let count = family.constructors.len as usize;
                 metadata.push(NullaryMetadata {
+                    explicit_permissions: family.renovation.map(|p| {
+                        InductivePermissions::renovation(
+                            elimination,
+                            false,
+                            p.projections(),
+                            p.eta(),
+                        )
+                        .with_data_major(data_major)
+                    }),
                     family: family.name,
                     recursor: request.recursors[plan.recursors[member] as usize].name,
                     k: false,

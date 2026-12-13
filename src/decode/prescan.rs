@@ -60,14 +60,30 @@ fn try_push<T>(values: &mut Vec<T>, value: T) -> Option<()> {
 
 /// Scan `file` from its end. None selects streaming mode.
 pub(crate) fn scan(file: &File) -> Option<Hint> {
-    let scan = Scan::run(file)?;
+    pack(Scan::run(file)?)
+}
+
+fn pack(scan: Scan) -> Option<Hint> {
     let rows = u32::try_from(scan.total).ok()?;
     let mut words = Vec::new();
     words.try_reserve_exact(scan.total.div_ceil(64)).ok()?;
-    for chunk in scan.bits.chunks(64) {
+    // Class bytes are 0, 1 (proof) or 2 (permanent). Gather the
+    // low bits of eight little-endian bytes into one output byte. The
+    // fixed-size full-word case has no tail checks in its inner loop.
+    let (groups, tail) = scan.bits.as_chunks::<64>();
+    for group in groups {
         let mut word = 0u64;
-        for (k, &class) in chunk.iter().enumerate() {
-            word |= u64::from(class == PROOF) << k;
+        for (index, bytes) in group.as_chunks::<8>().0.iter().enumerate() {
+            let low_bits = u64::from_le_bytes(*bytes) & 0x0101_0101_0101_0101;
+            let byte = low_bits.wrapping_mul(0x0102_0408_1020_4080) >> 56;
+            word |= byte << (index * 8);
+        }
+        words.push(word);
+    }
+    if !tail.is_empty() {
+        let mut word = 0;
+        for (index, &class) in tail.iter().enumerate() {
+            word |= u64::from(class == PROOF) << index;
         }
         words.push(word);
     }
@@ -869,6 +885,11 @@ impl Scan {
     /// padding of READ_LIMIT bytes follows) forwards, then classify its
     /// records in reverse.
     fn lines(&mut self, data: &[u8], len: usize) -> Option<()> {
+        self.parse(data, len)?;
+        self.classify()
+    }
+
+    fn parse(&mut self, data: &[u8], len: usize) -> Option<()> {
         self.recs.clear();
         self.roots.clear();
         // tight's contract: READ_LIMIT bytes follow every line start, and the
@@ -908,6 +929,10 @@ impl Scan {
             }
             i += e + 1;
         }
+        Some(())
+    }
+
+    fn classify(&mut self) -> Option<()> {
         let recs = std::mem::take(&mut self.recs);
         for r in recs.iter().rev() {
             if r.id == DECL {

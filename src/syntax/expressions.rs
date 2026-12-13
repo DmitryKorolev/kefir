@@ -366,6 +366,11 @@ impl Expression<'_> {
     pub(crate) fn bound_index(self) -> Option<u32> {
         (self.tag() == 0).then_some(self.stored.fields[0])
     }
+    /// The same immutable row selects the Constant arm of raw_kind.
+    #[inline(always)]
+    pub(crate) fn is_constant(self) -> bool {
+        self.tag() == 6
+    }
     /// The raw application arm has no side payload to validate.
     #[inline(always)]
     pub(crate) fn is_application(self) -> bool {

@@ -54,8 +54,10 @@ impl Queue {
             }
             for row in &mut derived.rules {
                 row.constructor = restorer.constructor(row.constructor, work)?;
-                row.rhs = restorer.root(row.rhs, work)?;
-                row.ty = restorer.root(row.ty, work)?;
+                if !derived.without_iota {
+                    row.rhs = restorer.root(row.rhs, work)?;
+                    row.ty = restorer.root(row.ty, work)?;
+                }
             }
             let old = derived.phase.take().ok_or(ResourceError::Invariant)?;
             let checkpoint = derived.checkpoint.take().ok_or(ResourceError::Invariant)?;
@@ -146,7 +148,7 @@ impl Queue {
                     work.budget,
                 )?;
             }
-            for row in &derived.rules {
+            for row in derived.rules.iter().filter(|_| !derived.without_iota) {
                 work.check_root_scope(recursor_parameters, &[row.ty, row.rhs])?;
                 work.check_type(
                     row.ty,

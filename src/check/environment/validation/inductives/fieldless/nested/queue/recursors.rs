@@ -30,8 +30,12 @@ pub(super) struct Derived {
     pub phase: Option<Formation>,
     pub checkpoint: Option<SignatureStageCheckpoint>,
     pub recursive: bool,
+    pub without_iota: bool,
+    pub data_major: bool,
     pub elimination: EliminationPermissions,
     pub reflexive: bool,
+    // Set only on an identified equation after complete restoration/rechecking.
+    pub renovation_rule_mismatch: bool,
 }
 impl Derived {
     pub(super) fn retire(self, budget: &mut Budget) -> Result<(), ResourceError> {
@@ -72,10 +76,18 @@ pub(super) fn derive(
     let result_level = work
         .levels
         .get(scratch.result.ok_or(ResourceError::Invariant)?, work.budget)?;
-    output.elimination = EliminationPermissions::new(
-        result_level.positive() == LevelPositive::Proven,
-        result_level.zero() == LevelZero::Zero,
-    );
+    if let Some(flags) = request.types.first().and_then(|family| family.renovation) {
+        // The expanded constructor check already established the entire
+        // original block's renovation elimination premises.
+        output.without_iota = !flags.large();
+        output.data_major = result_level.positive() == LevelPositive::Proven;
+        output.elimination = EliminationPermissions::new(flags.large(), flags.impredicative());
+    } else {
+        output.elimination = EliminationPermissions::new(
+            result_level.positive() == LevelPositive::Proven,
+            result_level.zero() == LevelZero::Zero,
+        );
+    }
     // Direction of use: Proven selects the recursor
     // universe shape; NotProven contributes nothing and selects the plain
     // shape below without a negative conclusion.
@@ -245,33 +257,56 @@ pub(super) fn derive(
             formation: Some(phase),
             ..scope
         };
-        scratch.with_rule_domains(work, |work, rules| {
+        if output.without_iota {
             let mut offset = 0usize;
-            for (member, &Recursor { name: recursor, .. }) in output.types.iter().enumerate() {
+            for member in 0..expanded.family_count() {
                 let family = expanded.family(member)?;
                 for index in 0..family.constructors {
                     let constructor = expanded.constructor(member, index, work)?;
-                    let rhs = rules.rhs(work, recursor, offset)?;
-                    work.check_root_scope(parameters, &[rhs])?;
-                    scratch.recheck(work, rhs, offset, scope, environment)?;
-                    let ty = rules.rule_type(work, offset)?;
-                    work.check_root_scope(parameters, &[ty])?;
-                    work.check_type(ty, false, ReductionPath::start(), scope, environment)?;
+                    // Layout only. Restoration and matching never inspect the
+                    // placeholder expression handles for a small recursor.
                     push(
                         &mut output.rules,
                         Rule {
                             constructor: constructor.name,
                             fields: scratch.field_count(offset)?,
-                            rhs,
-                            ty,
+                            rhs: constructor.ty,
+                            ty: constructor.ty,
                         },
                         work.budget,
                     )?;
                     offset = offset.checked_add(1).ok_or(ResourceError::Counter)?;
                 }
             }
-            Ok(())
-        })?;
+        } else {
+            scratch.with_rule_domains(work, |work, rules| {
+                let mut offset = 0usize;
+                for (member, &Recursor { name: recursor, .. }) in output.types.iter().enumerate() {
+                    let family = expanded.family(member)?;
+                    for index in 0..family.constructors {
+                        let constructor = expanded.constructor(member, index, work)?;
+                        let rhs = rules.rhs(work, recursor, offset)?;
+                        work.check_root_scope(parameters, &[rhs])?;
+                        scratch.recheck(work, rhs, offset, scope, environment)?;
+                        let ty = rules.rule_type(work, offset)?;
+                        work.check_root_scope(parameters, &[ty])?;
+                        work.check_type(ty, false, ReductionPath::start(), scope, environment)?;
+                        push(
+                            &mut output.rules,
+                            Rule {
+                                constructor: constructor.name,
+                                fields: scratch.field_count(offset)?,
+                                rhs,
+                                ty,
+                            },
+                            work.budget,
+                        )?;
+                        offset = offset.checked_add(1).ok_or(ResourceError::Counter)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
         output.phase = Some(phase);
         // Retained roots are still private. Exact restoration, restored type and
         // computation matching, and atomic public admission remain separate work.

@@ -1,0 +1,51 @@
+#!/bin/sh
+# Profile-guided release build for kefir's Arena entry.
+#
+#   nix develop -c sh scripts/pgo.sh        # Arena: compiler from flake.nix
+#   sh scripts/pgo.sh                       # rustup: needs the llvm-tools component
+#
+# Trains on the committed exports listed in pgo/inputs.sha256 (Init.Prelude
+# and wide arithmetic, weighted 10:1),
+# then rebuilds target/release/kefir with the merged profile. Code that
+# training never runs is compiled as cold; kernels that must stay fast
+# regardless are written so their speed does not depend on the profile. KEFIR_PGO_FLAGS replaces the
+# default code-generation flags. Any failure fails the build: there is no
+# fallback to an untrained binary.
+set -eu
+cd "$(dirname "$0")/.."
+
+flags=${KEFIR_PGO_FLAGS:--C target-cpu=native}
+work=target/pgo
+rm -rf "$work"
+mkdir -p "$work/build-profiles" "$work/train" "$work/inputs"
+
+host=$(rustc -vV | sed -n 's/^host: //p')
+profdata=$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata
+[ -x "$profdata" ] || { echo "pgo: llvm-profdata missing; add the llvm-tools component" >&2; exit 1; }
+
+# Each training export must decompress to its recorded digest and be accepted.
+sha() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
+while read -r digest name _; do
+  gzip -dc "pgo/$name.ndjson.gz" > "$work/inputs/$name.ndjson"
+  [ "$(sha "$work/inputs/$name.ndjson")" = "$digest" ] || { echo "pgo: $name digest mismatch" >&2; exit 1; }
+done < pgo/inputs.sha256
+
+# Build scripts and proc-macros also run instrumented while compiling; their
+# profiles land in build-profiles and are never merged.
+RUSTFLAGS="$flags -C profile-generate=$PWD/$work/build-profiles" \
+  cargo build --release --locked --bin kefir --target-dir "$work/generate"
+while read -r _ name _; do
+  LLVM_PROFILE_FILE="$PWD/$work/train/$name.profraw" \
+    IN="$work/inputs/$name.ndjson" "$work/generate/release/kefir" \
+    --axiom-policy=allow-all-declared-axioms > "$work/$name.report" \
+    || { echo "pgo: training on $name was not accepted" >&2; exit 1; }
+done < pgo/inputs.sha256
+
+# An optional third column weights that input's counts in the merge (default 1).
+set --
+while read -r _ name weight; do
+  set -- "$@" "--weighted-input=${weight:-1},$work/train/$name.profraw"
+done < pgo/inputs.sha256
+"$profdata" merge -o "$work/merged.profdata" "$@"
+RUSTFLAGS="$flags -C profile-use=$PWD/$work/merged.profdata" \
+  cargo build --release --locked --bin kefir

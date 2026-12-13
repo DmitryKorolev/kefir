@@ -33,7 +33,7 @@ pub(crate) struct Header {
     spans: [Span; 5],
 }
 impl Header {
-    pub(super) fn profile(&self) -> crate::check::rules::RuleProfile {
+    pub(crate) fn profile(&self) -> crate::check::rules::RuleProfile {
         self.profile
     }
     /// Immutable spans were checked before copying all five decoded strings.

@@ -518,7 +518,15 @@ impl Working<'_> {
             ExprKind::Sort(level) => Ok((level, head.path)),
             ExprKind::Pi(..) | ExprKind::Lambda(..) | ExprKind::Free(_) => {
                 // Completed bare heads have no remaining weak-head rule here.
-                Err(Stop::Judgment(Negative::ExpectedSort))
+                let negative = if matches!(
+                    self.levels.profile(),
+                    crate::check::rules::RuleProfile::LeanExport320
+                ) {
+                    Negative::RenovationRigidNonSort
+                } else {
+                    Negative::ExpectedSort
+                };
+                Err(Stop::Judgment(negative))
             }
             _ => match sort::completed_neutral_recursor(head, self, scope, environment)? {
                 sort::NonSort::Proven => Err(Stop::Judgment(Negative::ExpectedSort)),
@@ -582,8 +590,10 @@ impl Working<'_> {
                 crate::check::environment::normalization::full::comparison::Decision::Equal(path),
             ) => Ok(path),
             driver::Completed::Comparison(
-                crate::check::environment::normalization::full::comparison::Decision::Different(_),
-            ) => Err(Stop::Judgment(Negative::TypeMismatch)),
+                crate::check::environment::normalization::full::comparison::Decision::Different(
+                    evidence,
+                ),
+            ) => Err(Stop::from_comparison_difference(evidence)),
             _ => Err(ResourceError::Invariant.into()),
         }
     }

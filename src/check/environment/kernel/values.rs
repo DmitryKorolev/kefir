@@ -379,31 +379,156 @@ impl<'e, 'w> Kernel<'e, 'w> {
             .insert_hashed(key, v, hash, self.b, &mut self.reserved)?;
         Ok(v)
     }
+    pub(super) fn apply_neutral_slice(
+        &mut self,
+        head: NeutralHead,
+        mut spine: u32,
+        args: &[u32],
+    ) -> R<u32> {
+        let (&last, prefix) = args.split_last().ok_or(ResourceError::Invariant)?;
+        for (i, &item) in prefix.iter().enumerate() {
+            if self.linked_prefix(spine, item) {
+                spine += 1;
+                continue;
+            }
+            let hash = Self::cell_hash(spine, item, 0);
+            match self.find_cell(hash, spine, item, 0) {
+                Probe::Found(id) => spine = id,
+                Probe::Vacant(at) => {
+                    // No existing key can name a fresh predecessor. No
+                    // unrelated construction intervenes through the terminal.
+                    spine = self.publish_cell(at, hash, spine, item, 0)?;
+                    spine = self.append_fresh_suffix(spine, &prefix[i + 1..])?;
+                    return self.link_terminal(head, spine, last);
+                }
+            }
+        }
+        self.extend_neutral(head, spine, last, 0)
+    }
+
+    // Only for apply_neutral_slice after a fresh prefix. Each iteration
+    // creates the only outgoing edge and advances to the new cell.
+    // The compile-time cell bound keeps every admitted ID below Cell::LINK.
+    // Each parent precedes its child, so depth is bounded by the ID and
+    // both the depth and ID increments fit in u32.
+    #[inline]
+    fn append_fresh_suffix(&mut self, mut prev: u32, items: &[u32]) -> R<u32> {
+        if items.is_empty() {
+            return Ok(prev);
+        }
+        let first = self.cells[prev as usize].len + 1;
+        for (len, &item) in (first..).zip(items) {
+            debug_assert_eq!(prev as usize + 1, self.cells.len());
+            room(self.b, &mut self.reserved, &mut self.cells, 1)?;
+            self.env_index.admit_link(self.b, &mut self.reserved)?;
+            self.cells.push(Cell {
+                parent: prev | Cell::LINK,
+                item,
+                payload: 0,
+                len,
+            });
+            prev += 1;
+        }
+        Ok(prev)
+    }
+
+    #[inline(always)]
+    fn linked_prefix(&self, prev: u32, item: u32) -> bool {
+        prev != 0
+            && self
+                .cells
+                .get(prev as usize + 1)
+                .is_some_and(|c| (c.parent, c.item, c.payload) == (prev | Cell::LINK, item, 0))
+    }
+
+    #[inline]
+    fn cell_hash(prev: u32, item: u32, tag: u32) -> u32 {
+        Lossy::<(u32, u32, u32), u32>::key_hash(&(prev, item, tag)) as u32 & 0x3fff_ffff
+            | 0x4000_0000
+    }
+
     /// Standalone cell construction reuses equal triples. A terminal cell
     /// published with its head can have a different ID for the same triple.
+    #[inline]
     pub(super) fn cell(&mut self, prev: u32, item: u32, tag: u32) -> R<u32> {
-        let hash = Lossy::<(u32, u32, u32), u32>::key_hash(&(prev, item, tag)) as u32 & 0x3fff_ffff
-            | 0x4000_0000;
-        let at = match self.env_index.probe(hash, |id| {
+        if tag == 0 && self.linked_prefix(prev, item) {
+            return Ok(prev + 1);
+        }
+        let hash = Self::cell_hash(prev, item, tag);
+        match self.find_cell(hash, prev, item, tag) {
+            Probe::Found(id) => Ok(id),
+            Probe::Vacant(at) => self.publish_cell(at, hash, prev, item, tag),
+        }
+    }
+
+    #[inline(always)]
+    fn find_cell(&self, hash: u32, prev: u32, item: u32, tag: u32) -> Probe {
+        self.env_index.probe(hash, |id| {
             let c = self.cells[id as usize];
-            (c.prev, c.item, c.tag) == (prev, item, tag)
-        }) {
-            Probe::Found(id) => return Ok(id),
-            Probe::Vacant(at) => at,
-        };
+            (c.parent, c.item, c.payload) == (prev, item, tag)
+        })
+    }
+
+    #[inline(always)]
+    fn publish_cell(&mut self, at: usize, hash: u32, prev: u32, item: u32, tag: u32) -> R<u32> {
         let id = u32::try_from(self.cells.len()).map_err(|_| ResourceError::Storage)?;
         let len = self.cells[prev as usize].len + 1;
         room(self.b, &mut self.reserved, &mut self.cells, 1)?;
         self.env_index
             .insert(at, hash, id, self.b, &mut self.reserved)?;
         self.cells.push(Cell {
-            prev,
+            parent: prev,
             item,
-            tag,
+            payload: tag,
             len,
         });
         Ok(id)
     }
+    /// apply_neutral_slice just created prev. Its only possible child
+    /// is the next row. Reserve it in the usual order, but mark it only
+    /// after both the value and the logical index admission succeed.
+    /// If value allocation or index admission fails after the append,
+    /// the error ends this attempt. The unused row remains unmarked and
+    /// unindexed, so neither lookup path can return it.
+    #[inline]
+    fn link_terminal(&mut self, head: NeutralHead, prev: u32, item: u32) -> R<u32> {
+        debug_assert_eq!(prev as usize + 1, self.cells.len());
+        let spine = prev + 1;
+        let len = self.cells[prev as usize].len + 1;
+        room(self.b, &mut self.reserved, &mut self.cells, 1)?;
+        self.cells.push(Cell {
+            parent: prev,
+            item,
+            payload: 0,
+            len,
+        });
+        let value = match head {
+            NeutralHead::Local(id) => Val::Local { id, spine },
+            NeutralHead::Constant(ci, li) => Val::Const { ci, li, spine },
+        };
+        let id = self.push_fresh(value, None)?;
+        // There is at least the argument value in this graph.
+        if id == 0 {
+            return Err(KErr::Resource(ResourceError::Invariant));
+        }
+        self.env_index.admit_link(self.b, &mut self.reserved)?;
+        let row = &mut self.cells[spine as usize];
+        row.payload = id;
+        row.parent = prev | Cell::LINK;
+        Ok(id)
+    }
+
+    #[inline]
+    fn matching_spine(&self, head: NeutralHead, owner: u32) -> Option<u32> {
+        match (head, self.vals[owner as usize]) {
+            (NeutralHead::Local(local), Val::Local { id, spine }) if id == local => Some(spine),
+            (NeutralHead::Constant(c, l), Val::Const { ci, li, spine }) if (ci, li) == (c, l) => {
+                Some(spine)
+            }
+            _ => None,
+        }
+    }
+
     /// The entry owns a complete neutral value, scoped to this graph. Hash
     /// domains separate its ID from cell and environment IDs. Matching both
     /// immutable rows is sufficient for reuse even when arguments are delayed.
@@ -414,6 +539,16 @@ impl<'e, 'w> Kernel<'e, 'w> {
         item: u32,
         tag: u32,
     ) -> R<u32> {
+        if prev != 0
+            && tag == 0
+            && let Some(c) = self.cells.get(prev as usize + 1)
+            && c.parent == prev | Cell::LINK
+            && c.item == item
+            && c.payload != 0
+            && self.matching_spine(head, c.payload) == Some(prev + 1)
+        {
+            return Ok(c.payload);
+        }
         let (domain, name, levels) = match head {
             NeutralHead::Local(id) => (0x8000_0000, id, 0),
             NeutralHead::Constant(ci, li) => (0xc000_0000, ci, li),
@@ -421,17 +556,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let key = (name, levels, prev, item, tag);
         let hash = Lossy::<ValueKey, u32>::key_hash(&key) as u32 & 0x3fff_ffff | domain;
         let at = match self.env_index.probe(hash, |id| {
-            let spine = match (head, self.vals[id as usize]) {
-                (NeutralHead::Local(local), Val::Local { id, spine }) if id == local => spine,
-                (NeutralHead::Constant(c, l), Val::Const { ci, li, spine })
-                    if (ci, li) == (c, l) =>
-                {
-                    spine
-                }
-                _ => return false,
+            let Some(spine) = self.matching_spine(head, id) else {
+                return false;
             };
             let cell = self.cells[spine as usize];
-            (cell.prev, cell.item, cell.tag) == (prev, item, tag)
+            (cell.parent, cell.item, cell.payload) == (prev, item, tag)
         }) {
             Probe::Found(id) => return Ok(id),
             Probe::Vacant(at) => at,
@@ -440,9 +569,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let len = self.cells[prev as usize].len + 1;
         room(self.b, &mut self.reserved, &mut self.cells, 1)?;
         self.cells.push(Cell {
-            prev,
+            parent: prev,
             item,
-            tag,
+            payload: tag,
             len,
         });
         let value = match head {
@@ -468,7 +597,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         while s != base && s != 0 {
             out.push(s);
-            s = self.cells[s as usize].prev;
+            s = self.cells[s as usize].prev();
         }
         out.reverse();
         Ok(out)
@@ -486,10 +615,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let mut found = None;
         while s != 0 {
             let c = self.cells[s as usize];
-            if c.tag != 0 {
-                found = Some(c.prev);
+            if c.tag() != 0 {
+                found = Some(c.prev());
             }
-            s = c.prev;
+            s = c.prev();
         }
         found
     }
@@ -497,7 +626,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let mut out = self.spine_items(s)?;
         for slot in out.iter_mut() {
             let c = self.cells[*slot as usize];
-            if c.tag != 0 {
+            if c.tag() != 0 {
                 self.recycle(std::mem::take(&mut out))?;
                 return no();
             }
@@ -508,7 +637,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// The item of an argument cell; `None` for a projection cell.
     pub(super) fn arg_item(&self, s: u32) -> Option<u32> {
         let c = self.cells[s as usize];
-        (c.tag == 0).then_some(c.item)
+        (c.tag() == 0).then_some(c.item)
     }
     /// Admit a buffer's new logical layout while its old layout remains owned.
     /// Reused physical capacity does not affect charges. A failed allocator

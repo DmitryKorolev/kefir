@@ -207,6 +207,17 @@ impl Environment {
             return Ok(next);
         };
         let ctor_mask = words(ctor_lo, ctor_hi);
+        if let Some(flags) = family.renovation {
+            let structure = ctor_mask.count_ones() == 1;
+            if flags.impredicative()
+                || flags.k()
+                || !flags.large()
+                || flags.projections() != structure
+                || flags.eta() != structure
+            {
+                return Ok(next);
+            }
+        }
         if family.is_unsafe
             || family.is_reflexive
             || family.is_recursive != (header >> 17 & 1 != 0)

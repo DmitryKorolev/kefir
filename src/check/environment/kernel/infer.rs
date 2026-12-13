@@ -986,11 +986,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let mut res = Ok(Some(()));
         for &s in &items {
             let c = self.cells[s as usize];
-            let step = if c.tag == 0 {
+            let step = if c.tag() == 0 {
                 self.pi_like(t).and_then(|w| self.instantiate(w, c.item))
             } else {
-                let prefix = c.prev;
-                rebuild(self, prefix).and_then(|sv| self.proj_type(sv, t, c.tag - 1, c.item, false))
+                let prefix = c.prev();
+                rebuild(self, prefix)
+                    .and_then(|sv| self.proj_type(sv, t, c.tag() - 1, c.item, false))
             };
             match step {
                 Ok(n) => t = n,
@@ -1098,11 +1099,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 let mut s = spine;
                 while s != 0 {
                     let c = self.cells[s as usize];
-                    if c.tag == 0 {
+                    if c.tag() == 0 {
                         self.scratch_room(&mut stack, 1)?;
                         stack.push(c.item);
                     }
-                    s = c.prev;
+                    s = c.prev();
                 }
             }
             stack.clear();
@@ -1110,8 +1111,24 @@ impl<'e, 'w> Kernel<'e, 'w> {
         })();
         self.scratch_finish(res, [stack])
     }
-    fn is_prop_type(&mut self, ty: u32) -> R<bool> {
-        Ok(self.prop_status(ty)? == Some(true))
+    // Only ordinary application spines preserve the original Pi telescope.
+    // A projection can select an unrelated field even at identical arity.
+    fn result_key(&self, v: u32) -> Option<(u32, u32, u32)> {
+        let Val::Const { ci, li, mut spine } = self.vals[v as usize] else {
+            return None;
+        };
+        let len = self.cells[spine as usize].len;
+        if !(1..=8).contains(&len) {
+            return None;
+        }
+        for _ in 0..len {
+            let cell = self.cells[spine as usize];
+            if cell.tag() != 0 {
+                return None;
+            }
+            spine = cell.prev();
+        }
+        Some((ci, li, len))
     }
     pub(super) fn is_proof(&mut self, v: u32) -> R<Option<u32>> {
         if matches!(
@@ -1125,10 +1142,39 @@ impl<'e, 'w> Kernel<'e, 'w> {
         ) {
             return Ok(None);
         }
+        // Skipping inference inside a bounded probe can let much more
+        // expensive speculation fit before the probe aborts.
+        let key = if self.limit == u64::MAX {
+            self.result_key(v)
+        } else {
+            None
+        };
+        if let Some((ci, li, n)) = key
+            && let Some(&(_, cached)) = self.const_type.get(&(ci, li))
+            && n == cached
+        {
+            return Ok(None);
+        }
         let Some(t) = self.infer_value(v)? else {
             return Ok(None);
         };
-        Ok(self.is_prop_type(t)?.then_some(t))
+        let status = self.prop_status(t)?;
+        // Only admit applications whose actual type is already a Sort.
+        // This leaves inference for data-producing heads unchanged.
+        if status == Some(false)
+            && matches!(self.vals[t as usize], Val::Sort(_))
+            && let Some((ci, li, n)) = key
+            && let Some(&(ty, _)) = self.const_type.get(&(ci, li))
+            && self.explicit_proof_prefix(ty, (n - 1) as usize)?
+        {
+            // Substitution into the same explicit telescope preserves the
+            // result sort. No evidence of inequality or checking is inferred.
+            self.const_type
+                .get_mut(&(ci, li))
+                .ok_or(ResourceError::Invariant)?
+                .1 = n;
+        }
+        Ok((status == Some(true)).then_some(t))
     }
 
     // ---------- definitional equality (positive) ----------

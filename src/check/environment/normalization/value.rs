@@ -845,6 +845,17 @@ impl Evaluator<'_, '_> {
                 self.budget,
             )?
             .ok_or(EvaluationError::Unsupported)?;
+        if matches!(
+            self.levels.profile(),
+            crate::check::rules::RuleProfile::LeanExport320
+        ) {
+            if recursor.rules.is_empty() {
+                return Ok(value);
+            }
+            if !recursor.data_major {
+                return unsupported();
+            }
+        }
         if recursor.k || recursor.num_indices != 0 {
             return unsupported();
         }

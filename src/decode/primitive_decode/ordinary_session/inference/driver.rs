@@ -253,9 +253,10 @@ impl Job {
             (Owner::Inference(owner), Completed::Comparison(comparison::Decision::Equal(path))) => {
                 owner.resume_comparison(path)
             }
-            (Owner::Inference(_), Completed::Comparison(comparison::Decision::Different(_))) => {
-                Err(Stop::Judgment(Negative::TypeMismatch))
-            }
+            (
+                Owner::Inference(_),
+                Completed::Comparison(comparison::Decision::Different(evidence)),
+            ) => Err(Stop::from_comparison_difference(evidence)),
             (Owner::Comparison(owner), Completed::Comparison(decision)) => {
                 Ok(owner.resume_comparison(decision)?)
             }

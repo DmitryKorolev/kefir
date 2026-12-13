@@ -11,6 +11,7 @@ mod interface;
 mod manifest;
 mod matching;
 mod modulus_mask;
+mod renovation;
 
 /// One immutable Environment retains two separate authorities over the same
 /// original role slots: checked public typing signatures, and exact pinned
@@ -356,6 +357,7 @@ impl Environment {
             return Ok(previous);
         };
         let expected_name = manifest::REFERENT_NAMES[referent];
+        let pins_for_profile = renovation::pins(l.profile(), referent);
         let Some(value) = request.value else {
             return Err(ResourceError::Invariant);
         };
@@ -372,7 +374,7 @@ impl Environment {
             if row[0] != expected_name || row[1] != kind {
                 continue;
             }
-            let pins = manifest::ALTERNATIVE_PIN_MASKS[index];
+            let pins = manifest::ALTERNATIVE_PIN_MASKS[index] & pins_for_profile;
             let mut eligible = 0;
             for pin in 0..PIN_COUNT {
                 if pins & (1 << pin) != 0

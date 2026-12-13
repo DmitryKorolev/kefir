@@ -57,14 +57,15 @@ impl<'a, 'r> Expanded<'a, 'r> {
                 let family = self.family(member)?;
                 for index in 0..family.constructors {
                     let constructor = self.constructor(member, index, work)?;
-                    if !raw_constructor_template(
+                    if raw_constructor_template(
                         work,
                         self.raw_family(member)?,
                         members,
                         self,
                         self.parameters,
                         constructor.ty,
-                    )? {
+                    )? != RawConstructor::Valid
+                    {
                         return Ok(false);
                     }
                 }

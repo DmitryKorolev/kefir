@@ -50,7 +50,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         };
         let ordinary_pair = |spine: u32| {
             let last = self.cells[spine as usize];
-            last.len == 2 && last.tag == 0 && self.cells[last.prev as usize].tag == 0
+            last.len == 2 && last.tag() == 0 && self.cells[last.prev() as usize].tag() == 0
         };
         let left_pair = ordinary_pair(sa);
         let right_pair = ordinary_pair(sc);
@@ -67,7 +67,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let spine = if left_op { sa } else { sc };
         let last = self.cells[spine as usize];
         if !self.let_marks.is_empty()
-            && [last.item, self.cells[last.prev as usize].item]
+            && [last.item, self.cells[last.prev() as usize].item]
                 .into_iter()
                 .any(|mut value| {
                     for _ in 0..4 {
@@ -127,7 +127,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     }
                     if [sx, sy].iter().any(|&spine| {
                         let last = self.cells[spine as usize];
-                        last.tag != 0 || self.cells[last.prev as usize].tag != 0
+                        last.tag() != 0 || self.cells[last.prev() as usize].tag() != 0
                     }) {
                         break;
                     }
@@ -138,9 +138,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         (other, target, sx, sy)
                     };
                     let left_base =
-                        self.whnf_core(self.cells[self.cells[ls as usize].prev as usize].item)?;
+                        self.whnf_core(self.cells[self.cells[ls as usize].prev() as usize].item)?;
                     let right_base =
-                        self.whnf_core(self.cells[self.cells[rs as usize].prev as usize].item)?;
+                        self.whnf_core(self.cells[self.cells[rs as usize].prev() as usize].item)?;
                     if left_base != right_base
                         && self.quick(left_base, right_base)? != Some(true)
                         && self.natop(x)? == Some(Operation::Add)

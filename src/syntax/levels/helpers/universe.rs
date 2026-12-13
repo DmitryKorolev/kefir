@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 
 mod domination;
+mod exact;
 
 // Test-only phase witness: (U root, collection stage); no production state.
 
@@ -184,6 +185,15 @@ impl<N: OrderedLevelNames> Helpers<'_, N> {
     ) -> Result<UniverseComparison, ResourceError> {
         match self.levels.profile() {
             crate::check::rules::RuleProfile::LeanExport310 => self.compare_ordered(a, c, shared),
+            crate::check::rules::RuleProfile::LeanExport320 => {
+                if self.compare_ordered(a, c, shared)? == UniverseComparison::Equal
+                    || self.exact_levels(a, c, true)?
+                {
+                    Ok(UniverseComparison::Equal)
+                } else {
+                    Ok(UniverseComparison::NotEqual)
+                }
+            }
         }
     }
 

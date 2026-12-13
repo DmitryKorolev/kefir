@@ -280,7 +280,9 @@ impl Environment {
         b: &mut Budget,
     ) -> Result<Certificate, ResourceError> {
         self.require_public_stage()?;
-        if previous.frontier != 0 {
+        if previous.frontier != 0
+            || matches!(l.profile(), crate::check::rules::RuleProfile::LeanExport320)
+        {
             return Ok(previous);
         }
         let Some(first) = request.types.first() else {

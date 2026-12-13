@@ -49,8 +49,13 @@ impl Working<'_> {
                         head = f;
                     }
                     ExprKind::Constant(name, levels) => {
-                        if self.names.summary(name, self.budget)?.canonical
-                            != self.names.summary(written, self.budget)?.canonical
+                        let wrong_family = self.names.summary(name, self.budget)?.canonical
+                            != self.names.summary(written, self.budget)?.canonical;
+                        if wrong_family
+                            && matches!(
+                                self.levels.profile(),
+                                crate::check::rules::RuleProfile::LeanExport310
+                            )
                         {
                             return Err(invalid());
                         }
@@ -69,15 +74,41 @@ impl Working<'_> {
                                 self.budget,
                             )?
                             .ok_or_else(invalid)?;
+                        if wrong_family {
+                            // The checked source type exposed a distinct,
+                            // committed inductive head in the active scope.
+                            return Err(Stop::Judgment(Negative::RenovationProjectionFamily));
+                        }
                         let Some(constructor) = view.projection_constructor() else {
-                            return Err(invalid());
+                            return Err(
+                                if matches!(
+                                    self.levels.profile(),
+                                    crate::check::rules::RuleProfile::LeanExport320
+                                ) && !view.permissions.has_projections()
+                                {
+                                    Stop::Judgment(Negative::RenovationProjectionForbidden)
+                                } else {
+                                    invalid()
+                                },
+                            );
                         };
                         let count = view
                             .num_params
                             .checked_add(view.num_indices)
                             .ok_or(ResourceError::Counter)?;
-                        if arguments.len() != count as usize || index >= constructor.num_fields {
+                        if arguments.len() != count as usize {
                             return Err(invalid());
+                        }
+                        if index >= constructor.num_fields {
+                            let negative = if matches!(
+                                self.levels.profile(),
+                                crate::check::rules::RuleProfile::LeanExport320
+                            ) {
+                                Negative::RenovationProjectionField
+                            } else {
+                                Negative::InvalidProjection
+                            };
+                            return Err(Stop::Judgment(negative));
                         }
                         // Source-type inference checked exact universe arity/scope. The
                         // validated block establishes identical constructor parameters.

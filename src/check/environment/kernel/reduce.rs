@@ -86,6 +86,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// literal, and lazy delta continues by unfolding.
     /// Returns an append-only literal-store ID; NONE denotes canonical zero.
     /// Hold IDs, never copied digit buffers, across recursive normalization.
+    /// Out of line so its locals stay off the whnf/nat_reduce_candidate
+    /// recursion's per-level frame.
+    #[inline(never)]
     pub(super) fn nat_value_in(&mut self, v: u32, lazy: bool) -> R<Option<u32>> {
         if lazy && !self.let_fold_allowed(v)? {
             return Ok(None);
@@ -183,10 +186,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             while spine != 0 {
                 let cell = self.cells[spine as usize];
-                if cell.tag == 0 && !offer(&mut stack, &mut len, cell.item) {
+                if cell.tag() == 0 && !offer(&mut stack, &mut len, cell.item) {
                     return Ok(true);
                 }
-                spine = cell.prev;
+                spine = cell.prev();
             }
         }
         Ok(true)
@@ -401,6 +404,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
     ) -> R<Option<u32>> {
         // A checked major need not normalize. For eligible structure families,
         // eta exposes the constructor without demanding its fields.
+        let renovation = matches!(
+            self.levels.profile(),
+            crate::check::rules::RuleProfile::LeanExport320
+        );
+        if renovation && rec.rules.is_empty() {
+            return Ok(None);
+        }
         let mut ctor = None;
         if rec.eta {
             let original = self.force(args[major_at])?;
@@ -409,14 +419,16 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 // Completed exact-value memos retain the graph's typed context.
                 // Reuse an ordinary constructor before allocating eta fields;
                 // a miss requests no new normalization and proves nothing.
-                for cached in [
-                    self.meta[original as usize].whnf,
-                    self.meta[original as usize].core,
-                ] {
-                    if cached != NONE {
-                        ctor = self.ctor_app(cached, rec.family)?;
-                        if ctor.is_some() {
-                            break;
+                if !renovation {
+                    for cached in [
+                        self.meta[original as usize].whnf,
+                        self.meta[original as usize].core,
+                    ] {
+                        if cached != NONE {
+                            ctor = self.ctor_app(cached, rec.family)?;
+                            if ctor.is_some() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -435,12 +447,14 @@ impl<'e, 'w> Kernel<'e, 'w> {
             ctor = self.ctor_app(original, rec.family)?;
             // Completed results for these exact graph values only: a miss
             // requests no normalization and proves nothing.
-            for cached in [
-                self.meta[original as usize].whnf,
-                self.meta[original as usize].core,
-            ] {
-                if ctor.is_none() && cached != NONE {
-                    ctor = self.ctor_app(cached, rec.family)?;
+            if !renovation {
+                for cached in [
+                    self.meta[original as usize].whnf,
+                    self.meta[original as usize].core,
+                ] {
+                    if ctor.is_none() && cached != NONE {
+                        ctor = self.ctor_app(cached, rec.family)?;
+                    }
                 }
             }
             if ctor.is_none() {
@@ -448,7 +462,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
         }
         if ctor.is_none() {
-            let mut major = self.whnf(args[major_at])?;
+            let mut major = if renovation && !rec.data_major {
+                let original = self.force(args[major_at])?;
+                let ty = self.infer_value(original)?.ok_or(KErr::Unsupported)?;
+                match self.prop_status(ty)? {
+                    Some(true) => original,
+                    Some(false) => self.whnf(original)?,
+                    None => return Err(KErr::Unsupported),
+                }
+            } else {
+                self.whnf(args[major_at])?
+            };
             if let Val::Str(e) = self.vals[major as usize] {
                 let x = self.expand_str(e)?;
                 major = self.whnf(x)?;
@@ -479,7 +503,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             if ctor.is_none() && rec.k {
                 ctor = self.k_ctor(major, rec, li)?;
             }
-            if ctor.is_none() {
+            if ctor.is_none() && (!renovation || rec.eta) {
                 ctor = self.struct_ctor(major, rec.family)?;
             }
         }
@@ -538,6 +562,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     /// K: a major of the right type is replaced by the unique field-free constructor.
     fn k_ctor(&mut self, major: u32, rec: Rec<'e>, _li: u32) -> R<Option<(u32, u32)>> {
+        let Some(candidate) = self.k_candidate(major, rec)? else {
+            return Ok(None);
+        };
+        if !self.defeq(candidate.constructor_type, candidate.major_type)? {
+            return Ok(None);
+        }
+        Ok(Some((candidate.constructor, candidate.spine)))
+    }
+
+    /// Derive the same major and constructor types for either K judgment.
+    pub(super) fn k_candidate(&mut self, major: u32, rec: Rec<'e>) -> R<Option<KCandidate>> {
         let Some(rule) = rec.rules.first().copied() else {
             return Ok(None);
         };
@@ -594,10 +629,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let Some(cty) = self.infer_value(c)? else {
             return Ok(None);
         };
-        if !self.defeq(cty, ty)? {
-            return Ok(None);
-        }
-        Ok(Some((cci, cspine)))
+        Ok(Some(KCandidate {
+            constructor: cci,
+            spine: cspine,
+            constructor_type: cty,
+            major_type: ty,
+        }))
     }
     /// Structure eta for iota: expand a non-constructor major of a structure type.
     pub(super) fn struct_ctor(&mut self, major: u32, family: u32) -> R<Option<(u32, u32)>> {

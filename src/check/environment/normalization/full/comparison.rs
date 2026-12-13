@@ -33,6 +33,7 @@ pub(crate) enum Evidence {
     RigidArguments,
     ConstructorArguments,
     LocalConstructor,
+    PartialConstructorField,
     LocalApplication,
     FunctionEta,
     RecursorLocal,
@@ -41,6 +42,7 @@ pub(crate) enum Evidence {
     LocalProjection,
     DistinctConstructors,
     RigidConstants,
+    RenovationRigidTypes,
     NoRule,
     QuotientLocal,
 }
@@ -275,6 +277,8 @@ pub(crate) struct Machine {
     /// comparison, so this owner may finish only Equal (or fail Unsupported),
     /// never Different.
     inconclusive: bool,
+    /// Completed eligible child of the pending rigid-argument comparison.
+    qualified_argument_difference: bool,
     // Scoped pre-C8 pre-exposure same-definition argument congruence history, independent of sticky uncertainty. Any
     // earlier admitted same-definition candidate permanently bars this narrow
     // negative attempt, even after changed heads or completed failed children.
@@ -344,6 +348,7 @@ impl Machine {
             exposed: false,
             delta_sides: 0,
             inconclusive: false,
+            qualified_argument_difference: false,
             quotient_history: QuotientHistory::Unclassified,
             optional_route: None,
             binders: Binders {
@@ -1190,6 +1195,39 @@ impl Machine {
                         budget.release_frames(count)?;
                         self.phase = Phase::LocalConstructorExpose;
                     }
+                    spine::Prepared::PartialStructure { constructor_left } => {
+                        let count = self.arguments.len();
+                        self.arguments.clear();
+                        budget.release_frames(count)?;
+                        let (other, ctor) = if constructor_left {
+                            (self.right, self.left)
+                        } else {
+                            (self.left, self.right)
+                        };
+                        if !self.inconclusive
+                            && crate::check::environment::kernel::negative::partial_eta_difference(
+                                environment,
+                                other,
+                                ctor,
+                                scope,
+                                locals,
+                                self.incoming,
+                                names,
+                                expressions,
+                                levels,
+                                budget,
+                                lane,
+                            )?
+                        {
+                            return self.finish(
+                                Decision::Different(Evidence::PartialConstructorField),
+                                locals,
+                                ledger,
+                                budget,
+                            );
+                        }
+                        self.phase = Phase::Fallback;
+                    }
                     spine::Prepared::LocalApplication => self.phase = Phase::LocalApplicationExpose,
                     spine::Prepared::RecursorLocal => self.phase = Phase::RecursorLocalExpose,
                     spine::Prepared::RecursorZero => self.phase = Phase::RecursorZeroExpose,
@@ -1269,6 +1307,10 @@ impl Machine {
                 )? {
                     spine::Prepared::StructureLeft => self.phase = Phase::StructureLeftObserve,
                     spine::Prepared::StructureRight => self.phase = Phase::StructureRightObserve,
+                    spine::Prepared::PartialStructure { .. } => {
+                        // Shape alone cannot finish a negative constructor route.
+                        self.phase = Phase::Fallback;
+                    }
                     spine::Prepared::StructureIneligible => self.next_constructor_attempt()?,
                     _ if matches!(self.auxiliary, Auxiliary::GeneralStructure(_)) => {
                         self.next_constructor_attempt()?
@@ -1513,6 +1555,23 @@ impl Machine {
                         Phase::RecursorProjectionClassify => Evidence::RecursorProjection,
                         Phase::LocalProjectionClassify => Evidence::LocalProjection,
                         Phase::DistinctConstructorsClassify => Evidence::DistinctConstructors,
+                        Phase::RigidConstantsClassify
+                            if matches!(
+                                levels.profile(),
+                                crate::check::rules::RuleProfile::LeanExport320
+                            ) && spine::distinct_inductive_types(
+                                self.left,
+                                self.right,
+                                scope,
+                                environment,
+                                expressions,
+                                levels,
+                                names,
+                                budget,
+                            )? =>
+                        {
+                            Evidence::RenovationRigidTypes
+                        }
                         Phase::RigidConstantsClassify => Evidence::RigidConstants,
                         Phase::NoRuleClassify => Evidence::NoRule,
                         _ => return Err(ResourceError::Invariant.into()),
@@ -1614,6 +1673,7 @@ impl Machine {
                     continue;
                 }
                 Phase::ArgumentTypeClassify => {
+                    let qualified = std::mem::take(&mut self.qualified_argument_difference);
                     let left = self.observed.take().ok_or(ResourceError::Invariant)?;
                     if !spine::unit_eligible(
                         left.expression,
@@ -1628,12 +1688,26 @@ impl Machine {
                         // route. Validated rigid heads or completed same-recursor
                         // neutral heads rule out C10/C11; this completed C12
                         // ineligibility closes the final alternative.
-                        return self.finish(
-                            Decision::Different(Evidence::RigidArguments),
-                            locals,
-                            ledger,
-                            budget,
-                        );
+                        let evidence = if qualified
+                            && matches!(
+                                levels.profile(),
+                                crate::check::rules::RuleProfile::LeanExport320
+                            )
+                            && spine::same_saturated_inductive(
+                                self.left,
+                                self.right,
+                                scope,
+                                environment,
+                                expressions,
+                                levels,
+                                names,
+                                budget,
+                            )? {
+                            Evidence::RenovationRigidTypes
+                        } else {
+                            Evidence::RigidArguments
+                        };
+                        return self.finish(Decision::Different(evidence), locals, ledger, budget);
                     }
                     self.begin_general_unit(left)?;
                     continue;
@@ -1834,6 +1908,22 @@ impl Machine {
                             UniverseComparison::NotEqual => Decision::Different(Evidence::Sort),
                         };
                         return self.finish(decision, locals, ledger, budget);
+                    }
+                    (ExprKind::Pi(..), ExprKind::Free(local))
+                    | (ExprKind::Free(local), ExprKind::Pi(..))
+                        if matches!(
+                            levels.profile(),
+                            crate::check::rules::RuleProfile::LeanExport320
+                        ) && locals.get(local, budget)?.value().is_none() =>
+                    {
+                        // Both heads are rigid here. A Pi has a Sort type,
+                        // which admits no proof or unit-like irrelevance.
+                        return self.finish(
+                            Decision::Different(Evidence::RenovationRigidTypes),
+                            locals,
+                            ledger,
+                            budget,
+                        );
                     }
                     // Sort/Pi pair: both forms are weak-head normal,
                     // neither is a proof (each one's type is a Sort whose own
@@ -2461,8 +2551,12 @@ impl Machine {
             self.failure = None;
             return Ok(());
         }
-        if self.phase == Phase::Arguments && matches!(decision, Decision::Different(_)) {
+        if self.phase == Phase::Arguments
+            && let Decision::Different(evidence) = decision
+        {
             self.abandon_optional_route()?;
+            self.qualified_argument_difference =
+                matches!(evidence, Evidence::Natural | Evidence::RenovationRigidTypes);
             // C9 is optional congruence, not injectivity. Later unimplemented
             // alternatives cannot be discharged by this failed child.
             self.phase = Phase::ArgumentTypeExpose;

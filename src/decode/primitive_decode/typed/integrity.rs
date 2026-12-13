@@ -92,6 +92,16 @@ fn walk(
             }
             let object = bytes[0] == b'{';
             let (schema, element, pair) = match (object, shape) {
+                (true, Some(Shape::Object(Object::Inductive)))
+                    if s.decoder.is_some_and(|d| {
+                        matches!(
+                            d.levels.profile(),
+                            crate::check::rules::RuleProfile::LeanExport320
+                        )
+                    }) =>
+                {
+                    (Some(Object::Inductive320), None, false)
+                }
                 (true, Some(Shape::Object(o))) => (Some(o), None, false),
                 (true, Some(Shape::Hint)) => (Some(Object::RegularHint), None, false),
                 (true, Some(Shape::JsonObject)) | (true, None) => (None, None, false),

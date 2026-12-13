@@ -96,17 +96,22 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if self.eq_ok.contains(&key) {
             return Ok(true);
         }
-        if let Some(r) = self.quick(a, c)? {
-            if r {
-                self.eq_ok.insert(key, (), self.b, &mut self.reserved)?;
-            }
-            return Ok(r);
+        let mut equal = match self.quick(a, c)? {
+            Some(equal) => equal,
+            None => self.defeq_slow(a, c, not_proof)?,
+        };
+        if !equal
+            && matches!(
+                self.levels.profile(),
+                crate::check::rules::RuleProfile::LeanExport320
+            )
+        {
+            equal = self.renovation_eta(a, c)?;
         }
-        let r = self.defeq_slow(a, c, not_proof)?;
-        if r {
+        if equal {
             self.eq_ok.insert(key, (), self.b, &mut self.reserved)?;
         }
-        Ok(r)
+        Ok(equal)
     }
     pub(super) fn defeq_slow(&mut self, a: u32, c: u32, not_proof: bool) -> R<bool> {
         if self.try_recursor_congruence(a, c)? {

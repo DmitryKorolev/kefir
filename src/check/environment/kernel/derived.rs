@@ -347,19 +347,19 @@ impl Kernel<'_, '_> {
         let mut s = spine;
         for e in extra[..ne].iter_mut().rev() {
             let c = self.cells[s as usize];
-            if c.tag != 0 {
+            if c.tag() != 0 {
                 return Ok(None);
             }
             *e = c.item;
-            s = c.prev;
+            s = c.prev();
         }
         for a in args[..n].iter_mut().rev() {
             let c = self.cells[s as usize];
-            if c.tag != 0 {
+            if c.tag() != 0 {
                 return Ok(None);
             }
             *a = u64::from(c.item);
-            s = c.prev;
+            s = c.prev();
         }
         let mut calls = 0u32;
         loop {
@@ -431,7 +431,7 @@ impl Kernel<'_, '_> {
                         next[k] = self.materialize(args[k])?;
                     }
                     let tail = self.call(ci, li, &next[..n])?;
-                    let spine = self.cell(last.prev, tail, 0)?;
+                    let spine = self.cell(last.prev(), tail, 0)?;
                     let out = self.push(Val::Const {
                         ci: ctor,
                         li: cli,
@@ -595,10 +595,10 @@ impl Kernel<'_, '_> {
                 let at = u32::from(g.nparams) + u32::from(k);
                 let mut s = spine;
                 for _ in 0..len.checked_sub(at + 1).ok_or(ResourceError::Invariant)? {
-                    s = self.cells[s as usize].prev;
+                    s = self.cells[s as usize].prev();
                 }
                 let c = self.cells[s as usize];
-                if c.tag != 0 {
+                if c.tag() != 0 {
                     return Err(ResourceError::Invariant.into());
                 }
                 Ok(u64::from(c.item))
@@ -1057,20 +1057,20 @@ impl Kernel<'_, '_> {
         }
         let input = self.cells[spine as usize];
         let output = self.cells[out_spine as usize];
-        if input.tag != 0 || output.tag != 0 {
+        if input.tag() != 0 || output.tag() != 0 {
             return Ok(false);
         }
-        if input.prev != output.prev {
+        if input.prev() != output.prev() {
             // Constructor and levels already agree, compare just the prefixes.
             let a = self.push(Val::Const {
                 ci,
                 li,
-                spine: input.prev,
+                spine: input.prev(),
             })?;
             let b = self.push(Val::Const {
                 ci,
                 li,
-                spine: output.prev,
+                spine: output.prev(),
             })?;
             if !self.same(a, b)? {
                 return Ok(false);
@@ -1120,8 +1120,7 @@ impl Kernel<'_, '_> {
             rb.pats.push((id, TNode::Matched(g as u8)));
             newest_ok &= xs[i] >= self.derived.base.0;
             rb.ctors[g] = (args[i], g as u8);
-            for k in 0..s.guard.nfields as usize {
-                let y = s.fields[k];
+            for (k, &y) in s.fields[..s.guard.nfields as usize].iter().enumerate() {
                 let id = local(self, y).ok_or(ResourceError::Invariant)?;
                 rb.pats
                     .push((id, TNode::Slot(Slot::Field(g as u8, k as u8))));
@@ -1272,12 +1271,12 @@ impl Kernel<'_, '_> {
                     let cell = self.cells[spine as usize];
                     // A single projection of the pattern local denotes the
                     // projection of its runtime replacement.
-                    if cell.prev == 0 && cell.tag != 0 {
+                    if cell.prev() == 0 && cell.tag() != 0 {
                         break 'out Self::read_node(
                             rb,
                             TNode::Proj {
                                 x: head,
-                                idx: cell.tag - 1,
+                                idx: cell.tag() - 1,
                                 sci: cell.item,
                             },
                         )?;
@@ -1400,7 +1399,7 @@ impl Kernel<'_, '_> {
             }
             for (k, &c) in cells.iter().enumerate() {
                 let cell = self.cells[c as usize];
-                if cell.tag != 0 {
+                if cell.tag() != 0 {
                     if !proj {
                         return Ok(None);
                     }
@@ -1419,9 +1418,9 @@ impl Kernel<'_, '_> {
             spare(&mut rb.items, cells.len())?;
             for (k, &c) in cells.iter().enumerate() {
                 let cell = self.cells[c as usize];
-                rb.items.push(if cell.tag != 0 {
+                rb.items.push(if cell.tag() != 0 {
                     TItem::Proj {
-                        tag: cell.tag,
+                        tag: cell.tag(),
                         sci: cell.item,
                     }
                 } else {
@@ -1638,7 +1637,7 @@ impl Kernel<'_, '_> {
         let projected = match self.vals[major as usize] {
             Val::Local { id, spine } if spine != 0 => {
                 let cell = self.cells[spine as usize];
-                (cell.prev == 0 && cell.tag != 0).then_some(id)
+                (cell.prev() == 0 && cell.tag() != 0).then_some(id)
             }
             _ => None,
         };
@@ -1656,8 +1655,8 @@ impl Kernel<'_, '_> {
             return Ok(None);
         }
         for (g, s) in splits.iter().enumerate() {
-            for k in 0..s.guard.nfields as usize {
-                if s.fields[k] == r {
+            for (k, &field) in s.fields[..s.guard.nfields as usize].iter().enumerate() {
+                if field == r {
                     return Ok(Some(Slot::Field(g as u8, k as u8)));
                 }
             }
@@ -1842,17 +1841,17 @@ impl Kernel<'_, '_> {
         while s != t && s != 0 {
             self.step()?;
             let (p, q) = (self.cells[s as usize], self.cells[t as usize]);
-            if p.tag != q.tag {
+            if p.tag() != q.tag() {
                 return Ok(false);
             }
-            if p.tag == 0 {
+            if p.tag() == 0 {
                 spare(todo, 1)?;
                 todo.push(Pair::Value(p.item, q.item));
             } else if p.item != q.item {
                 return Ok(false);
             }
-            s = p.prev;
-            t = q.prev;
+            s = p.prev();
+            t = q.prev();
         }
         Ok(s == t)
     }

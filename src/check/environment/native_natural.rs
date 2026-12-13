@@ -1,13 +1,23 @@
 //! Exact remaining Nat operation certificates. Prepared evidence
 //! is inert until successful original installation; pin masks never mix.
 use super::*;
-use crate::syntax::{expressions::Expressions, levels::Levels, names::Component};
+use crate::{
+    check::rules::RuleProfile,
+    syntax::{expressions::Expressions, levels::Levels, names::Component},
+};
 use std::cmp::Ordering;
 mod group;
 mod manifest;
 mod matching;
 
 const PIN_COUNT: usize = manifest::PIN_CLOSURE_MASKS.len();
+
+fn pins(profile: RuleProfile) -> u32 {
+    match profile {
+        RuleProfile::LeanExport310 => manifest::PINS_310,
+        RuleProfile::LeanExport320 => manifest::PINS_320,
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Certificate {
@@ -16,7 +26,7 @@ pub(super) struct Certificate {
     frontiers: [u32; 6],
 }
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Certificate>() == 216);
+const _: () = assert!(size_of::<Certificate>() == 348);
 const _: () = assert!(PIN_COUNT == manifest::OPERATION_CLOSURES.len());
 impl Certificate {
     pub(super) fn complete(&self) -> bool {
@@ -135,12 +145,11 @@ fn candidate(actual: NameId, n: &Names, b: &mut Budget) -> Result<Option<usize>,
         Component::String(s) => s.len(),
         Component::Number(s) => s.len(),
     };
-    // Nine binary-search comparisons suffice for 443 entries; charge their
-    // possible input-byte work together, before inspecting component contents.
+    // Charge the binary-search bound before inspecting component contents.
     b.charge_work(
         (length as u64)
             .checked_add(1)
-            .and_then(|n| n.checked_mul(10))
+            .and_then(|n| n.checked_mul(manifest::REFERENTS.ilog2().max(9) as u64 + 1))
             .ok_or(ResourceError::Counter)?,
     )?;
     let (mut low, mut high) = (0, manifest::REFERENT_NAMES.len());
@@ -229,6 +238,8 @@ impl Environment {
             return Ok(previous);
         };
         let expected_name = manifest::REFERENT_NAMES[referent];
+        let profile = l.profile();
+        let profile_pins = pins(profile);
         let mut next = previous;
         // Retain the full-scan envelope: it also covers dependency-mask and
         // frontier bookkeeping when an indexed whole-shape fact is reused.
@@ -244,7 +255,7 @@ impl Environment {
             if row[0] != expected_name || row[1] != kind {
                 continue;
             }
-            let pins = manifest::ALTERNATIVE_PIN_MASKS[index];
+            let pins = manifest::ALTERNATIVE_PIN_MASKS[index] & profile_pins;
             let mut eligible = 0;
             for pin in 0..PIN_COUNT {
                 if pins & (1 << pin) != 0
@@ -256,7 +267,7 @@ impl Environment {
             if eligible == 0 {
                 continue;
             }
-            if !inherited_shape(string, index)? {
+            if !matches!(profile, RuleProfile::LeanExport310) || !inherited_shape(string, index)? {
                 let metadata = matching::sequence(row[8])?;
                 if (kind == 3 && metadata != [0, 0])
                     || (kind == 4 && !metadata.is_empty())

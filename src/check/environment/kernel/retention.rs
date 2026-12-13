@@ -26,7 +26,10 @@ struct Owned {
     env_index: NodeIndex,
     env_lossy: Lossy<EnvKey, u32>,
     infer_cache: Map<(u32, u32, u32), (u32, bool)>,
-    const_type: Map<(u32, u32), u32>,
+    // Exact constant and universe instance in this graph. The second word
+    // is zero or the last ordinary arity proven non-proof under an explicit
+    // Pi prefix. Only whole-graph transfer can preserve it.
+    const_type: Map<(u32, u32), (u32, u32)>,
     const_body: Map<(u32, u32), u32>,
     absent: Map<u32, u64>,
     arg_proof_status: Map<(u32, u32), bool>,
@@ -174,6 +177,20 @@ struct Snapshot {
 }
 
 const QUOTA: u64 = 20 << 20;
+
+/// Only newly appended values earn the large allowance. Restoring an
+/// oversized graph does not itself renew it. A hit affects capacity only,
+/// never the authority of an entry. The source frontier fits in a u32.
+#[inline]
+fn capture_quota(values: usize, restored: usize, hits: u64, source_end: usize) -> u64 {
+    if values.saturating_sub(restored) >= 1 << 19 {
+        112 << 20
+    } else if hits != 0 {
+        ((source_end as u64) * 16).clamp(QUOTA, 32 << 20)
+    } else {
+        QUOTA
+    }
+}
 
 // Constant-size reachability evidence in test binaries only; no production
 // state, event, charge or per-declaration telemetry is added.
@@ -382,6 +399,7 @@ impl GraphRetention {
         k.levels.restore_retained_nodes(base, &levels, k.b)?;
         drop_vec(k, levels)?;
         state.install(k);
+        k.restored_end = k.vals.len();
         // Taking the graph ends its old attempt. Replayed generated levels
         // remain values only; subst_end stays the original source frontier.
         Ok(true)
@@ -428,8 +446,14 @@ impl GraphRetention {
             .reserved
             .saturating_add(level_bytes as u64)
             .saturating_add(crate::resource::charged::bytes::<Snapshot>() as u64);
-        if footprint > QUOTA {
-            let need = footprint - QUOTA;
+        let quota = capture_quota(
+            k.vals.len(),
+            k.restored_end,
+            k.restored_hits,
+            k.expression_end,
+        );
+        if footprint > quota {
+            let need = footprint - quota;
             // Construction indexes point into the owned graph. No graph edge
             // points back into an index, and a miss grants no typing judgment.
             let sizes = [

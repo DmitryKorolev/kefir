@@ -1,6 +1,8 @@
 //! A concrete instance of a checked theorem type mismatch.
 use super::*;
 
+mod contextual;
+
 const CONSTRUCTOR_DEPTH: u8 = 4;
 const STRING_CONSTRUCTOR_DEPTH: u8 = 12;
 const STRING_WITNESS_MAX_BYTES: usize = 64;
@@ -16,11 +18,21 @@ pub(in crate::check::environment) fn witness_probe_fits(budget: &Budget) -> bool
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::check::environment) enum Witness {
     Different,
+    RenovationDifferent,
     Inconclusive,
     Deferred,
 }
 
 const SYMBOLIC_STEPS: u64 = 1 << 23;
+const CONTEXTUAL_STEPS: u64 = 1 << 16;
+const CONTEXTUAL_BINDERS: usize = 12;
+
+enum AttemptMode {
+    Concrete,
+    Symbolic,
+    Contextual,
+    ContextualNeutral,
+}
 
 struct Schedule {
     // None denotes the ordinary concrete schedule. NONE is replaced by the
@@ -28,6 +40,11 @@ struct Schedule {
     symbolic: Option<u32>,
     bound_naturals: bool,
     deferred: bool,
+    contextual: bool,
+    projection_only: bool,
+    allow_k: bool,
+    renovation_concrete: bool,
+    renovation_difference: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -51,11 +68,11 @@ impl Kernel<'_, '_> {
         self.steps_by(1 + len as u64)?;
         for slot in args[..len].iter_mut().rev() {
             let c = self.cells[spine as usize];
-            if c.tag != 0 {
+            if c.tag() != 0 {
                 return no();
             }
             *slot = c.item;
-            spine = c.prev;
+            spine = c.prev();
         }
         Ok(Application { ci, li, len, args })
     }
@@ -136,6 +153,15 @@ impl Kernel<'_, '_> {
             return Ok(false);
         }
         let ty = self.whnf(ty)?;
+        if schedule.contextual {
+            let different = if schedule.projection_only {
+                self.neutral_projection_at_nat(a, b, ty)?
+            } else {
+                self.contextual_difference(a, b, ty, schedule.allow_k)?
+            };
+            schedule.renovation_difference = different;
+            return Ok(different);
+        }
         let Val::Const { ci: family, .. } = self.vals[ty as usize] else {
             return Ok(false);
         };
@@ -144,11 +170,19 @@ impl Kernel<'_, '_> {
             return Ok(false);
         };
         if let Some(fresh) = schedule.symbolic {
-            return if fresh == NONE {
-                Ok(false)
-            } else {
-                self.symbolic_bool_difference(a, b, info.canon, fresh)
-            };
+            if fresh == NONE {
+                return Ok(false);
+            }
+            let different = self.symbolic_bool_difference(a, b, info.canon, fresh)?;
+            if different
+                && matches!(
+                    self.levels.profile(),
+                    crate::check::rules::RuleProfile::LeanExport320
+                )
+            {
+                schedule.renovation_difference = true;
+            }
+            return Ok(different);
         }
         let observe = |k: &mut Self| Ok((k.whnf(a)?, k.whnf(b)?));
         let (mut a, mut b) = if schedule.bound_naturals
@@ -165,6 +199,31 @@ impl Kernel<'_, '_> {
         } else {
             observe(self)?
         };
+        // Typed expansion uses the profile's original String.ofList/rules.
+        // It changes the descent allowance, not the authority of a completed leaf.
+        let qualify_concrete = schedule.renovation_concrete;
+        if qualify_concrete
+            && let (Val::Str(x), Val::Str(y)) = (self.vals[a as usize], self.vals[b as usize])
+        {
+            let string = self.str_type()?;
+            if !self.defeq(ty, string)? {
+                return Ok(false);
+            }
+            let (ExprKind::String(x), ExprKind::String(y)) = (
+                self.exprs
+                    .get(x, self.b)?
+                    .kind(self.exprs, self.levels, self.b)?,
+                self.exprs
+                    .get(y, self.b)?
+                    .kind(self.exprs, self.levels, self.b)?,
+            ) else {
+                return Err(ResourceError::Invariant.into());
+            };
+            self.b.charge_work(x.len().min(y.len()) as u64)?;
+            let different = x != y;
+            schedule.renovation_difference = different;
+            return Ok(different);
+        }
         let mut expanded = false;
         if expand_literals {
             for value in [&mut a, &mut b] {
@@ -195,11 +254,11 @@ impl Kernel<'_, '_> {
                 return Ok(false);
             }
             self.observe_pair(x, y)?;
-            return Ok(!nat_eq(
-                &self.nats[x as usize],
-                &self.nats[y as usize],
-                self.b,
-            )?);
+            let different = !nat_eq(&self.nats[x as usize], &self.nats[y as usize], self.b)?;
+            if different {
+                schedule.renovation_difference = qualify_concrete;
+            }
+            return Ok(different);
         }
         if !matches!(
             (self.vals[a as usize], self.vals[b as usize]),
@@ -225,6 +284,7 @@ impl Kernel<'_, '_> {
             }
         }
         if a.ci != b.ci {
+            schedule.renovation_difference = qualify_concrete;
             return Ok(true);
         }
         // Spend the additional depth only once along each path. Ordinary
@@ -244,7 +304,45 @@ impl Kernel<'_, '_> {
         )
     }
 
+    fn distinct_k_types(&mut self, left: u32, right: u32) -> R<bool> {
+        let (left, right) = (self.whnf(left)?, self.whnf(right)?);
+        if !matches!(
+            (self.vals[left as usize], self.vals[right as usize]),
+            (Val::Const { .. }, Val::Const { .. })
+        ) {
+            return Ok(false);
+        }
+        let (left, right) = (
+            self.witness_application(left)?,
+            self.witness_application(right)?,
+        );
+        let Some(ind) = self.const_view(left.ci)?.ind else {
+            return Ok(false);
+        };
+        let arity = ind
+            .nparams
+            .checked_add(ind.nidx)
+            .ok_or(ResourceError::Counter)?;
+        if left.len != arity as usize {
+            return Ok(false);
+        }
+        let mut schedule = Schedule {
+            symbolic: None,
+            bound_naturals: false,
+            deferred: false,
+            contextual: true,
+            projection_only: false,
+            allow_k: false,
+            renovation_concrete: false,
+            renovation_difference: false,
+        };
+        self.witness_arguments(left, right, 0, CONSTRUCTOR_DEPTH, false, &mut schedule)
+    }
+
     fn witness_argument(&mut self, ty: u32, index: usize, schedule: &mut Schedule) -> R<u32> {
+        if schedule.contextual {
+            return self.open_local(ty);
+        }
         let nat = self.nat_type()?;
         if self.defeq(ty, nat)? {
             if schedule.symbolic.is_some() {
@@ -312,7 +410,12 @@ impl Kernel<'_, '_> {
         }
         let mut actual = self.infer(request.value.ok_or(KErr::Unsupported)?, 0, 0, true)?;
         let mut expected = self.eval(request.ty, 0, 0)?;
-        for index in 0..=2 {
+        let binders = if schedule.contextual {
+            CONTEXTUAL_BINDERS
+        } else {
+            2
+        };
+        for index in 0..=binders {
             let (a, b) = (self.whnf(actual)?, self.whnf(expected)?);
             if matches!(
                 (self.vals[a as usize], self.vals[b as usize]),
@@ -325,9 +428,15 @@ impl Kernel<'_, '_> {
                 if a.len != ind.nparams as usize + ind.nidx as usize {
                     return Ok(false);
                 }
+                schedule.renovation_concrete = !schedule.contextual
+                    && schedule.symbolic.is_none()
+                    && matches!(
+                        self.levels.profile(),
+                        crate::check::rules::RuleProfile::LeanExport320
+                    );
                 return self.witness_arguments(a, b, 0, CONSTRUCTOR_DEPTH, true, schedule);
             }
-            if index == 2 {
+            if index == binders {
                 return Ok(false);
             }
             let (a, b) = (self.pi_like(a)?, self.pi_like(b)?);
@@ -375,7 +484,8 @@ pub(in crate::check::environment) fn different(
             exprs.get(body, budget)?.kind(exprs, levels, budget)?,
             ExprKind::Pi(..)
         )
-        && attempt(
+    {
+        let (witness, _) = attempt(
             environment,
             request,
             scope,
@@ -384,11 +494,13 @@ pub(in crate::check::environment) fn different(
             levels,
             budget,
             false,
-            true,
+            AttemptMode::Symbolic,
+            None,
             lane,
-        )? == Witness::Different
-    {
-        return Ok(Witness::Different);
+        )?;
+        if matches!(witness, Witness::Different | Witness::RenovationDifferent) {
+            return Ok(witness);
+        }
     }
     attempt(
         environment,
@@ -399,9 +511,97 @@ pub(in crate::check::environment) fn different(
         levels,
         budget,
         bound_naturals,
-        false,
+        AttemptMode::Concrete,
+        None,
         lane,
     )
+    .map(|(witness, _)| witness)
+}
+
+/// A fresh-local attempt runs only after ordinary mismatch and retirement.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::check::environment) fn different_open(
+    environment: &Environment,
+    request: &Request<'_>,
+    scope: &Scope<'_>,
+    names: &Names,
+    exprs: &mut Expressions,
+    levels: &mut Levels,
+    budget: &mut Budget,
+    lane: &mut super::Lane,
+) -> Result<Witness, super::super::normalization::HeadError> {
+    if !matches!(request.kind, Kind::Theorem | Kind::Definition)
+        || !request.parameters.is_empty()
+        || !eligible(request, scope)
+        || !matches!(
+            exprs.get(request.ty, budget)?.kind(exprs, levels, budget)?,
+            ExprKind::Pi(..) | ExprKind::App(..)
+        )
+    {
+        return Ok(Witness::Inconclusive);
+    }
+    environment.check_scope(
+        scope.before,
+        scope.formation,
+        scope.expression_end,
+        scope.level_end,
+    )?;
+    let (witness, wants_quot) = attempt(
+        environment,
+        request,
+        scope,
+        names,
+        exprs,
+        levels,
+        budget,
+        false,
+        AttemptMode::Contextual,
+        None,
+        lane,
+    )?;
+    if witness == Witness::RenovationDifferent {
+        return Ok(witness);
+    }
+    if !wants_quot {
+        return attempt(
+            environment,
+            request,
+            scope,
+            names,
+            exprs,
+            levels,
+            budget,
+            false,
+            AttemptMode::ContextualNeutral,
+            None,
+            lane,
+        )
+        .map(|(witness, _)| witness);
+    }
+    with_quotient_types(
+        environment,
+        exprs,
+        levels,
+        names,
+        budget,
+        |exprs, levels, budget, types| {
+            attempt(
+                environment,
+                request,
+                scope,
+                names,
+                exprs,
+                levels,
+                budget,
+                false,
+                AttemptMode::Contextual,
+                Some(types),
+                lane,
+            )
+            .map(|(witness, _)| witness)
+        },
+    )
+    .map(|result| result.unwrap_or(Witness::Inconclusive))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -414,47 +614,70 @@ fn attempt(
     levels: &mut Levels,
     budget: &mut Budget,
     bound_naturals: bool,
-    symbolic: bool,
+    mode: AttemptMode,
+    quot_types: Option<[ExprId; 4]>,
     lane: &mut super::Lane,
-) -> Result<Witness, super::super::normalization::HeadError> {
+) -> Result<(Witness, bool), super::super::normalization::HeadError> {
+    let symbolic = matches!(mode, AttemptMode::Symbolic);
+    let projection_only = matches!(mode, AttemptMode::ContextualNeutral);
+    let contextual = matches!(mode, AttemptMode::Contextual) || projection_only;
     let mut k = Kernel::new_in(environment, names, exprs, levels, budget, scope, lane);
+    k.quot_types = quot_types;
+    k.neutral_head_only = projection_only;
     let mut schedule = Schedule {
         symbolic: symbolic.then_some(NONE),
         bound_naturals,
         deferred: false,
+        contextual,
+        projection_only,
+        allow_k: contextual && !projection_only,
+        renovation_concrete: false,
+        renovation_difference: false,
     };
     let result = k.init().and_then(|()| {
         if symbolic {
             k.limit_total(SYMBOLIC_STEPS);
         }
-        k.theorem_witness(request, &mut schedule)
+        if contextual {
+            k.limit_total(k.steps.saturating_add(CONTEXTUAL_STEPS));
+        }
+        let binders_before = k.binders.len();
+        let result = k.theorem_witness(request, &mut schedule);
+        if contextual {
+            k.binders.truncate(binders_before);
+        }
+        result
     });
     let steps = k.steps - k.charged;
     let reserved = k.reserved;
+    let wants_quot = k.wants_quot && quot_types.is_none();
     k.retire_into(&mut lane.arena);
     drop(k);
     let charge = budget.charge_work(steps);
     let release = budget.release(reserved);
-    let complete = finish_witness_attempt(symbolic, result, charge, release)?;
+    let complete = finish_witness_attempt(symbolic || contextual, result, charge, release)?;
     let different = complete && matches!(result, Ok(true));
-    Ok(if different {
+    let witness = if different && schedule.renovation_difference {
+        Witness::RenovationDifferent
+    } else if different {
         Witness::Different
     } else if schedule.deferred {
         Witness::Deferred
     } else {
         Witness::Inconclusive
-    })
+    };
+    Ok((witness, wants_quot))
 }
 
 /// Arithmetic unsupported only on the optional substitution is a local miss.
 /// Mandatory work, storage and retirement failures still veto any result.
 fn finish_witness_attempt(
-    symbolic: bool,
+    optional_arithmetic: bool,
     result: R<bool>,
     charge: Result<(), ResourceError>,
     release: Result<(), ResourceError>,
 ) -> Result<bool, super::super::normalization::HeadError> {
-    let status = match (symbolic, result) {
+    let status = match (optional_arithmetic, result) {
         (true, Err(KErr::LiteralArithmetic)) => Err(KErr::Unsupported),
         (_, result) => result.map(|_| ()),
     };

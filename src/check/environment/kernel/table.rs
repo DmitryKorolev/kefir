@@ -223,7 +223,9 @@ impl Resettable for Exact {
     /// `spare` holds no live entry outside a resize.
     fn reset_table(&mut self) {
         let size = self.size.min(self.slots.len());
-        self.slots[..size].fill(MEMO_VACANT);
+        for portion in self.slots[..size].chunks_mut(VACANT_BLOCK.len()) {
+            portion.copy_from_slice(&VACANT_BLOCK[..portion.len()]);
+        }
         self.size = 0;
         self.used = 0;
     }
@@ -432,13 +434,18 @@ impl Exact {
         (self.slots.capacity() + self.spare.capacity()) * Self::SLOT
     }
 }
-/// At least `n` vacant memo slots (fallible); existing slots keep their
-/// contents.
+const VACANT_BLOCK: [MemoSlot; 64] = [MEMO_VACANT; 64];
+
+/// At least `n` physical slots. Existing slots keep their contents.
 fn vacant_slots(v: &mut Vec<MemoSlot>, n: usize) -> R<()> {
     if v.len() < n {
         v.try_reserve_exact(n - v.len())
             .map_err(|_| alloc_failed())?;
-        v.resize(n, MEMO_VACANT);
+        // The complete tail was reserved above. Each copy stays within it.
+        while v.len() < n {
+            let count = (n - v.len()).min(VACANT_BLOCK.len());
+            v.extend_from_slice(&VACANT_BLOCK[..count]);
+        }
     }
     Ok(())
 }

@@ -15,6 +15,7 @@ pub(crate) struct NullaryMetadata<'a> {
     pub recursor: NameId,
     pub k: bool,
     pub elimination: EliminationPermissions,
+    pub explicit_permissions: Option<InductivePermissions>,
     /// Derived by the checked constructor pass, never copied from export metadata.
     pub nonrecursive: bool,
     /// Derived term-telescope counts, supplied only after exact signature/RHS checks.
@@ -31,6 +32,8 @@ pub(crate) struct ConstructorView {
 pub(crate) struct RecursorView<'a> {
     pub family: NameId,
     pub k: bool,
+    pub data_major: bool,
+    pub eta: bool,
     /// Block parameters, all motives and all minors, excluding indices/major.
     pub common_prefix: u32,
     /// Parameters of the target constructor, which may differ for restored helpers.
@@ -114,6 +117,37 @@ impl InductivePermissions {
     const K: u8 = 4;
     const ETA: u8 = 8;
     const PROJECTIONS: u8 = 16;
+    // Format 3.2.0 keeps constructor layouts for small recursors, with
+    // no associated reduction equations. Legacy recursors always have rules.
+    const NO_IOTA: u8 = 32;
+    const DATA_MAJOR: u8 = 64;
+
+    pub(super) fn with_data_major(self, proven: bool) -> Self {
+        Self(self.0 | (u8::from(proven) * Self::DATA_MAJOR))
+    }
+
+    pub(super) fn data_major(self) -> bool {
+        self.0 & Self::DATA_MAJOR != 0
+    }
+
+    pub(super) fn renovation(
+        elimination: EliminationPermissions,
+        k: bool,
+        projections: bool,
+        eta: bool,
+    ) -> Self {
+        Self(
+            elimination.0
+                | (u8::from(k) * Self::K)
+                | (u8::from(eta) * Self::ETA)
+                | (u8::from(projections) * Self::PROJECTIONS)
+                | (u8::from(!elimination.has_large_elim()) * Self::NO_IOTA),
+        )
+    }
+
+    fn has_iota(self) -> bool {
+        self.0 & Self::NO_IOTA == 0
+    }
 
     pub(super) fn legacy(
         elimination: EliminationPermissions,
@@ -132,7 +166,7 @@ impl InductivePermissions {
         )
     }
 
-    fn k(self) -> bool {
+    pub(super) fn k(self) -> bool {
         self.0 & Self::K != 0
     }
 
@@ -291,6 +325,7 @@ impl Environment {
                 || recursor as usize != recursor_start + member
                 || m.num_params != first.num_params
                 || (m.k && (families != 1 || m.rules.len() != 1))
+                || m.explicit_permissions.is_some_and(|p| p.k() != m.k)
             {
                 return Err(ResourceError::Invariant);
             }
@@ -328,7 +363,10 @@ impl Environment {
                     b,
                 )?;
                 if slot as usize != constructor_start + constructor_offset + index
-                    || rule.rhs.slot() >= old.expression_end
+                    || (m
+                        .explicit_permissions
+                        .is_none_or(InductivePermissions::has_iota)
+                        && rule.rhs.slot() >= old.expression_end)
                     || (m.k && rule.num_fields != 0)
                 {
                     return Err(ResourceError::Invariant);
@@ -385,13 +423,15 @@ impl Environment {
                 family: m.family,
                 rules,
                 nonrecursive: m.nonrecursive,
-                permissions: InductivePermissions::legacy(
-                    m.elimination,
-                    m.k,
-                    m.nonrecursive,
-                    m.num_indices,
-                    m.rules,
-                ),
+                permissions: m.explicit_permissions.unwrap_or_else(|| {
+                    InductivePermissions::legacy(
+                        m.elimination,
+                        m.k,
+                        m.nonrecursive,
+                        m.num_indices,
+                        m.rules,
+                    )
+                }),
                 num_params: m.num_params,
                 num_indices: m.num_indices,
                 common_prefix,
@@ -490,10 +530,16 @@ impl Environment {
         Ok(Some(RecursorView {
             family: record.family,
             k: record.permissions.k(),
+            data_major: record.permissions.data_major(),
+            eta: record.permissions.has_eta(),
             common_prefix: record.common_prefix,
             constructor_params: record.constructor_params,
             num_indices: record.num_indices,
-            rules: view(&self.rules, record.rules)?,
+            rules: if record.permissions.has_iota() {
+                view(&self.rules, record.rules)?
+            } else {
+                &[]
+            },
         }))
     }
     /// Constructor identity is exact structured-name lookup, not display text.

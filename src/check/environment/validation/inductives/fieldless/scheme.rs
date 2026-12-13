@@ -71,6 +71,8 @@ pub(super) struct Scratch {
     pub recursive: bool,
     pub reflexive: bool,
     pub large_fields: bool,
+    pub explicit_impredicativity: Option<bool>,
+    pub renovation_field_mismatch: bool,
     pub parameters: usize,
     pub indices: usize,
     pub result: Option<LevelId>,
@@ -557,13 +559,21 @@ impl Scratch {
                         path = head.path;
                         sort
                     };
-                    // Ordered D OR Z: interruption of D cannot select the Z branch.
-                    // Total decision: NonZero declines; it
-                    // asserts no positivity of anything.
-                    if !work.levels.with_helpers(work.names, work.budget, |h| {
-                        h.dominates(result_level, sort)
-                    })? && work.levels.get(result_level, work.budget)?.zero() != LevelZero::Zero
-                    {
+                    let within_result = match self.explicit_impredicativity {
+                        Some(true) => true,
+                        Some(false) => work.levels.with_helpers(work.names, work.budget, |h| {
+                            h.renovation_dominates(result_level, sort)
+                        })?,
+                        None => {
+                            work.levels.with_helpers(work.names, work.budget, |h| {
+                                h.dominates(result_level, sort)
+                            })? || work.levels.get(result_level, work.budget)?.zero()
+                                == LevelZero::Zero
+                        }
+                    };
+                    if !within_result {
+                        self.renovation_field_mismatch =
+                            self.explicit_impredicativity == Some(false);
                         return Ok(false);
                     }
                     let generated_ty = generated_domain(work, environment, domain)?;
@@ -1054,6 +1064,14 @@ impl Scratch {
         Ok(())
     }
     pub(super) fn recursor(&self, work: &mut Working<'_>, name: NameId) -> Result<ExprId, Stop> {
+        self.recursor_with_domains(work, name, &[])
+    }
+    fn recursor_with_domains(
+        &self,
+        work: &mut Working<'_>,
+        name: NameId,
+        domains: &[ExprId],
+    ) -> Result<ExprId, Stop> {
         let member = self
             .family_set
             .find(name, work.names, work.budget)?
@@ -1070,7 +1088,7 @@ impl Scratch {
             work,
             ExprKind::Pi(NameId::ANONYMOUS, ty, result, BinderInfo::Default),
         )?;
-        self.close_rule(work, result, indices.len(), |k| indices[k], false, &[])
+        self.close_rule(work, result, indices.len(), |k| indices[k], false, domains)
     }
     pub(super) fn rhs(
         &self,
@@ -1229,6 +1247,9 @@ pub(super) struct RuleDomains<'a> {
     domains: &'a [ExprId],
 }
 impl RuleDomains<'_> {
+    pub(super) fn recursor(&self, work: &mut Working<'_>, name: NameId) -> Result<ExprId, Stop> {
+        self.scratch.recursor_with_domains(work, name, self.domains)
+    }
     pub(super) fn rhs(
         &self,
         work: &mut Working<'_>,

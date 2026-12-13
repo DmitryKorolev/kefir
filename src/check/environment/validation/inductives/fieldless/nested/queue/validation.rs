@@ -139,11 +139,63 @@ impl Queue {
                 scratch
                     .family(work, &expanded, scope(phase), environment)
                     .map_err(generated_derivation_failure)?;
+                if let Some(flags) = first.renovation {
+                    let level = scratch.result.ok_or(ResourceError::Invariant)?;
+                    let result = work.levels.get(level, work.budget)?;
+                    if flags.impredicative() && result.zero() != LevelZero::Zero {
+                        publication.renovation_mismatch = true;
+                        return Ok(());
+                    }
+                    if flags.large() && result.positive() != LevelPositive::Proven {
+                        let one = work.levels.append(
+                            LevelKind::Succ(LevelId::ZERO),
+                            work.names,
+                            work.budget,
+                        )?;
+                        if !work.levels.with_helpers(work.names, work.budget, |h| {
+                            h.renovation_dominates(level, one)
+                        })? {
+                            publication.renovation_mismatch = true;
+                            return Ok(());
+                        }
+                    }
+                    if flags.impredicative() {
+                        for helper in &self.families {
+                            let prior = environment
+                                .inductive(
+                                    helper.prior,
+                                    environment.len(),
+                                    work.names,
+                                    work.budget,
+                                )?
+                                .ok_or(ResourceError::Invariant)?;
+                            if prior.permissions.has_projections() {
+                                publication.renovation_mismatch = true;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    scratch.explicit_impredicativity = Some(flags.impredicative());
+                }
                 if !scratch
                     .constructors(work, &expanded, scope(phase), environment)
                     .map_err(generated_derivation_failure)?
                 {
                     return Err(Stop::Unsupported);
+                }
+                if first.renovation.is_some() {
+                    for (member, &input) in order.families.iter().enumerate() {
+                        let family = &request.types[input as usize];
+                        let flags = family.renovation.ok_or(ResourceError::Invariant)?;
+                        if (flags.eta() && scratch.recursive)
+                            || (flags.projections()
+                                && (family.constructors.len != 1
+                                    || scratch.family_indices(member)? != 0))
+                        {
+                            publication.renovation_mismatch = true;
+                            return Ok(());
+                        }
+                    }
                 }
                 recursors::derive(
                     &expanded,
@@ -158,7 +210,13 @@ impl Queue {
                 .map_err(generated_failure)?;
                 Ok(())
             })?;
-            self.restore_and_recheck(request, order, &mut derived, work, environment, ends)?;
+            if publication.renovation_mismatch {
+                return Ok(());
+            }
+            let restored =
+                self.restore_and_recheck(request, order, &mut derived, work, environment, ends);
+            publication.renovation_mismatch = derived.renovation_rule_mismatch;
+            restored?;
             self.capture_publication(request, order, &mut derived, publication, work, environment)?;
             // No metadata, recursor or admission certificate is prepared here.
             // The outer terminal owner retires this entire auxiliary stage

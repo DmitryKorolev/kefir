@@ -124,21 +124,48 @@ impl Member<'_> {
                 if row[9] != 0 || !matching::sequence(row[7])?.is_empty() {
                     return Err(ResourceError::Invariant);
                 }
-                Ok(metadata
-                    == [
-                        1,
-                        u32::from(x.is_unsafe),
-                        2,
-                        u32::from(x.is_recursive),
-                        3,
-                        u32::from(x.is_reflexive),
-                        5,
-                        x.num_params,
-                        6,
-                        x.num_indices,
-                        7,
-                        x.num_nested,
-                    ]
+                let matches_metadata = if let Some(flags) = x.renovation {
+                    metadata
+                        == [
+                            1,
+                            u32::from(x.is_unsafe),
+                            2,
+                            u32::from(x.is_recursive),
+                            5,
+                            x.num_params,
+                            6,
+                            x.num_indices,
+                            7,
+                            x.num_nested,
+                            12,
+                            u32::from(flags.impredicative()),
+                            13,
+                            u32::from(flags.k()),
+                            14,
+                            u32::from(flags.projections()),
+                            15,
+                            u32::from(flags.eta()),
+                            16,
+                            u32::from(flags.large()),
+                        ]
+                } else {
+                    metadata
+                        == [
+                            1,
+                            u32::from(x.is_unsafe),
+                            2,
+                            u32::from(x.is_recursive),
+                            3,
+                            u32::from(x.is_reflexive),
+                            5,
+                            x.num_params,
+                            6,
+                            x.num_indices,
+                            7,
+                            x.num_nested,
+                        ]
+                };
+                Ok(matches_metadata
                     && names(row[5], list(request.names, x.all)?, n, b)?
                     && names(row[6], list(request.names, x.constructors)?, n, b)?)
             }
@@ -243,6 +270,8 @@ impl Environment {
             return Ok(previous);
         };
         let first_name = manifest::REFERENT_NAMES[first_ref];
+        let profile = l.profile();
+        let profile_pins = pins(profile);
         let phase = self.stage.ok_or(ResourceError::Invariant)?.phase;
         self.check_visibility(phase.before(), Some(phase))?;
         let total = request
@@ -292,6 +321,9 @@ impl Environment {
                 internal[referent / 32] |= bit;
             }
             for pin in 0..super::PIN_COUNT {
+                if profile_pins & (1 << pin) == 0 {
+                    continue;
+                }
                 let mut complete = true;
                 for (member, expected) in members(request).zip(expected_names.clone()) {
                     let referent = expected_referent(expected)?;
@@ -316,7 +348,8 @@ impl Environment {
                         {
                             continue;
                         }
-                        let inherited = inherited_shape(string, index)?;
+                        let inherited = matches!(profile, RuleProfile::LeanExport310)
+                            && inherited_shape(string, index)?;
                         if inherited || member.matches(row, request, n, l, e, b)? {
                             matched = true;
                             break;

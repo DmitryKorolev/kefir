@@ -1,8 +1,9 @@
 //! Direct raw schemas; no template substitution or retained handles.
+use crate::check::rules::RuleProfile;
 use crate::decode::primitive_decode::quotients::Role;
 use crate::resource::{Budget, ResourceError};
 use crate::syntax::expressions::{BinderInfo, ExprId, ExprKind, ExpressionError, Expressions};
-use crate::syntax::levels::{LevelId, Levels, NameId};
+use crate::syntax::levels::{LevelId, LevelKind, Levels, NameId};
 use crate::syntax::names::Names;
 
 struct Builder<'a> {
@@ -75,6 +76,13 @@ pub(in crate::check::environment) fn build(
         return Err(ResourceError::Invariant.into());
     }
     let u = arguments[0];
+    let quotient_level = match (role, levels.profile()) {
+        (Role::Type, RuleProfile::LeanExport320) => {
+            let one = levels.append(LevelKind::Succ(LevelId::ZERO), all_names, budget)?;
+            levels.with_helpers(all_names, budget, |h| h.max(one, u))?
+        }
+        _ => u,
+    };
     let mut s = Builder {
         expressions,
         levels,
@@ -87,7 +95,6 @@ pub(in crate::check::environment) fn build(
     let relation = s.relation(&b, prop)?;
     let tail = match role {
         Role::Type => {
-            let quotient_level = s.levels.profile().quotient_level(u);
             // Keep the sharing between the carrier sort and result sort.
             let result_sort = if quotient_level == u {
                 su

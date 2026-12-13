@@ -51,6 +51,17 @@ impl NodeIndex {
         }
     }
 
+    /// The adjacent edge occupies no slot but still counts toward
+    /// exactly the same growth and storage admission as an indexed edge.
+    #[inline]
+    pub(super) fn admit_link(&mut self, b: &mut Budget, reserved: &mut u64) -> R<()> {
+        if self.used >= self.slots.len() - self.slots.len() / 4 {
+            self.grow(b, reserved)?;
+        }
+        self.used += 1;
+        Ok(())
+    }
+
     /// No index mutation may intervene between a vacant probe and insertion.
     /// The caller finishes any fallible arena reservation before publishing an ID.
     #[inline]

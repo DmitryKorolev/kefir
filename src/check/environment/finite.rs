@@ -169,7 +169,10 @@ impl Environment {
         if self.stage.is_some() || self.entries.len() != self.committed as usize {
             return Err(ResourceError::Invariant);
         }
-        if previous.frontier != 0 || request.safety != Safety::Safe {
+        if previous.frontier != 0
+            || request.safety != Safety::Safe
+            || matches!(l.profile(), crate::check::rules::RuleProfile::LeanExport320)
+        {
             return Ok(previous);
         }
         let kind = match request.kind {

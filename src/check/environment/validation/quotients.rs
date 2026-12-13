@@ -34,7 +34,7 @@ fn capture_result(
     }
     let rule = match result {
         Ok(Admission::Duplicate) => Rule::Publication,
-        Ok(Admission::TypeMismatch) => Rule::ExportMatch,
+        Ok(Admission::TypeMismatch | Admission::RenovationMismatch) => Rule::ExportMatch,
         Err(_) if expected_ordinal.is_some_and(|expected| expected != ordinal) => {
             Rule::DeclarationPolicy
         }
@@ -201,7 +201,7 @@ impl State {
         } else {
             let eq = self.eq_signature(names[0], decoder, budget)?;
             let Some((ty, ctor, parameter, ctor_parameter)) = eq else {
-                return Ok(Admission::TypeMismatch);
+                return Admission::profile_dependent_mismatch(decoder);
             };
             let mut matched = false;
             let negative = decoder
@@ -235,7 +235,7 @@ impl State {
                 return Err(ResourceError::Invariant.failure_report());
             }
             if !matched {
-                return Ok(Admission::TypeMismatch);
+                return Admission::profile_dependent_mismatch(decoder);
             }
             for &name in &names[1..5] {
                 if self
@@ -248,18 +248,39 @@ impl State {
                 }
             }
         }
+        let mut rigid_descriptor = false;
         let mut matched = false;
         let negative = decoder
             .declaration_session(budget, |work| {
                 matched = matches_descriptor(work, &names, request)?;
+                if !matched
+                    && request.role == Role::Type
+                    && matches!(
+                        work.levels.profile(),
+                        crate::check::rules::RuleProfile::LeanExport320
+                    )
+                {
+                    // The fixed Quot type descriptor always starts with a Pi.
+                    rigid_descriptor = matches!(
+                        work.expressions.get(request.ty, work.budget)?.kind(
+                            work.expressions,
+                            work.levels,
+                            work.budget
+                        )?,
+                        crate::syntax::expressions::ExprKind::Constant(..)
+                    );
+                }
                 Ok(())
             })
             .map_err(|e| e.failure_report())?;
         if negative.is_some() {
             return Err(ResourceError::Invariant.failure_report());
         }
-        if !matched {
+        if rigid_descriptor {
             return Ok(Admission::TypeMismatch);
+        }
+        if !matched {
+            return Admission::profile_dependent_mismatch(decoder);
         }
         let seen = NonZeroU8::new(old.map_or(0, |p| p.seen.get()) | request.role.mask())
             .ok_or_else(|| ResourceError::Invariant.failure_report())?;

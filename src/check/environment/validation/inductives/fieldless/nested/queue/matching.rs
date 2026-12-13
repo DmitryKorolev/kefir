@@ -28,7 +28,7 @@ impl Queue {
                 || family.num_nested != nested
                 || family.num_indices != expected.indices
                 || family.is_recursive != derived.recursive
-                || family.is_reflexive != derived.reflexive
+                || (family.renovation.is_none() && family.is_reflexive != derived.reflexive)
             {
                 return Err(Stop::Unsupported);
             }
@@ -48,7 +48,8 @@ impl Queue {
             }
         }
         let mut offset = 0usize;
-        for expected in &derived.types {
+        let mut equations = 0usize;
+        for (member, expected) in derived.types.iter().enumerate() {
             let mut found = None;
             for (index, exported) in request.recursors.iter().enumerate() {
                 if same(work.names, expected.name, exported.name, work.budget)?
@@ -62,6 +63,17 @@ impl Queue {
             if exported.is_unsafe {
                 return Err(Stop::Unsupported);
             }
+            let legacy_or_original = first.renovation.is_none() || member < order.families.len();
+            // The checked helper permission is validated against its prior
+            // family again at capture, where that environment is available.
+            if legacy_or_original && exported.k {
+                return Err(Stop::Judgment(Negative::TypeMismatch));
+            }
+            let equation_count = if derived.without_iota {
+                0
+            } else {
+                expected.rules
+            };
             // The recursor is identified by its independently derived name, so
             // each field below is compared with the derived and rechecked
             // recursor itself: a difference is a completed contradiction, as
@@ -70,8 +82,7 @@ impl Queue {
                 || exported.num_indices != expected.indices
                 || exported.num_motives != motives
                 || exported.num_minors != minors
-                || exported.k
-                || exported.rules.len != expected.rules
+                || exported.rules.len != equation_count
                 || !parameters_equal(
                     work.names,
                     parameters,
@@ -117,12 +128,14 @@ impl Queue {
                 // supplies a negative witness; a reordered/unmatched rule
                 // remains inconclusive.
                 if expected.fields != actual.num_fields {
+                    derived.renovation_rule_mismatch = first.renovation.is_some();
                     return Err(Stop::Judgment(Negative::TypeMismatch));
                 }
                 // The exact structural relation of non-nested blocks. A rule
                 // naming a constant other than the restored public ones (a
                 // retired helper, a later declaration, an alias) differs here.
                 if !scheme::matches(work, expected.rhs, actual.rhs)? {
+                    derived.renovation_rule_mismatch = first.renovation.is_some();
                     return Err(Stop::Judgment(Negative::TypeMismatch));
                 }
             }
@@ -132,8 +145,11 @@ impl Queue {
                 work.budget,
             )?;
             offset = end;
+            equations = equations
+                .checked_add(actual.len())
+                .ok_or(ResourceError::Counter)?;
         }
-        if offset != derived.rules.len() || offset != request.rules.len() {
+        if offset != derived.rules.len() || equations != request.rules.len() {
             return Err(Stop::Unsupported);
         }
         Ok(())

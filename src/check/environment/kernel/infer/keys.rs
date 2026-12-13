@@ -231,13 +231,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.enter()?;
         let r = (|| {
             let c = self.cells[sp as usize];
-            let p = self.rename_spine(c.prev, rn, old, new, len)?;
-            let v = if c.tag == 0 {
+            let p = self.rename_spine(c.prev(), rn, old, new, len)?;
+            let v = if c.tag() == 0 {
                 self.rename_value(c.item, rn, old, new, len)?
             } else {
                 c.item
             };
-            self.cell(p, v, c.tag)
+            self.cell(p, v, c.tag())
         })();
         self.leave();
         let v = r?;

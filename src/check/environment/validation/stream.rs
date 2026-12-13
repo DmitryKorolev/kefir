@@ -99,7 +99,7 @@ impl Rejection {
 }
 // Includes the exact Nat.div/Nat.mod frontiers.
 #[cfg(target_pointer_width = "64")]
-const _: [(); 1160 + std::mem::size_of::<super::theorem_judgments::RootCaches>()] =
+const _: [(); 1288 + std::mem::size_of::<super::theorem_judgments::RootCaches>()] =
     [(); std::mem::size_of::<Complete>()];
 impl Complete {
     pub(crate) fn rejection(&self) -> Option<Rejection> {
@@ -165,6 +165,23 @@ impl Stopped {
         selected
     }
 }
+fn map_stream_failure<R: Read>(
+    _stream: &Stream<'_, '_, R, FailureReport>,
+    _budget: &mut Budget,
+    error: Failure<FailureReport>,
+) -> Mapped<FailureReport> {
+    #[cfg(feature = "introspection")]
+    if !matches!(error, Failure::Consumer(_)) {
+        capture(
+            _budget,
+            _stream.diagnostic_syntax(),
+            &[crate::report::failure_snapshot::Rule::Decode],
+            None,
+        );
+    }
+    error.facts()
+}
+
 pub(crate) fn check_with_axiom_policy<R: Read>(
     reader: &mut R,
     decoder: &mut Decoder,
@@ -270,18 +287,7 @@ pub(crate) fn check_with_axiom_policy<R: Read>(
             Ok(Next::End) => break Ok(()),
             Ok(Next::Item(())) if rejection.is_some() => break Ok(()),
             Ok(Next::Header | Next::Item(())) => (),
-            Err(error) => {
-                #[cfg(feature = "introspection")]
-                if !matches!(error, Failure::Consumer(_)) {
-                    capture(
-                        budget,
-                        stream.diagnostic_syntax(),
-                        &[crate::report::failure_snapshot::Rule::Decode],
-                        None,
-                    );
-                }
-                break Err(error.facts());
-            }
+            Err(error) => break Err(map_stream_failure(&stream, budget, error)),
         }
     };
     let records = stream.decoded_records();

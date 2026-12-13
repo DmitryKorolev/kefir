@@ -96,11 +96,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 let (mut p, mut q) = (sa, sc);
                 for _ in 0..n {
                     let (x, y) = (self.cells[p as usize], self.cells[q as usize]);
-                    if x.tag != 0 || y.tag != 0 {
+                    if x.tag() != 0 || y.tag() != 0 {
                         return Ok(false);
                     }
-                    p = x.prev;
-                    q = y.prev;
+                    p = x.prev();
+                    q = y.prev();
                 }
             }
             Ok(self.spines(a, c, 0)? == Some(true))

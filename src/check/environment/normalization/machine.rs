@@ -494,10 +494,19 @@ impl Machine {
                             let major_position = prefix
                                 .checked_add(recursor.num_indices as usize)
                                 .ok_or(ResourceError::Counter)?;
-                            // Even an empty rule set preserves the demanded major
-                            // exposure schedule; absence of equations cannot hide
-                            // an unsupported or exhausted major computation.
-                            if scratch.applications.len() - scratch.base() > major_position {
+                            let renovation = matches!(
+                                levels.profile(),
+                                crate::check::rules::RuleProfile::LeanExport320
+                            );
+                            // Legacy recursors preserve the demanded major exposure
+                            // schedule even with no equations. Renovation recursors
+                            // with no equations have no such demand.
+                            if scratch.applications.len() - scratch.base() > major_position
+                                && (!renovation || !recursor.rules.is_empty())
+                            {
+                                if renovation && !recursor.data_major {
+                                    return Err(HeadError::Unsupported);
+                                }
                                 let major = scratch.applications
                                     [scratch.applications.len() - major_position - 1]
                                     .argument;

@@ -4,6 +4,7 @@ use super::values::NeutralHead;
 use super::*;
 
 impl<'e, 'w> Kernel<'e, 'w> {
+    #[inline(always)]
     pub(super) fn force(&mut self, mut v: u32) -> R<u32> {
         loop {
             match self.vals[v as usize] {
@@ -53,6 +54,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
     fn thunk_general(&mut self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> R<u32> {
         // Variables and cheap forms first: they never need a thunk, and the
         // memo is consulted (once) only for delayed computations.
+        if node.is_constant() {
+            return self.eval_constant(e, li, node);
+        }
         if node.is_application() {
             // Delaying an application does not use its operands. Keep the
             // lookup observation made by kind() and decode them on demand.
@@ -101,8 +105,50 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     pub(super) fn eval(&mut self, e: ExprId, env: u32, li: u32) -> R<u32> {
         let node = self.exprs.get(e, self.b)?;
+        self.eval_node(e, env, li, node)
+    }
+    #[inline(always)]
+    fn eval_node(&mut self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> R<u32> {
+        if node.is_constant() {
+            return self.eval_constant(e, li, node);
+        }
         let kind = node.kind(self.exprs, self.levels, self.b)?;
         self.eval_decoded(e, env, li, node, kind)
+    }
+
+    // Uses the original memo ID before any redirect is followed.
+    // Only completed evaluation hits can influence the capture allowance.
+    #[inline]
+    fn record_completed_hit(&mut self, v: u32) {
+        self.restored_hits = self
+            .restored_hits
+            .saturating_add(u64::from((v as usize) < self.restored_end));
+    }
+
+    // Same graph, source slot and evaluation instance as eval_decoded.
+    // A Constant has no term bindings and never owns a delayed row.
+    // Only a successful kind() and eval_inner can install its empty-spine
+    // neutral. Neither the row's level-list span nor that value can mutate.
+    #[inline]
+    fn eval_constant(&mut self, e: ExprId, li: u32, node: Expression<'w>) -> R<u32> {
+        let li = self.evaluation_instance(node, li);
+        let key = (e.slot(), li, 0, 0, 0);
+        debug_assert_eq!(node.loose_range(), 0);
+        let (cached, vacancy) = self.memo.probe(&key);
+        if let Some(v) = cached {
+            self.b.observe(crate::resource::Event::TableLookups, 1);
+            debug_assert!(matches!(self.vals[v as usize], Val::Const { spine: 0, .. }));
+            self.record_completed_hit(v);
+            return Ok(v);
+        }
+        let kind = node.kind(self.exprs, self.levels, self.b)?;
+        self.enter()?;
+        let result = self.eval_inner(e, 0, li, kind);
+        self.leave();
+        let v = result?;
+        self.memo
+            .insert_probed(key, v, vacancy, self.b, &mut self.reserved)?;
+        Ok(v)
     }
     /// The decoded view borrows only the immutable expression store. It is
     /// consumed in this call, never retained in a value or across retirement.
@@ -164,7 +210,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 // The cached thunk is this very evaluation: run it once and
                 // redirect the thunk to the result.
                 Val::Delayed { .. } => pending = v,
-                _ => return self.force(v),
+                _ => {
+                    self.record_completed_hit(v);
+                    return self.force(v);
+                }
             }
         }
         self.enter()?;
@@ -268,8 +317,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 slots[start] = argument.slot();
                 head = function;
             } else {
-                let kind = node.kind(self.exprs, self.levels, self.b)?;
-                let f = self.eval_decoded(head, env, li, node, kind)?;
+                let f = self.eval_node(head, env, li, node)?;
                 let args = &mut slots[start..];
                 for slot in args.iter_mut() {
                     *slot = self.thunk(ExprId::from_stored_original(*slot), env, li)?;
@@ -293,17 +341,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
             args.values.extend_from_slice(prefix);
             args.push(first_a.slot());
             let mut head = first_f;
-            let (node, kind) = loop {
+            let node = loop {
                 let node = self.exprs.get(head, self.b)?;
                 if let Some((function, argument)) = node.application_operands(self.b) {
                     self.scratch_room(&mut args, 1)?;
                     args.push(argument.slot());
                     head = function;
                 } else {
-                    break (node, node.kind(self.exprs, self.levels, self.b)?);
+                    break node;
                 }
             };
-            let f = self.eval_decoded(head, env, li, node, kind)?;
+            let f = self.eval_node(head, env, li, node)?;
             args.reverse();
             for slot in args.iter_mut() {
                 *slot = self.thunk(ExprId::from_stored_original(*slot), env, li)?;
@@ -447,27 +495,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     f = self.eval(body, env, c.li)?;
                 }
                 Val::Local { id, spine } => {
-                    let mut spine = spine;
-                    for &a in &args[i..args.len() - 1] {
-                        spine = self.cell(spine, a, 0)?;
-                    }
-                    return self.extend_neutral(
-                        NeutralHead::Local(id),
-                        spine,
-                        args[args.len() - 1],
-                        0,
-                    );
+                    return self.apply_neutral_slice(NeutralHead::Local(id), spine, &args[i..]);
                 }
                 Val::Const { ci, li, spine } => {
-                    let mut spine = spine;
-                    for &a in &args[i..args.len() - 1] {
-                        spine = self.cell(spine, a, 0)?;
-                    }
-                    return self.extend_neutral(
+                    return self.apply_neutral_slice(
                         NeutralHead::Constant(ci, li),
                         spine,
-                        args[args.len() - 1],
-                        0,
+                        &args[i..],
                     );
                 }
                 // Project without unfolding the field: a certified head such
@@ -552,10 +586,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             let mut s = spine;
             for _ in 0..(len - 1 - at) {
-                s = self.cells[s as usize].prev;
+                s = self.cells[s as usize].prev();
             }
             let c = self.cells[s as usize];
-            return Ok((c.tag == 0).then_some(c.item));
+            return Ok((c.tag() == 0).then_some(c.item));
         }
         Ok(None)
     }
@@ -649,35 +683,68 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if cached != NONE {
             return Ok(cached);
         }
-        self.enter()?;
-        let r = (|| -> R<u32> {
-            let mut cur = self.whnf_core(v)?;
-            loop {
-                if let Some(next) = self.nat_reduce(cur)? {
-                    cur = self.whnf_core(next)?;
-                    continue;
-                }
-                let value = self.vals[cur as usize];
-                match value {
-                    Val::Const { ci, .. } if self.const_view(ci)?.delta.is_some() => {
-                        // Reuse only a completed reduct of this exact value.
-                        // Retains its denotation, explicit levels and
-                        // typed bindings; no incomplete exposure is published.
-                        cur = self.unfold_value(cur)?;
-                    }
-                    Val::Proj { x, idx, sci } => {
-                        let next = self.proj(x, idx, sci)?;
-                        cur = self.whnf_core(next)?;
-                    }
-                    _ => return Ok(cur),
-                }
+        // No core, primitive, projection or delta step can fire for
+        // these heads. Keep the full and nested core admissions, including
+        // balanced failure and the same order of completed cache writes.
+        if matches!(
+            self.vals[v as usize],
+            Val::Pi(_)
+                | Val::Lam(_)
+                | Val::LamTy(_)
+                | Val::Arrow { .. }
+                | Val::Sort(_)
+                | Val::Local { .. }
+                | Val::Nat(_)
+                | Val::Str(_)
+        ) {
+            self.enter()?;
+            if self.meta[v as usize].core == NONE {
+                let admission = self.enter();
+                self.leave();
+                admission?;
+                self.meta[v as usize].core = v;
             }
-        })();
+            self.leave();
+            debug_assert_eq!(self.meta[v as usize].core, v);
+            self.meta[v as usize].whnf = v;
+            return Ok(v);
+        }
+        self.enter()?;
+        let r = self.reduce_whnf(v);
         self.leave();
         let r = r?;
         self.meta[v as usize].whnf = r;
         Ok(r)
     }
+
+    // Keep the recursive reduction loop in the caller's frame. A separate
+    // closure here adds a live frame per nested observation on deep terms.
+    // The caller owns enter/leave and publishes only a completed result.
+    #[inline(always)]
+    fn reduce_whnf(&mut self, v: u32) -> R<u32> {
+        let mut cur = self.whnf_core(v)?;
+        loop {
+            if let Some(next) = self.nat_reduce(cur)? {
+                cur = self.whnf_core(next)?;
+                continue;
+            }
+            let value = self.vals[cur as usize];
+            match value {
+                Val::Const { ci, .. } if self.const_view(ci)?.delta.is_some() => {
+                    // Reuse only a completed reduct of this exact value.
+                    // Retains its denotation, explicit levels and
+                    // typed bindings; no incomplete exposure is published.
+                    cur = self.unfold_value(cur)?;
+                }
+                Val::Proj { x, idx, sci } => {
+                    let next = self.proj(x, idx, sci)?;
+                    cur = self.whnf_core(next)?;
+                }
+                _ => return Ok(cur),
+            }
+        }
+    }
+
     pub(super) fn unfold(&mut self, ci: u32, li: u32, spine: u32) -> R<u32> {
         let body = self.const_body(ci, li)?;
         self.replay(body, spine)
@@ -695,12 +762,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 // range start..at holds the original raw argument value IDs.
                 // Nested application owns no borrow of the scratch pool.
                 let c = self.cells[items[at] as usize];
-                if c.tag == 0 {
+                if c.tag() == 0 {
                     items[at] = c.item;
                     continue;
                 }
                 acc = self.apply_many(acc, &items[start..at])?;
-                acc = self.proj(acc, c.tag - 1, c.item)?;
+                acc = self.proj(acc, c.tag() - 1, c.item)?;
                 start = at + 1;
             }
             if start < items.len() {

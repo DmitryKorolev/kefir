@@ -1,0 +1,5 @@
+The training exports in this directory are lean4export 3.1.0 output of
+Lean 4.36.0: init-prelude is the Init.Prelude module of Lean 4 core, and
+arithmetic is arithmetic.lean together with the core declarations it uses.
+Lean 4 is licensed under the Apache License, Version 2.0;
+see https://github.com/leanprover/lean4.

@@ -124,6 +124,16 @@ impl Member<'_> {
                 if row[9] != 0 || !matching::sequence(row[7])?.is_empty() {
                     return Err(ResourceError::Invariant);
                 }
+                let reflexive = if let Some(flags) = x.renovation {
+                    if !renovation::matches_family(row[0], flags) {
+                        return Ok(false);
+                    }
+                    // The 3.2.0 schema removed this flag. All remaining
+                    // metadata, types and equations still match separately.
+                    *metadata.get(5).ok_or(ResourceError::Invariant)?
+                } else {
+                    u32::from(x.is_reflexive)
+                };
                 Ok(metadata
                     == [
                         1,
@@ -131,7 +141,7 @@ impl Member<'_> {
                         2,
                         u32::from(x.is_recursive),
                         3,
-                        u32::from(x.is_reflexive),
+                        reflexive,
                         5,
                         x.num_params,
                         6,
@@ -186,7 +196,11 @@ impl Member<'_> {
                     return Ok(false);
                 }
                 let rules = list(request.rules, x.rules)?;
-                let expected = matching::sequence(row[7])?;
+                let expected = if renovation::removed_rules(l.profile(), row[0]) {
+                    &[]
+                } else {
+                    matching::sequence(row[7])?
+                };
                 if expected.len() % 3 != 0 {
                     return Err(ResourceError::Invariant);
                 }
@@ -306,7 +320,8 @@ impl Environment {
                         let row = manifest::DECLARATIONS
                             .get(index)
                             .ok_or(ResourceError::Invariant)?;
-                        if row[0] != expected_name
+                        if renovation::pins(l.profile(), referent) & (1 << pin) == 0
+                            || row[0] != expected_name
                             || row[1] != member.kind()
                             || row[11] != group_id
                             || manifest::ALTERNATIVE_PIN_MASKS[index] & (1 << pin) == 0

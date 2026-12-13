@@ -55,7 +55,7 @@ fn main() {
         .expect("compiler version command");
     assert!(version.status.success(), "compiler version failed");
     assert!(
-        compiler_at_least(&version.stdout, (1, 95, 0)),
+        compiler_at_least(&version.stdout, (1, 100, 1)),
         "compiler older than the supported minimum"
     );
     let target = env::var("TARGET").expect("Cargo target");

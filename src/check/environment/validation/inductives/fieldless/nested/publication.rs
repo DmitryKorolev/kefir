@@ -9,14 +9,20 @@ pub(super) struct Recursor {
     pub family: NameId,
     pub indices: u32,
     pub constructor_params: u32,
+    pub layout_len: u32,
+    pub permissions: Option<InductivePermissions>,
 }
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Recursor>() == 16);
+const _: () = assert!(size_of::<Recursor>() == 24);
 #[derive(Default)]
 pub(super) struct Publication {
     pub families: Vec<u32>,
     pub constructors: Vec<u32>,
     pub recursors: Vec<Recursor>,
+    // Constructor layout for small recursors. It contains public names
+    // and checked field counts, with no generated expression handles.
+    pub small_layouts: Vec<[u32; 2]>,
+    pub renovation_mismatch: bool,
     pub before: usize,
     pub recursive: bool,
     pub elimination: EliminationPermissions,
@@ -91,25 +97,54 @@ impl Publication {
         let mut rules = Vec::new();
         let mut metadata = Vec::new();
         let filled = (|| {
-            budget.grow_vec(&mut rules, request.rules.len())?;
-            budget.charge_work(request.rules.len() as u64)?;
+            let count = request
+                .rules
+                .len()
+                .checked_add(self.small_layouts.len())
+                .ok_or(ResourceError::Counter)?;
+            budget.grow_vec(&mut rules, count)?;
+            budget.charge_work(count as u64)?;
+            let mut layout_offset = 0usize;
             for row in &self.recursors {
                 let recursor = &request.recursors[row.exported as usize];
-                let start = recursor.rules.start as usize;
-                let end = start
-                    .checked_add(recursor.rules.len as usize)
-                    .ok_or(ResourceError::Counter)?;
-                for rule in request
-                    .rules
-                    .get(start..end)
-                    .ok_or(ResourceError::Invariant)?
-                {
-                    rules.push(NullaryRule {
-                        constructor: rule.constructor,
-                        rhs: rule.rhs,
-                        num_fields: rule.num_fields,
-                    });
+                if row.permissions.is_some() && !self.elimination.has_large_elim() {
+                    let end = layout_offset
+                        .checked_add(row.layout_len as usize)
+                        .ok_or(ResourceError::Counter)?;
+                    for &[constructor, num_fields] in self
+                        .small_layouts
+                        .get(layout_offset..end)
+                        .ok_or(ResourceError::Invariant)?
+                    {
+                        // Stored as constructor layout only. The committed
+                        // recursor view omits all such rows from reduction.
+                        rules.push(NullaryRule {
+                            constructor: NameId(constructor),
+                            rhs: recursor.ty,
+                            num_fields,
+                        });
+                    }
+                    layout_offset = end;
+                } else {
+                    let start = recursor.rules.start as usize;
+                    let end = start
+                        .checked_add(recursor.rules.len as usize)
+                        .ok_or(ResourceError::Counter)?;
+                    for rule in request
+                        .rules
+                        .get(start..end)
+                        .ok_or(ResourceError::Invariant)?
+                    {
+                        rules.push(NullaryRule {
+                            constructor: rule.constructor,
+                            rhs: rule.rhs,
+                            num_fields: rule.num_fields,
+                        });
+                    }
                 }
+            }
+            if layout_offset != self.small_layouts.len() {
+                return Err(ResourceError::Invariant);
             }
             Ok::<(), ResourceError>(())
         })();
@@ -120,7 +155,7 @@ impl Publication {
             for row in &self.recursors {
                 let recursor = &request.recursors[row.exported as usize];
                 let end = offset
-                    .checked_add(recursor.rules.len as usize)
+                    .checked_add(row.layout_len as usize)
                     .ok_or(ResourceError::Counter)?;
                 metadata.push(RestoredMetadata {
                     family: row.family,
@@ -129,6 +164,7 @@ impl Publication {
                     constructor_params: row.constructor_params,
                     nonrecursive: !self.recursive,
                     elimination: self.elimination,
+                    explicit_permissions: row.permissions,
                     rules: rule_slice
                         .get(offset..end)
                         .ok_or(ResourceError::Invariant)?,
@@ -168,6 +204,13 @@ impl Publication {
             .checked_mul(4)
             .and_then(|n| {
                 n.checked_add(
+                    self.small_layouts
+                        .capacity()
+                        .checked_mul(crate::resource::charged::bytes::<[u32; 2]>())?,
+                )
+            })
+            .and_then(|n| {
+                n.checked_add(
                     self.recursors
                         .capacity()
                         .checked_mul(crate::resource::charged::bytes::<Recursor>())?,
@@ -181,5 +224,5 @@ impl Publication {
 
 // Charged sizes (64-bit layout) of this module's stored types.
 crate::resource::charged::charged! {
-    Recursor => 16,
+    Recursor => 24,
 }

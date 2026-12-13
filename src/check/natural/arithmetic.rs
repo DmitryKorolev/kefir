@@ -64,7 +64,7 @@ fn parse_plan(len: usize) -> Result<(u64, u64), Error> {
     plans::parse(d)
 }
 
-fn operation_plan(op: Operation, a: &BigUint, b: &BigUint) -> Result<(Action, u64, u64), Error> {
+fn operation_plan<T: Operand>(op: Operation, a: &T, b: &T) -> Result<(Action, u64, u64), Error> {
     let (ab, bb) = (a.bits(), b.bits());
     let bounded_left = || {
         let m = ab.div_ceil(32);
@@ -111,32 +111,12 @@ fn operation_plan(op: Operation, a: &BigUint, b: &BigUint) -> Result<(Action, u6
             if ab == 0 {
                 return Ok((Action::Zero, 32, 32));
             }
-            let count = u64::try_from(b).ok();
+            let count = b.small();
             if op == Operation::ShiftRight && count.is_none_or(|n| n >= ab) {
                 return Ok((Action::Zero, 32, 32));
             }
             let count = count.ok_or(Error::Unsupported)?;
-            let bits = if op == Operation::ShiftLeft {
-                ab.checked_add(count).ok_or(Error::Unsupported)?
-            } else {
-                ab - count
-            };
-            let shift = usize::try_from(count).map_err(|_| Error::Unsupported)?;
-            let n = ab
-                .div_ceil(32)
-                .checked_add(bits.div_ceil(32))
-                .and_then(|n| n.checked_add(4))
-                .ok_or(Error::Unsupported)?;
-            // A pure optional plan's representability failure is unsupported,
-            // not a counter-corruption/internal failure and never an allocation.
-            let bytes = n.checked_mul(48).ok_or(Error::Unsupported)?;
-            let work = n.checked_mul(64).ok_or(Error::Unsupported)?;
-            let action = if op == Operation::ShiftLeft {
-                Action::ShiftLeft(shift)
-            } else {
-                Action::ShiftRight(shift)
-            };
-            Ok((action, bytes, work))
+            shift_plan(ab, count, op == Operation::ShiftLeft)
         }
         Operation::Add => {
             let m = ab.max(bb).div_ceil(32);
@@ -151,8 +131,7 @@ fn operation_plan(op: Operation, a: &BigUint, b: &BigUint) -> Result<(Action, u6
                 return Ok((Action::Zero, 32, 32));
             }
             if ab.checked_add(bb).ok_or(ResourceError::Counter)? > SCALAR_FORMAT_BITS + 1 {
-                let (bytes, work) =
-                    plans::multiply(plans::add(&[ab.div_ceil(32), bb.div_ceil(32)])?)?;
+                let (bytes, work) = plans::multiply_operands(ab.div_ceil(32), bb.div_ceil(32))?;
                 return Ok((Action::Mul, bytes, work));
             }
             // The shorter operand has <=1008 bits, hence <=32 limbs even
@@ -168,7 +147,7 @@ fn operation_plan(op: Operation, a: &BigUint, b: &BigUint) -> Result<(Action, u6
         Operation::Sub => {
             // Truncating subtraction: a - b = 0 whenever a <= b. The result is at
             // most a, so a's bit length bounds its storage and formatting.
-            if a <= b {
+            if a.le(b) {
                 return Ok((Action::Zero, 32, 32));
             }
             let m = ab.div_ceil(32);
@@ -187,7 +166,10 @@ fn operation_plan(op: Operation, a: &BigUint, b: &BigUint) -> Result<(Action, u6
             if ab == 0 {
                 return Ok((Action::Zero, 32, 32));
             }
-            let exponent = u32::try_from(b).map_err(|_| Error::Unsupported)?;
+            let exponent = b
+                .small()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or(Error::Unsupported)?;
             if exponent == 1 {
                 return bounded_left();
             }
@@ -195,6 +177,10 @@ fn operation_plan(op: Operation, a: &BigUint, b: &BigUint) -> Result<(Action, u6
                 .checked_mul(u64::from(exponent))
                 .ok_or(ResourceError::Counter)?;
             if bits > SCALAR_FORMAT_BITS {
+                if ab > 32 {
+                    let (bytes, work) = plans::wide_base_power(ab, exponent)?;
+                    return Ok((Action::Pow(exponent), bytes, work));
+                }
                 let n = plans::add(&[bits.div_ceil(32), 1])?;
                 let (bytes, work) = plans::multiply(n)?;
                 let products = 2 * u64::from(u32::BITS - exponent.leading_zeros()) + 1;
@@ -224,7 +210,7 @@ fn operation_plan(op: Operation, a: &BigUint, b: &BigUint) -> Result<(Action, u6
             if bb == 0 || ab == 0 {
                 return Ok((Action::Zero, 32, 32));
             }
-            let Ok(divisor) = u32::try_from(b) else {
+            let Some(divisor) = b.small().and_then(|n| u32::try_from(n).ok()) else {
                 return general_division_plan(op, ab, bb);
             };
             if divisor == 1 {
@@ -246,7 +232,7 @@ fn operation_plan(op: Operation, a: &BigUint, b: &BigUint) -> Result<(Action, u6
             if bb == 0 {
                 return bounded_left();
             }
-            let Ok(divisor) = u32::try_from(b) else {
+            let Some(divisor) = b.small().and_then(|n| u32::try_from(n).ok()) else {
                 return general_division_plan(op, ab, bb);
             };
             if divisor == 1 || ab == 0 {
@@ -262,6 +248,29 @@ fn operation_plan(op: Operation, a: &BigUint, b: &BigUint) -> Result<(Action, u6
             ))
         }
     }
+}
+
+fn shift_plan(bits: u64, count: u64, left: bool) -> Result<(Action, u64, u64), Error> {
+    let result_bits = if left {
+        bits.checked_add(count).ok_or(Error::Unsupported)?
+    } else {
+        bits - count
+    };
+    let shift = usize::try_from(count).map_err(|_| Error::Unsupported)?;
+    let n = bits
+        .div_ceil(32)
+        .checked_add(result_bits.div_ceil(32))
+        .and_then(|n| n.checked_add(4))
+        .ok_or(Error::Unsupported)?;
+    // A pure optional plan's representability failure is unsupported.
+    let bytes = n.checked_mul(48).ok_or(Error::Unsupported)?;
+    let work = n.checked_mul(64).ok_or(Error::Unsupported)?;
+    let action = if left {
+        Action::ShiftLeft(shift)
+    } else {
+        Action::ShiftRight(shift)
+    };
+    Ok((action, bytes, work))
 }
 
 fn reserve_more(bytes: u64, reserved: &mut u64, b: &mut Budget) -> Result<(), ResourceError> {
@@ -340,15 +349,52 @@ fn apply(action: Action, a: &BigUint, z: &BigUint) -> BigUint {
     }
 }
 
-// A value in a single value-kernel graph. All large values are normalized
+/// Planning view shared by decoded `BigUint` operands and retained values.
+trait Operand {
+    fn bits(&self) -> u64;
+    /// The value when it fits in 64 bits.
+    fn small(&self) -> Option<u64>;
+    fn le(&self, other: &Self) -> bool;
+}
+
+impl Operand for BigUint {
+    fn bits(&self) -> u64 {
+        BigUint::bits(self)
+    }
+    fn small(&self) -> Option<u64> {
+        u64::try_from(self).ok()
+    }
+    fn le(&self, other: &Self) -> bool {
+        self <= other
+    }
+}
+
+// A value in a single value-kernel graph. All wide values are normalized
 // magnitudes greater than u64::MAX, so a mixed pair cannot compare equal.
 #[derive(Clone)]
 pub(crate) struct BinaryNat(Magnitude);
 
+/// "Owned limbs for wide natural values".
+///
+/// Invariant: `Wide` holds little-endian 64-bit limbs with at least two limbs
+/// and a nonzero top limb, so it never denotes a value that fits `Small`.
+/// Its capacity is at most `2 * len + 3` limbs, which `keep_limbs` charges.
 #[derive(Clone)]
 enum Magnitude {
     Small(u64),
-    Big(BigUint),
+    Wide(Vec<u64>),
+}
+
+impl Operand for BinaryNat {
+    fn bits(&self) -> u64 {
+        bits_of(self.limbs())
+    }
+    fn small(&self) -> Option<u64> {
+        self.as_small()
+    }
+    fn le(&self, other: &Self) -> bool {
+        compare_limbs(self.limbs(), other.limbs()).is_le()
+    }
 }
 
 impl BinaryNat {
@@ -362,12 +408,36 @@ impl BinaryNat {
         }
     }
 
-    fn operand(&self) -> std::borrow::Cow<'_, BigUint> {
-        use std::borrow::Cow;
+    /// Little-endian limbs; zero is the single limb `0`.
+    fn limbs(&self) -> &[u64] {
         match &self.0 {
-            Magnitude::Small(n) => Cow::Owned(BigUint::from(*n)),
-            Magnitude::Big(n) => Cow::Borrowed(n),
+            Magnitude::Small(n) => std::slice::from_ref(n),
+            Magnitude::Wide(limbs) => limbs,
         }
+    }
+
+    fn wide_len(&self) -> u64 {
+        match &self.0 {
+            Magnitude::Small(_) => 0,
+            Magnitude::Wide(limbs) => limbs.len() as u64,
+        }
+    }
+
+    /// A backend operand. The caller reserves `conversion_bytes` first.
+    fn to_biguint(&self) -> Result<BigUint, Error> {
+        let limbs = match &self.0 {
+            Magnitude::Small(n) => return Ok(BigUint::from(*n)),
+            Magnitude::Wide(limbs) => limbs,
+        };
+        let mut digits = Vec::new();
+        digits
+            .try_reserve_exact(2 * limbs.len())
+            .map_err(|_| ResourceError::Allocation)?;
+        for limb in limbs {
+            digits.push(*limb as u32);
+            digits.push((*limb >> 32) as u32);
+        }
+        Ok(BigUint::new(digits))
     }
 
     pub(crate) fn compare(
@@ -382,25 +452,309 @@ impl BinaryNat {
             (_, Magnitude::Small(_)) => return Ok(Ordering::Greater),
             _ => {}
         }
-        let (Magnitude::Big(a), Magnitude::Big(b)) = (&self.0, &rhs.0) else {
-            return Err(ResourceError::Invariant);
-        };
-        budget.charge_work(a.bits().min(b.bits()).div_ceil(32) + 1)?;
-        Ok(a.cmp(b))
+        budget.charge_work(self.bits().min(rhs.bits()).div_ceil(32) + 1)?;
+        Ok(compare_limbs(self.limbs(), rhs.limbs()))
     }
 }
 
-fn keep_binary(result: &BigUint, b: &mut Budget, retained: &mut u64) -> Result<BinaryNat, Error> {
+fn trimmed(limbs: &[u64]) -> &[u64] {
+    let len = limbs.iter().rposition(|&l| l != 0).map_or(0, |i| i + 1);
+    &limbs[..len]
+}
+
+fn bits_of(limbs: &[u64]) -> u64 {
+    match trimmed(limbs) {
+        [] => 0,
+        l => 64 * (l.len() as u64 - 1) + u64::from(64 - l[l.len() - 1].leading_zeros()),
+    }
+}
+
+/// Index of the lowest set bit, or `None` for zero.
+fn trailing_zeros(limbs: &[u64]) -> Option<u64> {
+    let i = limbs.iter().position(|&l| l != 0)?;
+    Some(64 * i as u64 + u64::from(limbs[i].trailing_zeros()))
+}
+
+fn compare_limbs(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let (a, b) = (trimmed(a), trimmed(b));
+    a.len()
+        .cmp(&b.len())
+        .then_with(|| a.iter().rev().cmp(b.iter().rev()))
+}
+
+/// Bytes held while a wide value also exists as a backend `BigUint`: the
+/// 32-bit digit vector handed to `BigUint::new` and the backend's own digits.
+fn conversion_bytes(value: &BinaryNat) -> Result<u64, Error> {
+    plans::mul(&[16, value.wide_len()])
+}
+
+/// A zeroed output buffer of exactly `len` limbs. The caller's operation
+/// plan has already reserved at least `8 * len` bytes for it.
+fn output(len: usize) -> Result<Vec<u64>, Error> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| ResourceError::Allocation)?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+/// `out[k] = f(x[k], y[k])` over equal-length slices, four limbs per step.
+/// The fixed-width body gives the compiler straight-line lanes to vectorize
+/// without relying on loop trip-count estimates, which a profile-guided build
+/// derives from training and can mark cold.
+#[inline(always)]
+fn combine(out: &mut [u64], x: &[u64], y: &[u64], f: impl Fn(u64, u64) -> u64) {
+    debug_assert!(out.len() == x.len() && x.len() == y.len());
+    let (out4, out_tail) = out.as_chunks_mut::<4>();
+    let (x4, x_tail) = x.as_chunks::<4>();
+    let (y4, y_tail) = y.as_chunks::<4>();
+    for ((o, a), b) in out4.iter_mut().zip(x4).zip(y4) {
+        *o = [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])];
+    }
+    for ((o, &a), &b) in out_tail.iter_mut().zip(x_tail).zip(y_tail) {
+        *o = f(a, b);
+    }
+}
+
+/// `out[k] = f(out[k], x[k], y[k])` in place, four limbs per step, for the
+/// same profile-independence reason as `combine`.
+#[inline(always)]
+fn merge(out: &mut [u64], x: &[u64], y: &[u64], f: impl Fn(u64, u64, u64) -> u64) {
+    debug_assert!(out.len() == x.len() && x.len() == y.len());
+    let (out4, out_tail) = out.as_chunks_mut::<4>();
+    let (x4, x_tail) = x.as_chunks::<4>();
+    let (y4, y_tail) = y.as_chunks::<4>();
+    for ((o, a), b) in out4.iter_mut().zip(x4).zip(y4) {
+        *o = [
+            f(o[0], a[0], b[0]),
+            f(o[1], a[1], b[1]),
+            f(o[2], a[2], b[2]),
+            f(o[3], a[3], b[3]),
+        ];
+    }
+    for ((o, &a), &b) in out_tail.iter_mut().zip(x_tail).zip(y_tail) {
+        *o = f(*o, a, b);
+    }
+}
+
+/// The index of the first nonzero limb at or after `from`, testing four
+/// limbs per step so the scan does not depend on profile trip counts.
+#[inline(always)]
+fn next_nonzero(limbs: &[u64], from: usize) -> Option<usize> {
+    let rest = &limbs[from..];
+    let (rest4, tail) = rest.as_chunks::<4>();
+    for (k, c) in rest4.iter().enumerate() {
+        if c[0] | c[1] | c[2] | c[3] != 0 {
+            let lane = c.iter().position(|&limb| limb != 0)?;
+            return Some(from + 4 * k + lane);
+        }
+    }
+    let at = tail.iter().position(|&limb| limb != 0)?;
+    Some(from + 4 * rest4.len() + at)
+}
+
+/// One limb of an addition: the low word, with the carry updated.
+#[inline(always)]
+fn add_with_carry(x: u64, y: u64, carry: &mut u64) -> u64 {
+    let sum = u128::from(x) + u128::from(y) + u128::from(*carry);
+    *carry = (sum >> 64) as u64;
+    sum as u64
+}
+
+/// Linear operations computed in one pass over the limbs; `None` sends the
+/// action to the backend. Operands are normalized or `Small`.
+fn native(action: Action, a: &[u64], z: &[u64]) -> Result<Option<Vec<u64>>, Error> {
+    let (a, z) = (trimmed(a), trimmed(z));
+    Ok(Some(match action {
+        Action::Zero => Vec::new(),
+        Action::One => vec![1],
+        Action::Left => copy(a)?,
+        Action::Right => copy(z)?,
+        Action::Add => {
+            let (long, short) = if a.len() >= z.len() { (a, z) } else { (z, a) };
+            add_limbs(long, short)?
+        }
+        Action::Sub => sub_limbs(a, z)?,
+        Action::Land => {
+            let n = a.len().min(z.len());
+            let mut out = output(n)?;
+            combine(&mut out, &a[..n], &z[..n], |x, y| x & y);
+            out
+        }
+        Action::Lor | Action::Xor => {
+            let (long, short) = if a.len() >= z.len() { (a, z) } else { (z, a) };
+            let mut out = copy(long)?;
+            let n = short.len();
+            if matches!(action, Action::Lor) {
+                combine(&mut out[..n], &long[..n], short, |x, y| x | y);
+            } else {
+                combine(&mut out[..n], &long[..n], short, |x, y| x ^ y);
+            }
+            out
+        }
+        Action::ShiftLeft(n) => {
+            let (words, shift) = (n / 64, (n % 64) as u32);
+            let mut out = output(a.len() + words + 1)?;
+            if a.is_empty() {
+                return Ok(Some(out));
+            }
+            if shift == 0 {
+                out[words..words + a.len()].copy_from_slice(a);
+            } else {
+                // out[words + i] = a[i] << s | a[i - 1] >> (64 - s), with the
+                // two ends handled separately so the body is two slices.
+                let len = a.len();
+                out[words] = a[0] << shift;
+                combine(
+                    &mut out[words + 1..words + len],
+                    &a[1..],
+                    &a[..len - 1],
+                    |x, y| x << shift | y >> (64 - shift),
+                );
+                out[words + len] = a[len - 1] >> (64 - shift);
+            }
+            out
+        }
+        Action::ShiftRight(n) => {
+            let (words, shift) = (n / 64, (n % 64) as u32);
+            if words >= a.len() {
+                return Ok(Some(Vec::new()));
+            }
+            let src = &a[words..];
+            let mut out = output(src.len())?;
+            if shift == 0 {
+                out.copy_from_slice(src);
+            } else {
+                // out[i] = src[i] >> s | src[i + 1] << (64 - s); the top limb
+                // has no successor.
+                let last = src.len() - 1;
+                combine(&mut out[..last], &src[..last], &src[1..], |x, y| {
+                    x >> shift | y << (64 - shift)
+                });
+                out[last] = src[last] >> shift;
+            }
+            out
+        }
+        Action::Mul
+        | Action::Pow(_)
+        | Action::Div(_)
+        | Action::Mod(_)
+        | Action::GeneralDiv
+        | Action::GeneralMod
+        | Action::Gcd => return Ok(None),
+    }))
+}
+
+/// `long + short` with `long.len() >= short.len()`. The output is sized up
+/// front and written through four-limb chunks, so neither the carry chain
+/// nor buffer growth depends on profile trip counts; the zero
+/// fill costs less than the per-limb capacity checks it replaces. Out of
+/// line so the carry chain keeps its own registers.
+#[inline(never)]
+fn add_limbs(long: &[u64], short: &[u64]) -> Result<Vec<u64>, Error> {
+    let n = short.len();
+    let mut out = output(long.len() + 1)?;
+    let mut carry = 0u64;
+    let (out4, out_tail) = out[..n].as_chunks_mut::<4>();
+    let (long4, long_tail) = long[..n].as_chunks::<4>();
+    let (short4, short_tail) = short.as_chunks::<4>();
+    for ((o, x), y) in out4.iter_mut().zip(long4).zip(short4) {
+        *o = [
+            add_with_carry(x[0], y[0], &mut carry),
+            add_with_carry(x[1], y[1], &mut carry),
+            add_with_carry(x[2], y[2], &mut carry),
+            add_with_carry(x[3], y[3], &mut carry),
+        ];
+    }
+    for ((o, &x), &y) in out_tail.iter_mut().zip(long_tail).zip(short_tail) {
+        *o = add_with_carry(x, y, &mut carry);
+    }
+    let mut k = n;
+    while carry != 0 && k < long.len() {
+        let (sum, overflow) = long[k].overflowing_add(1);
+        out[k] = sum;
+        carry = u64::from(overflow);
+        k += 1;
+    }
+    out[k..long.len()].copy_from_slice(&long[k..]);
+    out[long.len()] = carry;
+    Ok(out)
+}
+
+/// `a - z` for `a > z`, written without a zero fill.
+#[inline(never)]
+fn sub_limbs(a: &[u64], z: &[u64]) -> Result<Vec<u64>, Error> {
+    if z.len() > a.len() {
+        return Err(ResourceError::Invariant.into());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(a.len())
+        .map_err(|_| ResourceError::Allocation)?;
+    let mut borrow = 0u64;
+    out.extend(a.iter().zip(z).map(|(&x, &y)| {
+        let diff = u128::from(x)
+            .wrapping_sub(u128::from(y))
+            .wrapping_sub(u128::from(borrow));
+        borrow = (diff >> 127) as u64;
+        diff as u64
+    }));
+    let mut tail = a[z.len()..].iter();
+    while borrow != 0 {
+        let Some(&x) = tail.next() else { break };
+        let (diff, underflow) = x.overflowing_sub(1);
+        out.push(diff);
+        borrow = u64::from(underflow);
+    }
+    if borrow != 0 {
+        return Err(ResourceError::Invariant.into());
+    }
+    out.extend_from_slice(tail.as_slice());
+    Ok(out)
+}
+
+fn copy(limbs: &[u64]) -> Result<Vec<u64>, Error> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(limbs.len())
+        .map_err(|_| ResourceError::Allocation)?;
+    out.extend_from_slice(limbs);
+    Ok(out)
+}
+
+/// Retains a native result with `keep_binary`'s charges. Trailing zero limbs
+/// are dropped in place. A buffer whose capacity exceeds the charged
+/// `2 * len + 3` limbs after cancellation is copied once to its exact length,
+/// after the retained reservation covers the copy.
+fn keep_limbs(mut limbs: Vec<u64>, b: &mut Budget, retained: &mut u64) -> Result<BinaryNat, Error> {
+    let len = trimmed(&limbs).len();
+    limbs.truncate(len);
+    if len <= 1 {
+        return Ok(BinaryNat::small(limbs.first().copied().unwrap_or(0)));
+    }
+    let limbs32 = bits_of(&limbs).div_ceil(32);
+    b.charge_work(limbs32 + 1)?;
+    reserve_more(plans::mul(&[8, limbs32 + 4])?, retained, b)?;
+    if limbs.capacity() > 2 * len + 3 {
+        limbs = copy(&limbs)?;
+    }
+    Ok(BinaryNat(Magnitude::Wide(limbs)))
+}
+
+/// Retains a backend result: its exact-length limbs are collected after the
+/// retained reservation, the same charges as `keep_binary` always used.
+fn keep_big(result: &BigUint, b: &mut Budget, retained: &mut u64) -> Result<BinaryNat, Error> {
     if let Ok(small) = u64::try_from(result) {
         return Ok(BinaryNat::small(small));
     }
-    // Clone the normalized digits, not the possibly larger scratch capacity.
-    // The portable envelope covers the minimum allocation and rounding to a
-    // machine digit on both targets.
-    let limbs = result.bits().div_ceil(32);
-    b.charge_work(limbs + 1)?;
-    reserve_more(plans::mul(&[8, limbs + 4])?, retained, b)?;
-    Ok(BinaryNat(Magnitude::Big(result.clone())))
+    let limbs32 = result.bits().div_ceil(32);
+    b.charge_work(limbs32 + 1)?;
+    reserve_more(plans::mul(&[8, limbs32 + 4])?, retained, b)?;
+    let digits = result.iter_u64_digits();
+    let mut limbs = Vec::new();
+    limbs
+        .try_reserve_exact(digits.len())
+        .map_err(|_| ResourceError::Allocation)?;
+    limbs.extend(digits);
+    Ok(BinaryNat(Magnitude::Wide(limbs)))
 }
 
 pub(crate) fn parse_binary(
@@ -413,7 +767,7 @@ pub(crate) fn parse_binary(
     b.reserve(space)?;
     let result = BigUint::parse_bytes(bytes, 10)
         .ok_or(ResourceError::Invariant.into())
-        .and_then(|n| keep_binary(&n, b, retained));
+        .and_then(|n| keep_big(&n, b, retained));
     b.release(space)?;
     result
 }
@@ -429,21 +783,68 @@ pub(crate) fn binary_arithmetic(
     let mut scratch = 0;
     reserve_more(64, &mut scratch, b)?;
     let result = (|| {
-        let a = left.operand();
-        let z = right.operand();
-        let (ab, bb) = (a.bits(), z.bits());
-        let product_bits = ab.checked_mul(u64::try_from(z.as_ref()).unwrap_or(u64::MAX));
-        let value = if op == Operation::Pow
+        let (ab, bb) = (left.bits(), right.bits());
+        let product_bits = ab.checked_mul(right.small().unwrap_or(u64::MAX));
+        let wide_exponent = if op == Operation::Pow
             && ab > 1
-            && ab <= 32
             && product_bits.is_some_and(|n| n > SCALAR_FORMAT_BITS)
-            && !operation_plan(op, &a, &z).is_ok_and(|(_, space, work)| {
+        {
+            right
+                .small()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&exponent| exponent > 1)
+        } else {
+            None
+        };
+        let mut wide_scalar_power = None;
+        if let Some(exponent) = wide_exponent {
+            let power_of_two = if ab <= 32 {
+                let factor = left
+                    .small()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or(ResourceError::Invariant)?;
+                wide_scalar_power = Some((factor, exponent));
+                factor.is_power_of_two()
+            } else {
+                b.charge_work(plans::mul(&[64, ab.div_ceil(32) + 4])?)?;
+                trailing_zeros(left.limbs()) == Some(ab - 1)
+            };
+            if power_of_two {
+                // (2^(ab-1))^e is the exact shift 1 << (ab-1)*e.
+                let count = plans::mul(&[ab - 1, u64::from(exponent)])?;
+                let (shift, space, work) = shift_plan(1, count, true)?;
+                b.charge_work(work)?;
+                reserve_more(space, &mut scratch, b)?;
+                let value = native(shift, &[1], &[])?.ok_or(ResourceError::Invariant)?;
+                return keep_limbs(value, b, retained);
+            }
+        }
+        if op == Operation::Mul && ab.min(bb) > 0 && ab.max(bb) > SCALAR_FORMAT_BITS {
+            let portable_digits = ab.div_ceil(32) + bb.div_ceil(32);
+            b.charge_work(plans::mul(&[64, portable_digits + 4])?)?;
+            // The bit length establishes the top bit. Only a zero suffix
+            // through all lower positions makes this operand a power of two.
+            let shift = if trailing_zeros(right.limbs()) == Some(bb - 1) {
+                Some((left, bb - 1))
+            } else if trailing_zeros(left.limbs()) == Some(ab - 1) {
+                Some((right, ab - 1))
+            } else {
+                None
+            };
+            if let Some((value, count)) = shift {
+                let (shift, space, work) = shift_plan(value.bits(), count, true)?;
+                b.charge_work(work)?;
+                reserve_more(space, &mut scratch, b)?;
+                let product = native(shift, value.limbs(), &[])?.ok_or(ResourceError::Invariant)?;
+                return keep_limbs(product, b, retained);
+            }
+        }
+        if let Some((factor, exponent)) = wide_scalar_power
+            && !operation_plan(op, left, right).is_ok_and(|(_, space, work)| {
                 b.has_work_headroom(work) && b.has_storage_headroom(space)
             })
-            && let Ok(exponent) = u32::try_from(z.as_ref())
         {
-            let factor = u32::try_from(a.as_ref()).map_err(|_| ResourceError::Invariant)?;
-            if let Ok((space, work)) = plans::wide_scalar_power(ab, exponent)
+            let value = if let Ok((space, work)) = plans::wide_scalar_power(ab, exponent)
                 && b.has_work_headroom(work)
                 && b.has_storage_headroom(space)
             {
@@ -457,34 +858,48 @@ pub(crate) fn binary_arithmetic(
                 b.charge_work(plans::mul(&[64, limbs + 4, u64::from(exponent) + 1])?)?;
                 reserve_more(plans::mul(&[64, limbs + 4])?, &mut scratch, b)?;
                 scalar_power(factor as usize, exponent)
-            }
-        } else {
-            let asymmetric = op == Operation::Mul
-                && ab.min(bb) > 0
-                && ab.min(bb) <= 1024
-                && ab.max(bb) > SCALAR_FORMAT_BITS;
-            let (action, space, work) = if asymmetric {
-                // The shorter operand has at most 32 portable digits. This
-                // selects a schoolbook leaf even for an asymmetric wide pair.
-                let s = plans::add(&[ab.div_ceil(32), bb.div_ceil(32)])?;
-                let work = plans::add(&[
-                    plans::mul(&[128, ab.min(bb).div_ceil(32) + 2, s + 4])?,
-                    plans::mul(&[1024, s + 16])?,
-                ])?;
-                (Action::Mul, plans::mul(&[576, s + 16])?, work)
-            } else {
-                operation_plan(op, &a, &z)?
             };
-            b.charge_work(work)?;
-            reserve_more(space, &mut scratch, b)?;
-            if asymmetric {
-                let (long, short) = if ab >= bb { (&*a, &*z) } else { (&*z, &*a) };
-                separated_product(long, short, b)?.unwrap_or_else(|| apply(action, &a, &z))
-            } else {
-                apply(action, &a, &z)
-            }
+            return keep_big(&value, b, retained);
+        }
+        let asymmetric = op == Operation::Mul
+            && ab.min(bb) > 0
+            && ab.min(bb) <= 1024
+            && ab.max(bb) > SCALAR_FORMAT_BITS;
+        let (action, space, work) = if asymmetric {
+            // The shorter operand has at most 32 portable digits. This
+            // selects a schoolbook leaf even for an asymmetric wide pair.
+            let s = plans::add(&[ab.div_ceil(32), bb.div_ceil(32)])?;
+            let work = plans::add(&[
+                plans::mul(&[128, ab.min(bb).div_ceil(32) + 2, s + 4])?,
+                plans::mul(&[1024, s + 16])?,
+            ])?;
+            (Action::Mul, plans::mul(&[576, s + 16])?, work)
+        } else {
+            operation_plan(op, left, right)?
         };
-        keep_binary(&value, b, retained)
+        // The plan's space covers every native output buffer before it is
+        // allocated: at most the longer operand plus one limb, or the exact
+        // shifted or separated width.
+        b.charge_work(work)?;
+        reserve_more(space, &mut scratch, b)?;
+        if asymmetric {
+            let (long, short) = if ab >= bb {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if let Some(product) = separated_product(long.limbs(), short.limbs(), b)? {
+                return keep_limbs(product, b, retained);
+            }
+        }
+        if let Some(value) = native(action, left.limbs(), right.limbs())? {
+            return keep_limbs(value, b, retained);
+        }
+        // Backend: both limb operands stay alive beside their BigUint copies.
+        let both = plans::add(&[conversion_bytes(left)?, conversion_bytes(right)?])?;
+        reserve_more(both, &mut scratch, b)?;
+        let (a, z) = (left.to_biguint()?, right.to_biguint()?);
+        keep_big(&apply(action, &a, &z), b, retained)
     })();
     b.release(scratch)?;
     result
@@ -527,73 +942,61 @@ fn scalar_power(base: usize, exponent: u32) -> BigUint {
 /// Each set bit in `long` contributes one shifted copy of `short`.
 /// Disjoint bit ranges add with no carries; overlap abandons this shortcut.
 /// The caller has already reserved the full asymmetric multiplication envelope.
+#[inline(never)]
 fn separated_product(
-    long: &BigUint,
-    short: &BigUint,
+    long: &[u64],
+    short: &[u64],
     b: &mut Budget,
-) -> Result<Option<BigUint>, Error> {
-    let width = short.bits();
-    let words = plans::add(&[long.bits(), width])?.div_ceil(32);
+) -> Result<Option<Vec<u64>>, Error> {
+    let (long, short) = (trimmed(long), trimmed(short));
+    let width = bits_of(short);
+    let long_bits = bits_of(long);
+    let words = plans::add(&[long_bits, width])?.div_ceil(32);
     // A successful placement advances at least width bits. Charge each
     // placement for initializing its digit iterator, copying and the carry.
     // A late overlap still leaves all backend fallback work prepaid.
     if width == 0 {
-        return Ok(Some(BigUint::from(0u32)));
+        return Ok(Some(Vec::new()));
     }
-    let copies = long.bits().div_ceil(width);
+    let copies = long_bits.div_ceil(width);
     let scan = plans::mul(&[128, words + 4])?;
     let place = plans::mul(&[64, copies, width.div_ceil(32) + 1])?;
     b.charge_work(plans::add(&[scan, place])?)?;
-    let length = usize::try_from(words).map_err(|_| ResourceError::Storage)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(length)
-        .map_err(|_| ResourceError::Allocation)?;
-    out.resize(length, 0u32);
-    #[cfg(target_pointer_width = "64")]
-    let mut cached = [0u32; 32];
-    #[cfg(target_pointer_width = "64")]
-    let digits = {
-        let digits = cached
-            .get_mut(..width.div_ceil(32) as usize)
-            .ok_or(ResourceError::Invariant)?;
-        for (slot, limb) in digits.iter_mut().zip(short.iter_u32_digits()) {
-            *slot = limb;
-        }
-        &*digits
-    };
-    // Match the backend's physical digits. Its u64 iterator on the 32-bit
-    // target assembles pairs while walking the mostly zero long operand.
-    #[cfg(target_pointer_width = "64")]
-    let (long_digits, word_bits) = (long.iter_u64_digits(), 64);
-    #[cfg(target_pointer_width = "32")]
-    let (long_digits, word_bits) = (long.iter_u32_digits(), 32);
+    let length = usize::try_from(plans::add(&[long_bits, width])?.div_ceil(64))
+        .map_err(|_| ResourceError::Storage)?;
+    let mut out = output(length)?;
     let mut next = 0;
-    for (i, mut bits) in long_digits.enumerate() {
+    let mut i = 0;
+    while let Some(at) = next_nonzero(long, i) {
+        i = at;
+        let mut bits = long[i];
         while bits != 0 {
-            let pos = word_bits * i as u64 + u64::from(bits.trailing_zeros());
+            let pos = 64 * i as u64 + u64::from(bits.trailing_zeros());
             if pos < next {
                 return Ok(None);
             }
             next = pos + width;
-            let start = (pos / 32) as usize;
-            let shift = pos % 32;
-            let mut carry = 0;
-            let mut end = start;
-            #[cfg(target_pointer_width = "64")]
-            let short_digits = digits.iter().copied();
-            #[cfg(target_pointer_width = "32")]
-            let short_digits = short.iter_u32_digits();
-            for word in short_digits {
-                let part = (u64::from(word) << shift) | carry;
-                out[end] |= part as u32;
-                carry = part >> 32;
-                end += 1;
-            }
-            if carry != 0 {
-                out[end] |= carry as u32
+            let start = (pos / 64) as usize;
+            let shift = (pos % 64) as u32;
+            let n = short.len().min(out.len() - start);
+            let dst = &mut out[start..start + n];
+            if shift == 0 {
+                merge(dst, &short[..n], &short[..n], |o, s, _| o | s);
+            } else {
+                // dst[k] |= short[k] << s | short[k - 1] >> (64 - s); the
+                // first limb has no predecessor and the last spills over.
+                dst[0] |= short[0] << shift;
+                merge(&mut dst[1..], &short[1..n], &short[..n - 1], |o, x, y| {
+                    o | x << shift | y >> (64 - shift)
+                });
+                let carry = short[n - 1] >> (64 - shift);
+                if carry != 0 {
+                    out[start + short.len()] |= carry;
+                }
             }
             bits &= bits - 1;
         }
+        i += 1;
     }
-    Ok(Some(BigUint::new(out)))
+    Ok(Some(out))
 }

@@ -36,6 +36,29 @@ impl State {
             {
                 return Err(unsupported());
             }
+            if let Some(flags) = request.types.first().and_then(|family| family.renovation) {
+                budget
+                    .charge_work(request.types.len() as u64)
+                    .map_err(resource)?;
+                for family in request.types {
+                    let member = family
+                        .renovation
+                        .ok_or_else(|| resource(ResourceError::Invariant))?;
+                    if member.impredicative() != flags.impredicative()
+                        || member.large() != flags.large()
+                        || member.k()
+                        || (member.eta() && !member.projections())
+                        || (member.projections() && flags.impredicative())
+                    {
+                        return Ok(Admission::RenovationMismatch);
+                    }
+                }
+                if (flags.impredicative() && flags.large())
+                    || (!flags.large() && !request.rules.is_empty())
+                {
+                    return Ok(Admission::RenovationMismatch);
+                }
+            }
             // One owner keeps generated syntax alive throughout original and
             // expanded checking. Only imported associations can cross cleanup.
             let mut duplicate = false;
@@ -58,8 +81,12 @@ impl State {
                 operation
             });
             match result {
-                Ok(Some(_)) => Ok(Admission::TypeMismatch),
+                Ok(Some(Negative::TypeMismatch)) if publication.renovation_mismatch => {
+                    Ok(Admission::RenovationMismatch)
+                }
+                Ok(Some(_)) => Admission::profile_dependent_mismatch(decoder),
                 Ok(None) if duplicate => Ok(Admission::Duplicate),
+                Ok(None) if publication.renovation_mismatch => Ok(Admission::RenovationMismatch),
                 Ok(None) if publication.ready => {
                     let count = publication
                         .families
@@ -202,14 +229,15 @@ impl State {
                             if !same(work.names, constructor.inductive, family.name, work.budget)? {
                                 continue;
                             }
-                            if !raw_constructor(
+                            if raw_constructor(
                                 work,
                                 family,
                                 members,
                                 request.types,
                                 level_parameters,
                                 constructor.ty,
-                            )? {
+                            )? != RawConstructor::Valid
+                            {
                                 #[cfg(feature = "introspection")]
                                 capture_work(
                                     work,

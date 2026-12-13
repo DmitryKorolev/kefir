@@ -4,6 +4,7 @@
 pub(crate) enum RuleProfile {
     /// Lean export 3.1.0, with permissions derived during inductive validation.
     LeanExport310,
+    LeanExport320,
 }
 
 impl RuleProfile {
@@ -12,22 +13,14 @@ impl RuleProfile {
     pub(crate) fn theorems_unfold(self) -> bool {
         match self {
             Self::LeanExport310 => true,
-        }
-    }
-
-    /// The quotient inhabits the same universe as its carrier in format 3.1.0.
-    pub(crate) fn quotient_level(
-        self,
-        carrier: crate::syntax::levels::LevelId,
-    ) -> crate::syntax::levels::LevelId {
-        match self {
-            Self::LeanExport310 => carrier,
+            Self::LeanExport320 => false,
         }
     }
 
     pub(crate) fn from_export_version(version: &[u8]) -> Option<Self> {
         match version {
             b"3.1.0" => Some(Self::LeanExport310),
+            b"3.2.0" => Some(Self::LeanExport320),
             _ => None,
         }
     }

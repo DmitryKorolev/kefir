@@ -31,6 +31,11 @@ const BYTES: u64 = 16 << 20;
 const SLOTS: usize = 256;
 const PREFERRED_POWER_BYTES: u64 = BYTES / 4;
 const PREFERRED_POWER_SLOTS: usize = SLOTS / 16;
+/// Replay recursion bound. An evicted result is rebuilt from its operands'
+/// recipes, so a chain of N shifts evicted by LRU needs depth N. Every level
+/// charges work, and the kernel's stack guard also applies; exceeding either
+/// abandons the kernel attempt, which grants no verdict.
+const MAX_REPLAY_DEPTH: u32 = 1 << 16;
 
 impl Kernel<'_, '_> {
     /// Input IDs name earlier completed naturals in this graph (NONE denotes zero).
@@ -136,7 +141,15 @@ impl Kernel<'_, '_> {
         }
         if let NatLit::Evicted(recipe) = self.nats[id as usize] {
             let old = self.reserved;
-            let value = replay(&self.nats, recipe, self.b, &mut self.reserved, 0)?;
+            let stack_base = self.stack_base;
+            let value = replay(
+                &self.nats,
+                recipe,
+                self.b,
+                &mut self.reserved,
+                0,
+                stack_base,
+            )?;
             if !matches!(value, NatLit::Computed(..)) {
                 return Err(ResourceError::Invariant.into());
             }
@@ -166,8 +179,11 @@ fn replay(
     b: &mut Budget,
     retained: &mut u64,
     depth: u32,
+    stack_base: usize,
 ) -> R<NatLit> {
-    if depth == 32 {
+    let probe = 0u8;
+    let used = stack_base.abs_diff(std::ptr::addr_of!(probe) as usize);
+    if depth >= MAX_REPLAY_DEPTH || (stack_base != 0 && used > STACK_BUDGET) {
         return Err(KErr::Abort);
     }
     b.charge_work(1)?;
@@ -175,7 +191,9 @@ fn replay(
     let result = (|| {
         let mut operand = |id| -> R<Option<NatLit>> {
             match nat_literal(nats, id) {
-                NatLit::Evicted(r) => replay(nats, *r, b, &mut tmp, depth + 1).map(Some),
+                NatLit::Evicted(r) => {
+                    replay(nats, *r, b, &mut tmp, depth + 1, stack_base).map(Some)
+                }
                 _ => Ok(None),
             }
         };

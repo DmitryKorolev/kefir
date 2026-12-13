@@ -1,4 +1,4 @@
-//! lean4export 3.1.0 field vocabularies, from the pinned format.
+//! lean4export field vocabularies, from the pinned formats.
 //! These describe syntax, never checkedness. References require the subsequent
 //! prior-table lookup before publication; a matching shape cannot install anything.
 
@@ -47,6 +47,7 @@ pub(crate) enum Object {
     Quotient,
     InductiveGroup,
     Inductive,
+    Inductive320,
     Constructor,
     Recursor,
     Rule,
@@ -153,6 +154,9 @@ impl Object {
             Self::Inductive => {
                 fields![b"name" => Reference(N), b"levelParams" => List(N), b"type" => Reference(E), b"numParams" => Natural, b"numIndices" => Natural, b"all" => List(N), b"ctors" => List(N), b"numNested" => Natural, b"isRec" => Boolean, b"isUnsafe" => Boolean, b"isReflexive" => Boolean]
             }
+            Self::Inductive320 => {
+                fields![b"name" => Reference(N), b"levelParams" => List(N), b"type" => Reference(E), b"numParams" => Natural, b"numIndices" => Natural, b"all" => List(N), b"ctors" => List(N), b"numNested" => Natural, b"isRec" => Boolean, b"isUnsafe" => Boolean, b"isImpredicative" => Boolean, b"isK" => Boolean, b"hasProjections" => Boolean, b"hasEta" => Boolean, b"hasLargeElim" => Boolean]
+            }
             Self::Constructor => {
                 fields![b"name" => Reference(N), b"levelParams" => List(N), b"type" => Reference(E), b"induct" => Reference(N), b"cidx" => Natural, b"numParams" => Natural, b"numFields" => Natural, b"isUnsafe" => Boolean]
             }
@@ -182,6 +186,14 @@ impl Object {
     }
     /// These are known forbidden fields, not unsupported extensions.
     pub(crate) fn prohibited(self, key: &[u8]) -> bool {
-        self == Self::Axiom && key == b"value"
+        match self {
+            Self::Axiom => key == b"value",
+            Self::Inductive => matches!(
+                key,
+                b"isImpredicative" | b"isK" | b"hasProjections" | b"hasEta" | b"hasLargeElim"
+            ),
+            Self::Inductive320 => key == b"isReflexive",
+            _ => false,
+        }
     }
 }

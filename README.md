@@ -107,8 +107,8 @@ answers mean, and how it computes.
 
 ## Build and run
 
-Input is lean4export NDJSON, format 3.1.0. Requires Rust 1.95.0 or newer. Under
-rustup, `rust-toolchain.toml` selects 1.95.0, the version kefir is tested and measured
+Input is lean4export NDJSON, format 3.1.0. Requires Rust 1.100.1 or newer. Under
+rustup, `rust-toolchain.toml` selects 1.100.1, the version kefir is tested and measured
 with; the JSON report's build identity records the compiler actually used. Then:
 
 ```sh
@@ -118,8 +118,20 @@ IN=path/to/export.ndjson ./target/release/kefir
 
 For a build tuned to the machine it runs on, use
 `RUSTFLAGS="-C target-cpu=native" cargo build --release --locked`.
-The Lean Kernel Arena uses this target-native command for its native entry.
 The ordinary build above remains the reference build.
+
+The Lean Kernel Arena's native entry uses a profile-guided build instead:
+
+```sh
+nix develop -c sh scripts/pgo.sh
+```
+
+`flake.nix` supplies the compiler named in `rust-toolchain.toml`.
+`scripts/pgo.sh` checks the committed exports listed in `pgo/inputs.sha256`
+with an instrumented build, then rebuilds `target/release/kefir` with the
+merged profile. The exports are Init.Prelude and a wide-arithmetic file, not
+Arena tests. A training export that is not accepted fails the build. Outside
+Nix the script needs the pinned toolchain with its `llvm-tools` component.
 
 The CLI reads the file named by `IN` and writes its JSON report to stdout.
 It does not elaborate Lean source or run tactics. The same checker is available

@@ -123,13 +123,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let (mut p, mut q) = (sa, sc);
             for i in (0..n).rev() {
                 let (cp, cq) = (self.cells[p as usize], self.cells[q as usize]);
-                if cp.tag != 0 || cq.tag != 0 {
+                if cp.tag() != 0 || cq.tag() != 0 {
                     return self.same_cells(sa, sc).map(Some);
                 }
                 xs[i] = cp.item;
                 ys[i] = cq.item;
-                p = cp.prev;
-                q = cq.prev;
+                p = cp.prev();
+                q = cq.prev();
             }
             return self.same_args(&xs[..n], &ys[..n], head, skip);
         }
@@ -359,18 +359,18 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         while x != y {
             let (cx, cy) = (self.cells[x as usize], self.cells[y as usize]);
-            if cx.tag != cy.tag {
+            if cx.tag() != cy.tag() {
                 return Ok(false);
             }
-            if cx.tag == 0 {
+            if cx.tag() == 0 {
                 if !self.defeq(cx.item, cy.item)? {
                     return Ok(false);
                 }
             } else if cx.item != cy.item {
                 return Ok(false);
             }
-            x = cx.prev;
-            y = cy.prev;
+            x = cx.prev();
+            y = cy.prev();
         }
         Ok(true)
     }

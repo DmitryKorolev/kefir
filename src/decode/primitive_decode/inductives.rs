@@ -20,6 +20,45 @@ pub(crate) struct Inductive {
     pub is_recursive: bool,
     pub is_unsafe: bool,
     pub is_reflexive: bool,
+    pub renovation: Option<RenovationFlags>,
+}
+
+/// Untrusted 3.2.0 transport, packed into the legacy descriptor's padding.
+/// The high bit distinguishes an explicitly all-off payload from no flags.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RenovationFlags(std::num::NonZeroU8);
+impl RenovationFlags {
+    pub(super) fn new(
+        impredicative: bool,
+        k: bool,
+        projections: bool,
+        eta: bool,
+        large: bool,
+    ) -> Self {
+        let bits = 0x80
+            | u8::from(impredicative)
+            | (u8::from(k) << 1)
+            | (u8::from(projections) << 2)
+            | (u8::from(eta) << 3)
+            | (u8::from(large) << 4);
+        Self(std::num::NonZeroU8::new(bits).expect("transport tag always sets the high bit"))
+    }
+
+    pub(crate) fn impredicative(self) -> bool {
+        self.0.get() & 1 != 0
+    }
+    pub(crate) fn k(self) -> bool {
+        self.0.get() & 2 != 0
+    }
+    pub(crate) fn projections(self) -> bool {
+        self.0.get() & 4 != 0
+    }
+    pub(crate) fn eta(self) -> bool {
+        self.0.get() & 8 != 0
+    }
+    pub(crate) fn large(self) -> bool {
+        self.0.get() & 16 != 0
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Constructor {

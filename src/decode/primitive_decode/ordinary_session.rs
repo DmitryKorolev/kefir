@@ -31,6 +31,13 @@ pub(crate) enum Negative {
     UniverseArity,
     InvalidProjection,
     TypeMismatch,
+    RenovationSortMismatch,
+    RenovationConcreteMismatch,
+    RenovationProjectionForbidden,
+    RenovationProjectionFamily,
+    RenovationProjectionField,
+    RenovationRigidNonSort,
+    RenovationRigidTypeMismatch,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Stop {
@@ -46,6 +53,27 @@ pub(crate) enum Stop {
     Observation(HeadError),
 }
 impl Stop {
+    pub(crate) fn semantically_inconclusive(self) -> bool {
+        matches!(
+            self,
+            Stop::Unsupported
+                | Stop::ProbeYield
+                | Stop::Normalization(HeadError::Unsupported)
+                | Stop::Inference(HeadError::Unsupported)
+                | Stop::Observation(HeadError::Unsupported)
+        )
+    }
+
+    fn from_comparison_difference(
+        evidence: crate::check::environment::normalization::full::comparison::Evidence,
+    ) -> Self {
+        use crate::check::environment::normalization::full::comparison::Evidence;
+        Self::Judgment(match evidence {
+            Evidence::RenovationRigidTypes => Negative::RenovationRigidTypeMismatch,
+            _ => Negative::TypeMismatch,
+        })
+    }
+
     /// Classification only, not permission to reject. Generated checking and
     /// positive-only owners must intercept every category before retirement.
     fn completed_negative(self) -> Option<Negative> {
@@ -169,16 +197,7 @@ impl Interrupted {
             && [self.operation, self.owned_work]
                 .into_iter()
                 .flatten()
-                .all(|stop| {
-                    matches!(
-                        stop,
-                        Stop::Unsupported
-                            | Stop::ProbeYield
-                            | Stop::Normalization(HeadError::Unsupported)
-                            | Stop::Inference(HeadError::Unsupported)
-                            | Stop::Observation(HeadError::Unsupported)
-                    )
-                })
+                .all(Stop::semantically_inconclusive)
     }
 
     fn completed_negative(&self) -> Option<Negative> {
