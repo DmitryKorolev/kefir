@@ -129,9 +129,10 @@ nix develop -c sh scripts/pgo.sh
 `flake.nix` supplies the compiler named in `rust-toolchain.toml`.
 `scripts/pgo.sh` checks the committed exports listed in `pgo/inputs.sha256`
 with an instrumented build, then rebuilds `target/release/kefir` with the
-merged profile. The exports are Init.Prelude and a wide-arithmetic file, not
-Arena tests. A training export that is not accepted fails the build. Outside
-Nix the script needs the pinned toolchain with its `llvm-tools` component.
+merged profile. Both passes use O3 and fat link-time optimization. The
+training inputs are kefir's Init.Prelude and wide-arithmetic exports. The
+build fails unless both are accepted. Outside Nix the script needs the
+pinned toolchain with its `llvm-tools` component.
 
 The CLI reads the file named by `IN` and writes its JSON report to stdout.
 It does not elaborate Lean source or run tactics. The same checker is available

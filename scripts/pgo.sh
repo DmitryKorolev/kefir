@@ -8,12 +8,15 @@
 # and wide arithmetic, weighted 10:1),
 # then rebuilds target/release/kefir with the merged profile. Code that
 # training never runs is compiled as cold; kernels that must stay fast
-# regardless are written so their speed does not depend on the profile. KEFIR_PGO_FLAGS replaces the
-# default code-generation flags. Any failure fails the build: there is no
-# fallback to an untrained binary.
+# regardless are written so their speed does not depend on the profile.
+# KEFIR_PGO_FLAGS replaces the default RUSTFLAGS. Any failure aborts
+# the build without falling back to an untrained binary.
 set -eu
 cd "$(dirname "$0")/.."
 
+# Use the same release profile for training and profile use.
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
+export CARGO_PROFILE_RELEASE_LTO=fat
 flags=${KEFIR_PGO_FLAGS:--C target-cpu=native}
 work=target/pgo
 rm -rf "$work"

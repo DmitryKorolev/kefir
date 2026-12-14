@@ -435,8 +435,17 @@ impl GraphRetention {
         drop_map(k, failures)?;
         let comparisons = std::mem::take(&mut k.level_eq);
         drop_map(k, comparisons)?;
-        let syntax = std::mem::take(&mut k.syn_ok);
-        drop_lossy(k, syntax)?;
+        // Syntax receipts belong to this attempt, never to the graph.
+        // Keep only the normal lane allowance (see retire_into). Reset
+        // before releasing the charge, so no receipt survives capture,
+        // even if a later operation fails or declines to take the graph.
+        let bytes = index_charge(&k.syn_ok);
+        if k.syn_ok.held() <= 2 * RETAIN {
+            k.syn_ok.reset();
+        } else {
+            k.syn_ok = Lossy::default();
+        }
+        release(k, bytes as u64)?;
         let markers = std::mem::take(&mut k.marker_vals);
         drop_map(k, markers)?;
         // Only positive rule trees travel with the graph.

@@ -1,23 +1,24 @@
 //! Deterministic, non-cryptographic hashing for kefir's own lookup tables.
 //!
 //! Every table that uses this hasher verifies full keys on a hash match, so a
-//! collision costs probes, never a wrong answer. Probes are charged where the
-//! tables charge them, so even adversarial collisions end in a resource stop,
-//! not a verdict. The function is fixed (no per-process seed): equal inputs hash
-//! equally in every run, mode and build, which keeps charges reproducible.
+//! collision costs probes, never a wrong answer. Some tables charge probes. Others
+//! reserve by cardinality and can slow down under collisions. Both variants
+//! have fixed seeds, keeping placement reproducible for each table.
 //!
-//! Integers are absorbed whole with a multiply-rotate step; `finish` applies a
-//! full 64-bit avalanche so the low bits used to index power-of-two tables
-//! depend on every input bit.
+//! Integers are absorbed whole with a multiply-rotate step. FastHasher keeps
+//! the pinned avalanche for tables where placement can affect charges or
+//! hits. Only exact maps with unobservable placement may use folded mixing.
 use std::hash::Hasher;
 
 const SEED: u64 = 0x243f_6a88_85a3_08d3;
 const MULTIPLY: u64 = 0x9e37_79b9_7f4a_7c15;
 
 #[derive(Clone, Copy)]
-pub(crate) struct FastHasher(u64);
+pub(crate) struct WordHasher<const FOLD: bool>(u64);
 
-impl FastHasher {
+pub(crate) type FastHasher = WordHasher<false>;
+
+impl<const FOLD: bool> WordHasher<FOLD> {
     pub(crate) fn new() -> Self {
         Self(SEED)
     }
@@ -27,13 +28,13 @@ impl FastHasher {
     }
 }
 
-impl Default for FastHasher {
+impl<const FOLD: bool> Default for WordHasher<FOLD> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Hasher for FastHasher {
+impl<const FOLD: bool> Hasher for WordHasher<FOLD> {
     fn write(&mut self, bytes: &[u8]) {
         let (chunks, tail) = bytes.as_chunks::<8>();
         for chunk in chunks {
@@ -68,6 +69,12 @@ impl Hasher for FastHasher {
     }
 
     fn finish(&self) -> u64 {
+        if FOLD {
+            // The full product feeds high state bits into low bucket bits
+            // and low state bits into the high table fingerprint.
+            let p = u128::from(self.0) * u128::from(0xd6e8_feb8_6659_fd93u64);
+            return (p >> 64) as u64 ^ p as u64;
+        }
         let mut x = self.0;
         x ^= x >> 33;
         x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);

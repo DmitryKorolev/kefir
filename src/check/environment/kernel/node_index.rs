@@ -92,24 +92,40 @@ impl NodeIndex {
         let size = old.checked_mul(2).ok_or(ResourceError::Counter)?.max(16);
         let bytes = size.checked_mul(8).ok_or(ResourceError::Counter)?;
         charge_bytes(b, reserved, bytes)?;
-        let mut next = if old == 0 {
-            std::mem::take(&mut self.slots)
-        } else {
-            Vec::new()
-        };
-        next.try_reserve_exact(size).map_err(|_| alloc_failed())?;
-        next.resize(size, (0, 0));
-        for &(hash, id) in &self.slots {
-            if id == 0 {
-                continue;
+        // Retain the existing allocation when possible. The old logical
+        // buffer stays charged alongside the new one until migration ends.
+        self.slots
+            .try_reserve_exact(size - old)
+            .map_err(|_| alloc_failed())?;
+        self.slots.resize(size, (0, 0));
+        if old != 0 {
+            // At most 3/4 of the old slots can be occupied. Start just
+            // after a vacancy so old homes precede their rows in this
+            // cyclic order, including for clusters wrapping past zero.
+            let gap = self.slots[..old]
+                .iter()
+                .position(|&(_, id)| id == 0)
+                .ok_or(ResourceError::Invariant)?;
+            for range in [gap + 1..old, 0..gap] {
+                for i in range {
+                    let (hash, id) = self.slots[i];
+                    let mut dst = hash as usize & (size - 1);
+                    if id == 0 || i == dst {
+                        continue;
+                    }
+                    // Project the new probe sequence modulo old. It
+                    // starts at the old home and stops by i: i is vacant
+                    // below, and no earlier row could have reached i+old.
+                    // Thus no unvisited slot moves and no later removal
+                    // can break a lookup path we have already built.
+                    self.slots[i].1 = 0;
+                    while self.slots[dst].1 != 0 {
+                        dst = (dst + 1) & (size - 1);
+                    }
+                    self.slots[dst] = (hash, id);
+                }
             }
-            let mut at = hash as usize & (size - 1);
-            while next[at].1 != 0 {
-                at = (at + 1) & (size - 1);
-            }
-            next[at] = (hash, id);
         }
-        self.slots = next;
         let old_bytes = (old as u64) * 8;
         b.release(old_bytes)?;
         *reserved = reserved

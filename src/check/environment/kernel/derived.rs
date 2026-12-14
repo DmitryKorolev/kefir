@@ -531,6 +531,7 @@ impl Kernel<'_, '_> {
                         self.push(Val::Const { ci, li, spine: sp })?
                     }
                     TNode::Delayed { e, li, env } => self.push(Val::Delayed {
+                        primary: false,
                         e,
                         env: at(env, &out),
                         li,
@@ -1315,11 +1316,13 @@ impl Kernel<'_, '_> {
                     }
                     Self::read_node(rb, TNode::Const { ci, li, items, len })?
                 }
-                Val::Delayed { e, env, li } => match self.read_env(rb, env, depth + 1, splits)? {
-                    None => None,
-                    Some(TRef::Closed(_)) => Some(TRef::Closed(v)),
-                    Some(env) => Self::read_node(rb, TNode::Delayed { e, li, env })?,
-                },
+                Val::Delayed { e, env, li, .. } => {
+                    match self.read_env(rb, env, depth + 1, splits)? {
+                        None => None,
+                        Some(TRef::Closed(_)) => Some(TRef::Closed(v)),
+                        Some(env) => Self::read_node(rb, TNode::Delayed { e, li, env })?,
+                    }
+                }
                 Val::Lam(c) | Val::Pi(c) | Val::LamTy(c) => {
                     let form = match self.vals[v as usize] {
                         Val::Lam(_) => 0,
@@ -1721,11 +1724,12 @@ impl Kernel<'_, '_> {
             spare(&mut todo, 2)?;
             match (self.vals[x as usize], self.vals[y as usize]) {
                 (
-                    Val::Delayed { e, env: v, li },
+                    Val::Delayed { e, env: v, li, .. },
                     Val::Delayed {
                         e: e2,
                         env: v2,
                         li: l2,
+                        ..
                     },
                 ) if e == e2 && li == l2 => {
                     let read = self.read_plan(e)?;

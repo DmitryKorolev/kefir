@@ -279,18 +279,23 @@ impl Exact {
         k[0] as usize & (size - 1)
     }
     #[inline]
-    pub(super) fn get(&self, k: &MemoKey) -> Option<u32> {
-        self.probe(k).0
-    }
-    #[inline]
     pub(super) fn probe(&self, k: &MemoKey) -> (Option<u32>, Option<MemoVacancy>) {
-        if self.size == 0 {
-            return (None, None);
-        }
         let Some(k) = Self::pack(k) else {
             return (None, None);
         };
         let k = Self::encode(k);
+        if self.size == 0 {
+            // No bucket exists yet. The size-zero ticket always takes the
+            // insertion path, even if nested evaluation populated the table.
+            return (
+                None,
+                Some(MemoVacancy {
+                    size: 0,
+                    index: 0,
+                    key: k,
+                }),
+            );
+        }
         let mask = self.size - 1;
         let mut i = Self::home(&k, self.size);
         loop {
@@ -314,46 +319,48 @@ impl Exact {
     /// Reuse the vacant slot from this key's probe in the current attempt.
     /// Entries are never removed or moved without a resize during an attempt.
     /// A filled vacancy or a resize therefore needs the ordinary insertion.
+    /// This is the selected miss from the same evaluation. The encoded
+    /// words, not the bucket, identify the key even after nested inserts.
+    /// Return the displaced ID, or NONE if there was no previous mapping.
+    /// The graph owner revokes any primary recipe on that ID immediately.
+    #[inline]
     pub(super) fn insert_probed(
         &mut self,
-        k: MemoKey,
         v: u32,
         vacancy: Option<MemoVacancy>,
         b: &mut Budget,
         reserved: &mut u64,
-    ) -> R<()> {
-        if let Some(vacancy) = vacancy
-            && vacancy.size == self.size
+    ) -> R<u32> {
+        if v == NONE {
+            return Err(KErr::Resource(ResourceError::Invariant));
+        }
+        let Some(vacancy) = vacancy else {
+            // Only an unencodable miss arrives here without a key.
+            // Hits return or redirect the pending row without inserting.
+            return Ok(NONE);
+        };
+        if vacancy.size == self.size
             && self.used < Self::grow_at(self.size)
             && self.slots[vacancy.index].val == NONE
         {
-            debug_assert_eq!(Some(vacancy.key), Self::pack(&k).map(Self::encode));
-            if v == NONE {
-                return Err(KErr::Resource(ResourceError::Invariant));
-            }
             self.slots[vacancy.index] = MemoSlot {
                 key: vacancy.key,
                 val: v,
             };
             self.used += 1;
-            Ok(())
+            Ok(NONE)
         } else {
-            self.insert(k, v, b, reserved)
+            self.insert_encoded(vacancy.key, v, b, reserved)
         }
     }
-    pub(super) fn insert(
+
+    fn insert_encoded(
         &mut self,
-        k: MemoKey,
+        k: [u32; 4],
         v: u32,
         b: &mut Budget,
         reserved: &mut u64,
-    ) -> R<()> {
-        if v == NONE {
-            return Err(KErr::Resource(ResourceError::Invariant));
-        }
-        let Some(k) = Self::pack(&k).map(Self::encode) else {
-            return Ok(());
-        };
+    ) -> R<u32> {
         if self.size == 0 {
             charge_bytes(b, reserved, LOSSY_START * Self::SLOT)?;
             vacant_slots(&mut self.slots, LOSSY_START)?;
@@ -421,11 +428,10 @@ impl Exact {
             if s.val == NONE {
                 *s = MemoSlot { key: k, val: v };
                 self.used += 1;
-                return Ok(());
+                return Ok(NONE);
             }
             if s.key == k {
-                s.val = v;
-                return Ok(());
+                return Ok(std::mem::replace(&mut s.val, v));
             }
             i = (i + 1) & mask;
         }

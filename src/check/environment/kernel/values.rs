@@ -141,39 +141,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
         env: u32,
         range: u32,
     ) -> (u32, u32, u32) {
-        if range <= 2 || node.has_free() {
-            return self.ekey(env, range);
-        }
-        let Some(bits) = node.binding_mask() else {
-            return (3, env, 0);
-        };
-        if bits.count_ones() <= 2 {
-            return self
-                .sparse_read_key(env, u64::from(bits))
-                .unwrap_or((3, env, 0));
-        }
-        // Every source read is at or above skip. Equal suffix IDs give the
-        // same values at those positions. Mark the key to distinguish the
-        // suffix from an untrimmed or representative environment ID.
-        let skip = bits.trailing_zeros();
-        // An interior hole needs the existing position-sensitive key: two
-        // environments can differ there while agreeing on every source read.
-        if skip == 0 || bits.count_ones() + skip != range {
-            return (3, env, 0);
-        }
-        let mut suffix = env;
-        for _ in 0..skip {
-            if suffix == 0 {
-                return (3, env, 0);
-            }
-            suffix = self.envs[suffix as usize].parent;
-        }
-        (3, suffix, skip)
+        // Closure keys never have a packed triple namespace.
+        let (_, tag, a, b) = self.read_fields(node, env, range, u32::MAX);
+        (tag, a, b)
     }
 
-    /// The source fixes the read positions. A triple uses the reserved
-    /// packed-source namespace; the universe instance occupies eight bits
-    /// and the third graph-local value occupies the other twenty-four.
     #[inline]
     pub(super) fn source_memo_key(
         &self,
@@ -183,31 +155,97 @@ impl<'e, 'w> Kernel<'e, 'w> {
         range: u32,
         li: u32,
     ) -> MemoKey {
-        if range >= 3
-            && li < 256
-            && !node.has_free()
-            && let Some(mut bits) = node.binding_mask()
-            && bits.count_ones() == 3
-        {
-            let mut walk = env;
-            let mut values = [0; 3];
-            let mut count = 0;
-            while bits != 0 && walk != 0 {
-                let entry = self.envs[walk as usize];
-                if bits & 1 != 0 {
-                    values[count] = entry.val;
-                    count += 1;
+        let (instance, tag, first, second) = self.read_fields(node, env, range, li);
+        (e.slot(), instance, tag, first, second)
+    }
+
+    // Source identity fixes both read positions and their order. Read the
+    // shape once for ordinary evaluation, delayed arguments and closures.
+    #[inline]
+    fn read_fields(
+        &self,
+        node: Expression<'_>,
+        env: u32,
+        range: u32,
+        li: u32,
+    ) -> (u32, u32, u32, u32) {
+        // Both callers pass loose_range() of this very node. In the
+        // mask case the last position therefore exists at range - 1.
+        debug_assert_eq!(range, node.loose_range());
+        if range <= 2 {
+            let (tag, a, b) = self.ekey(env, range);
+            return (li, tag, a, b);
+        }
+        let raw = (li, 3, env, 0);
+        let Some(bits) = node.binding_mask() else {
+            return raw;
+        };
+        if node.has_free() {
+            return raw;
+        }
+        let n = bits.count_ones();
+        let skip = bits.trailing_zeros();
+        if n <= 2 || (n == 3 && li < 256) {
+            // Only the last position needs a length check because
+            // parent(0) = 0 in every live graph.
+            let first = self.skip_bindings(env, skip);
+            if n == 1 {
+                if first == 0 {
+                    return raw;
                 }
-                bits >>= 1;
-                walk = entry.parent;
+                return (li, 1, self.envs[first as usize].val, 0);
             }
-            if count == 3 && values[2] < (1 << 24) {
-                return (e.slot(), (li << 24) | values[2], 4, values[0], values[1]);
+            let second_pos = (bits & (bits - 1)).trailing_zeros();
+            let second = self.skip_bindings(first, second_pos - skip);
+            if n == 2 {
+                if second == 0 {
+                    return raw;
+                }
+                return (
+                    li,
+                    2,
+                    self.envs[first as usize].val,
+                    self.envs[second as usize].val,
+                );
+            }
+            // BoundReads::range places the highest set bit at range - 1.
+            // This mask has three bits, so second_pos is strictly below it.
+            let third = self.skip_bindings(second, range - 1 - second_pos);
+            // The triple namespace packs an eight-bit universe instance
+            // with the third value. Otherwise retain the suffix fallback.
+            if third != 0 && self.envs[third as usize].val < (1 << 24) {
+                return (
+                    (li << 24) | self.envs[third as usize].val,
+                    4,
+                    self.envs[first as usize].val,
+                    self.envs[second as usize].val,
+                );
             }
         }
-        let (tag, first, second) = self.source_eval_key(node, env, range);
-        (e.slot(), li, tag, first, second)
+        // An interior hole needs the existing position-sensitive key.
+        if skip == 0 || n + skip != range {
+            return raw;
+        }
+        let mut suffix = env;
+        for _ in 0..skip {
+            if suffix == 0 {
+                return raw;
+            }
+            suffix = self.envs[suffix as usize].parent;
+        }
+        (li, 3, suffix, skip)
     }
+
+    // Kernel initialization installs a self-parented sentinel at row
+    // zero. Its value is never used to form a binding key.
+    #[inline]
+    fn skip_bindings(&self, mut env: u32, count: u32) -> u32 {
+        for _ in 0..count {
+            env = self.envs[env as usize].parent;
+        }
+        env
+    }
+
     // Exact values at source-fixed positions; at most two fit the current key.
     pub(super) fn sparse_read_key(&self, mut env: u32, mut mask: u64) -> Option<(u32, u32, u32)> {
         if mask == u64::MAX || mask.count_ones() > 2 {

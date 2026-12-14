@@ -266,7 +266,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let v = match self.vals[t as usize] {
                 Val::Sort(_) | Val::Nat(_) | Val::Str(_) => return Ok(t),
                 Val::Ind(v) => return self.rename_value(v, rn, old, new, len),
-                Val::Delayed { e, env, li } => {
+                Val::Delayed { e, env, li, .. } => {
                     let m = self.source_support(e)?;
                     let env = self.rename_env(env, m, rn, old, new, len)?;
                     return self.thunk(e, env, li);

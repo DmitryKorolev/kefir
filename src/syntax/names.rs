@@ -5,7 +5,6 @@ use crate::resource::{Budget, ResourceError, STRUCTURE_DEPTH};
 use crate::syntax::levels::{LevelNames, NameId, NameSummary, OrderedLevelNames};
 use std::cmp::Ordering;
 use std::hash::Hasher;
-#[cfg(target_pointer_width = "64")]
 use std::mem::size_of;
 
 #[cfg(feature = "introspection")]
@@ -42,23 +41,34 @@ impl From<ResourceError> for NameError {
 
 #[derive(Clone, Copy, Default)]
 struct Name {
-    tag: u32, // 0 anonymous, 1 number, 2 string; this is also component order.
+    // The root is zero. append validates depth before shifting and only
+    // produces tags 1 (number) or 2 (string), in component ordering.
+    depth_tag: u32,
     prefix: u32,
     canonical: u32,
     offset: u32,
     len: u32,
-    depth: u32,
 }
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Name>() == 24);
+const _: () = assert!(STRUCTURE_DEPTH <= u32::MAX >> 2);
+impl Name {
+    fn tag(self) -> u32 {
+        self.depth_tag & 3
+    }
+    fn depth(self) -> u32 {
+        self.depth_tag >> 2
+    }
+}
+const _: () = assert!(size_of::<Name>() == 20);
 
 #[derive(Clone, Copy, Default)]
+// The hash can be four-byte aligned. Always copy it by value, including
+// when comparing or moving entries in a wrapped probe cluster.
+#[repr(C, packed(4))]
 struct Entry {
     hash: u64,
     name: u32,
 }
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Entry>() == 16);
+const _: () = assert!(size_of::<Entry>() == 12);
 
 /// Raw nodes remain distinct; the canonical table references the first raw
 /// representative of each exact structured name. That representative's slot is
@@ -83,7 +93,7 @@ impl Names {
         id: NameId,
     ) -> Result<Option<(NameId, DiagnosticComponent<'_>)>, ResourceError> {
         let name = self.get(id)?;
-        Ok(match name.tag {
+        Ok(match name.tag() {
             0 if id == NameId::ANONYMOUS => None,
             1 => Some((
                 NameId(name.prefix),
@@ -107,7 +117,7 @@ impl Names {
     ) -> Result<Option<NameId>, ResourceError> {
         b.observe(crate::resource::Event::TableLookups, 1);
         let n = self.get(id)?;
-        Ok((n.tag != 0).then_some(NameId(n.prefix)))
+        Ok((n.tag() != 0).then_some(NameId(n.prefix)))
     }
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
@@ -168,8 +178,8 @@ impl Names {
                 // descendant of this first representative. Its prefix survives.
                 let prefix = self.get(NameId(n.prefix))?.canonical;
                 b.charge_work(n.len as u64 + 1)?;
-                let hash = Self::hash(prefix, n.tag, self.payload(n));
-                let slot = self.position(hash, prefix, n.tag, self.payload(n), b)?;
+                let hash = Self::hash(prefix, n.tag(), self.payload(n));
+                let slot = self.position(hash, prefix, n.tag(), self.payload(n), b)?;
                 if self.entries[slot].name as usize != id || self.unique == 0 {
                     return Err(ResourceError::Invariant);
                 }
@@ -226,9 +236,9 @@ impl Names {
     ) -> Result<Option<NameId>, ResourceError> {
         b.observe(crate::resource::Event::TableLookups, 1);
         let n = self.get(id)?;
-        let compare = n.tag == 2 && n.len as usize == suffix.len();
+        let compare = n.tag() == 2 && n.len as usize == suffix.len();
         b.charge_work(1 + if compare { u64::from(n.len) } else { 0 })?;
-        match n.tag {
+        match n.tag() {
             0..=2 => {
                 Ok((compare && self.payload(n) == suffix.as_bytes()).then_some(NameId(n.prefix)))
             }
@@ -246,7 +256,7 @@ impl Names {
         b.observe(crate::resource::Event::TableLookups, 1);
         let n = self.get(id)?;
         b.charge_work(n.len as u64 + 1)?;
-        Ok(match n.tag {
+        Ok(match n.tag() {
             0 => None,
             1 => Some((NameId(n.prefix), Component::Number(self.payload(n)))),
             2 => Some((
@@ -322,7 +332,7 @@ impl Names {
             if entry.hash == hash {
                 let n = self.get(NameId(entry.name))?;
                 let p = self.get(NameId(n.prefix))?;
-                if p.canonical == prefix && n.tag == tag && n.len as usize == bytes.len() {
+                if p.canonical == prefix && n.tag() == tag && n.len as usize == bytes.len() {
                     b.charge_work(bytes.len() as u64 + 1)?;
                     if self.payload(n) == bytes {
                         return Ok(slot);
@@ -399,7 +409,7 @@ impl Names {
             return Err(NameError::InvalidNumber);
         }
         let p = self.get(prefix)?;
-        let depth = p.depth.checked_add(1).ok_or(ResourceError::Counter)?;
+        let depth = p.depth().checked_add(1).ok_or(ResourceError::Counter)?;
         if crate::resource::traced!("names.limit", (depth, STRUCTURE_DEPTH), {
             depth > STRUCTURE_DEPTH
         }) {
@@ -442,12 +452,11 @@ impl Names {
         let offset = self.bytes.len() as u32;
         self.bytes.extend_from_slice(bytes);
         self.nodes.push(Name {
-            tag,
+            depth_tag: (depth << 2) | tag,
             prefix: prefix.0,
             canonical,
             offset,
             len,
-            depth,
         });
         // All failure points precede simultaneous raw/canonical publication.
         if existing.is_none() {
@@ -483,11 +492,11 @@ impl Names {
             for (a, c) in left.iter().rev().zip(right.iter().rev()) {
                 b.charge_work(1)?;
                 let (x, y) = (self.get(*a)?, self.get(*c)?);
-                let tag = x.tag.cmp(&y.tag);
+                let tag = x.tag().cmp(&y.tag());
                 if tag != Ordering::Equal {
                     return Ok(tag);
                 }
-                if x.tag == 1 && x.len != y.len {
+                if x.tag() == 1 && x.len != y.len {
                     return Ok(x.len.cmp(&y.len));
                 }
                 b.charge_work(u64::from(x.len.min(y.len)) + 1)?;
@@ -536,7 +545,7 @@ impl LevelNames for Names {
         let n = self.get(id)?;
         Ok(NameSummary {
             canonical: n.canonical,
-            depth: n.depth,
+            depth: n.depth(),
         })
     }
 }
@@ -564,8 +573,11 @@ fn release<T: Copy + crate::resource::charged::Charged>(
     b.release(bytes as u64)
 }
 
-// Charged sizes (64-bit layout) of this module's stored types.
-crate::resource::charged::charged! {
-    Name => 24,
-    Entry => 16,
+// Fixes logical slot sizes across layouts. Growth, rollback
+// and release all use this same ledger. Physical sizes are pinned above.
+impl crate::resource::charged::Charged for Name {
+    const BYTES: usize = 24;
+}
+impl crate::resource::charged::Charged for Entry {
+    const BYTES: usize = 16;
 }

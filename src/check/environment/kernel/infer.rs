@@ -477,11 +477,35 @@ impl<'e, 'w> Kernel<'e, 'w> {
                                 }
                             }
                         };
-                        if check {
+                        let supplied = if check {
                             let dom = self.eval(pi.dom, pi.env, pi.li)?;
-                            self.check_expr(a, dom, env)?;
+                            self.check_operand(a, dom, env, li == 0)?
+                        } else {
+                            None
+                        };
+                        // All required domain checks precede either shortcut.
+                        // In infer-only mode the caller already owns a typed
+                        // substitution. No judgment is made from an unused value.
+                        if i == 0 {
+                            let body = self.exprs.get(pi.body, self.b)?;
+                            if body.loose_range() == 0 {
+                                // No term binding is read. Preserve the universe
+                                // instance and the current checked free context.
+                                return self.eval(pi.body, 0, pi.li);
+                            }
+                            if let Some(j) = body.bound_index()
+                                && j > 0
+                            {
+                                // Lookup j after extending by av is lookup j-1
+                                // before it. As in eval_node, force the result.
+                                let value = self.env_at(pi.env, j - 1)?.val;
+                                return self.force(value);
+                            }
                         }
-                        let av = self.thunk(a, env, li)?;
+                        let av = match supplied {
+                            Some(value) => value,
+                            None => self.thunk(a, env, li)?,
+                        };
                         let bound = self.env_push(pi.env, av, NONE)?;
                         if i != 0
                             && let ExprKind::Pi(_, dom, body, _) = self
@@ -761,13 +785,37 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.scratch_finish(res, [params])
     }
     pub(super) fn check_expr(&mut self, e: ExprId, ty: u32, env: u32) -> R<()> {
+        self.check_operand(e, ty, env, false).map(|_| ())
+    }
+
+    // Both successful results certify this check only. Some
+    // additionally returns the unforced argument ID for immediate use in
+    // this telescope, only at the identity argument universe instance.
+    // Only checking under lexical binders and checked lets enables supply.
+    // A type on an arbitrary evaluator substitution confers no such authority.
+    fn check_operand(&mut self, e: ExprId, ty: u32, env: u32, supply: bool) -> R<Option<u32>> {
         self.enter()?;
-        let r = self.check_inner(e, ty, env);
+        let r = (|| {
+            let node = self.exprs.get(e, self.b)?;
+            if supply && let Some(i) = node.bound_index() {
+                let binding = self.env_at(env, i)?;
+                // The same immutable entry supplies infer_inner's Bound
+                // premise and thunk's value. Evaluation-only entries with
+                // no type still need the ordinary inference route.
+                if binding.ty != NONE {
+                    if !self.defeq(binding.ty, ty)? {
+                        return no();
+                    }
+                    return Ok(Some(binding.val));
+                }
+            }
+            self.check_inner(e, ty, env, node)?;
+            Ok(None)
+        })();
         self.leave();
         r
     }
-    fn check_inner(&mut self, e: ExprId, ty: u32, env: u32) -> R<()> {
-        let node = self.exprs.get(e, self.b)?;
+    fn check_inner(&mut self, e: ExprId, ty: u32, env: u32, node: Expression<'w>) -> R<()> {
         let kind = node.kind(self.exprs, self.levels, self.b)?;
         match kind {
             ExprKind::Lambda(_, d, body, _) => {

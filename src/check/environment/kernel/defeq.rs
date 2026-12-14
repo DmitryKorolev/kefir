@@ -42,11 +42,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 e: e1,
                 env: v1,
                 li: l1,
+                ..
             },
             Val::Delayed {
                 e: e2,
                 env: v2,
                 li: l2,
+                ..
             },
         ) = (self.vals[a as usize], self.vals[c as usize])
             && e1 == e2
@@ -75,11 +77,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 e: e1,
                 env: v1,
                 li: l1,
+                ..
             },
             Val::Delayed {
                 e: e2,
                 env: v2,
                 li: l2,
+                ..
             },
         ) = (self.vals[a as usize], self.vals[c as usize])
             && e1 != e2

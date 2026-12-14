@@ -366,6 +366,12 @@ impl Expression<'_> {
     pub(crate) fn bound_index(self) -> Option<u32> {
         (self.tag() == 0).then_some(self.stored.fields[0])
     }
+    /// Same inline tag as raw_kind. Only a completed evaluation
+    /// of this very row can stand in for level resolution.
+    #[inline(always)]
+    pub(crate) fn is_sort(self) -> bool {
+        self.tag() == 2
+    }
     /// The same immutable row selects the Constant arm of raw_kind.
     #[inline(always)]
     pub(crate) fn is_constant(self) -> bool {

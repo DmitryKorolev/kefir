@@ -69,7 +69,10 @@ use natural::*;
 use scratch::Scratch;
 use table::*;
 
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+// Exact keys only. Membership and length may affect a check, placement
+// and iteration order may not. map_put charges admissions by cardinality.
+// Keep the ordinary FastHasher for any placement-sensitive table.
+type Map<K, V> = HashMap<K, V, BuildHasherDefault<crate::syntax::hash::WordHasher<true>>>;
 type ValueKey = (u32, u32, u32, u32, u32);
 
 /// A bounded, lossy direct-mapped cache. Every use is an optimisation: a
@@ -395,6 +398,10 @@ struct TypePages {
 enum Val {
     /// Unforced thunk.
     Delayed {
+        // Set only on an application still mapped to this exact value ID
+        // by its primary graph-local memo key. Never a physical bucket.
+        // Whole-graph transfer keeps the mapping. Replacement revokes it.
+        primary: bool,
         e: ExprId,
         env: u32,
         li: u32,

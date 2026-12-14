@@ -1,13 +1,13 @@
-//! Charged sizes: every build charges a stored value by its 64-bit layout.
+//! Charged sizes: every build uses the same logical slot sizes.
 //!
 //! Budgets are semantics, so a 32-bit build must charge what a 64-bit
-//! build charges, although its pointer-sized fields are smaller. Each charged type
-//! declares its 64-bit size once here; on 64-bit targets a compile-time assertion
-//! checks the declaration against `size_of`, so it cannot drift from the native layout.
+//! build charges, although its pointer-sized fields are smaller. By default
+//! `charged!` checks the physical 64-bit size. The two compact name stores
+//! assert their smaller physical layouts separately and retain logical charges.
 
 /// A type whose values are charged to a budget.
 pub(crate) trait Charged {
-    /// Size of one value under the 64-bit layout.
+    /// Logical size of one value in the resource profile.
     const BYTES: usize;
 }
 

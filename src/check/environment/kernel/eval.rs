@@ -9,14 +9,53 @@ impl<'e, 'w> Kernel<'e, 'w> {
         loop {
             match self.vals[v as usize] {
                 Val::Ind(t) => v = t,
-                Val::Delayed { e, env, li } => {
-                    let r = self.eval(e, env, li)?;
+                Val::Delayed {
+                    e,
+                    env,
+                    li,
+                    primary,
+                } => {
+                    let r = self.resume_primary(e, env, li, primary)?;
                     self.vals[v as usize] = Val::Ind(r);
                     v = r;
                 }
                 _ => return Ok(v),
             }
         }
+    }
+    // The marked row is still the primary lookup result. Binding IDs
+    // and source flags are immutable in the owning graph. A pending hit
+    // earns no completed-hit credit. Preserve get, operand observation,
+    // frame admission and the full application, redirecting only on success.
+    #[inline(never)]
+    fn resume_primary(&mut self, e: ExprId, env: u32, li: u32, primary: bool) -> R<u32> {
+        if !primary {
+            return self.eval(e, env, li);
+        }
+        let node = self.exprs.get(e, self.b)?;
+        let (f, a) = node
+            .application_operands(self.b)
+            .ok_or(ResourceError::Invariant)?;
+        self.enter()?;
+        let r = self.small_application(f, a, env, li);
+        self.leave();
+        r
+    }
+    // An enclosing miss can finish after a nested evaluation created a
+    // pending row for the very same key. That row must now consult the
+    // replacement, including any completed-hit accounting. All production
+    // insertions that may have nested work finish through this method.
+    #[inline]
+    pub(super) fn publish_evaluation(&mut self, value: u32, vacancy: Option<MemoVacancy>) -> R<()> {
+        let old = self
+            .memo
+            .insert_probed(value, vacancy, self.b, &mut self.reserved)?;
+        if old != NONE
+            && let Val::Delayed { primary, .. } = &mut self.vals[old as usize]
+        {
+            *primary = false;
+        }
+        Ok(())
     }
     /// PARAM covers every level in every descendant, including constant
     /// arguments and binder domains. If it is clear, substituting the
@@ -52,10 +91,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// Same source/node identity as the caller. No fresh get or cache scope.
     #[inline(never)]
     fn thunk_general(&mut self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> R<u32> {
-        // Variables and cheap forms first: they never need a thunk, and the
-        // memo is consulted (once) only for delayed computations.
-        if node.is_constant() {
-            return self.eval_constant(e, li, node);
+        // Return an existing value directly for constants and sorts.
+        // Other forms still use their ordinary delay or evaluation rule.
+        if node.is_constant() || node.is_sort() {
+            return self.eval_atom(e, li, node);
         }
         if node.is_application() {
             // Delaying an application does not use its operands. Keep the
@@ -82,36 +121,71 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if let Some(v) = cached {
             return Ok(v);
         }
+        let mut direct = vacancy.is_some();
         // Only eligible ranges can produce a second key. The selected key
         // owns the recipe without a raw-environment alias.
-        let mut mkey = exact;
         if kt == 3 && k2 == 0 && (3..=MAX_EVAL_READ_RANGE).contains(&loose) {
             let refined = self.evaluation_read_key(e, env, loose, node.has_free(), (kt, k1, k2))?;
             if refined != (kt, k1, k2) {
-                mkey = (e.slot(), li, refined.0, refined.1, refined.2);
+                let mkey = (e.slot(), li, refined.0, refined.1, refined.2);
                 let (cached, slot) = self.memo.probe(&mkey);
                 if let Some(v) = cached {
                     return Ok(v);
                 }
                 vacancy = slot;
+                direct = false;
             }
         }
         let env = if loose == 0 { 0 } else { env };
         // Delayed values have no structural interner key.
-        let v = self.push_fresh(Val::Delayed { e, env, li }, None)?;
-        self.memo
-            .insert_probed(mkey, v, vacancy, self.b, &mut self.reserved)?;
+        // A refined lookup may charge work. A context-dependent instance
+        // may normalize differently. Both need the original evaluator.
+        // The new ID cannot escape until the insertion below succeeds.
+        let primary =
+            direct && node.is_application() && (li == 0 || node.has_param() || node.has_free());
+        let v = self.push_fresh(
+            Val::Delayed {
+                e,
+                env,
+                li,
+                primary,
+            },
+            None,
+        )?;
+        self.publish_evaluation(v, vacancy)?;
         Ok(v)
     }
+    #[inline(never)]
     pub(super) fn eval(&mut self, e: ExprId, env: u32, li: u32) -> R<u32> {
         let node = self.exprs.get(e, self.b)?;
+        if let Some((f, a)) = node.application_operands(self.b) {
+            return self.eval_memoized(
+                e,
+                env,
+                self.evaluation_instance(node, li),
+                node,
+                |k, env, li| k.small_application(f, a, env, li),
+            );
+        }
         self.eval_node(e, env, li, node)
     }
     #[inline(always)]
     fn eval_node(&mut self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> R<u32> {
-        if node.is_constant() {
-            return self.eval_constant(e, li, node);
+        if node.is_constant() || node.is_sort() {
+            return self.eval_atom(e, li, node);
         }
+        if let Some(index) = node.bound_index() {
+            // Same inline operand and observation as kind(). Unlike a
+            // bound argument in thunk(), evaluating the head forces it.
+            self.b.observe(crate::resource::Event::TableLookups, 1);
+            let v = self.env_at(env, index)?.val;
+            return self.force(v);
+        }
+        self.eval_general(e, env, li, node)
+    }
+
+    #[inline(never)]
+    fn eval_general(&mut self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> R<u32> {
         let kind = node.kind(self.exprs, self.levels, self.b)?;
         self.eval_decoded(e, env, li, node, kind)
     }
@@ -126,28 +200,46 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
 
     // Same graph, source slot and evaluation instance as eval_decoded.
-    // A Constant has no term bindings and never owns a delayed row.
-    // Only a successful kind() and eval_inner can install its empty-spine
-    // neutral. Neither the row's level-list span nor that value can mutate.
-    #[inline]
-    fn eval_constant(&mut self, e: ExprId, li: u32, node: Expression<'w>) -> R<u32> {
+    // Sorts and constants have no term bindings and never own a delayed
+    // row. Only a successful kind() and eval_inner can publish this
+    // source/instance. Resolved levels and their owners cannot change
+    // while this graph remains live.
+    #[inline(always)]
+    fn eval_atom(&mut self, e: ExprId, li: u32, node: Expression<'w>) -> R<u32> {
         let li = self.evaluation_instance(node, li);
         let key = (e.slot(), li, 0, 0, 0);
         debug_assert_eq!(node.loose_range(), 0);
         let (cached, vacancy) = self.memo.probe(&key);
         if let Some(v) = cached {
-            self.b.observe(crate::resource::Event::TableLookups, 1);
-            debug_assert!(matches!(self.vals[v as usize], Val::Const { spine: 0, .. }));
+            // kind() always observes one read, plus resolve_slot for a Sort.
+            self.b.observe(
+                crate::resource::Event::TableLookups,
+                1 + u64::from(node.is_sort()),
+            );
+            debug_assert!(matches!(
+                (node.is_sort(), self.vals[v as usize]),
+                (true, Val::Sort(_)) | (false, Val::Const { spine: 0, .. })
+            ));
             self.record_completed_hit(v);
             return Ok(v);
         }
+        self.eval_atom_miss(e, li, node, vacancy)
+    }
+
+    #[inline(never)]
+    fn eval_atom_miss(
+        &mut self,
+        e: ExprId,
+        li: u32,
+        node: Expression<'w>,
+        vacancy: Option<MemoVacancy>,
+    ) -> R<u32> {
         let kind = node.kind(self.exprs, self.levels, self.b)?;
         self.enter()?;
         let result = self.eval_inner(e, 0, li, kind);
         self.leave();
         let v = result?;
-        self.memo
-            .insert_probed(key, v, vacancy, self.b, &mut self.reserved)?;
+        self.publish_evaluation(v, vacancy)?;
         Ok(v)
     }
     /// The decoded view borrows only the immutable expression store. It is
@@ -191,16 +283,33 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             _ => {}
         }
+        self.eval_memoized(e, env, li, node, |k, env, li| {
+            k.eval_inner(e, env, li, kind)
+        })
+    }
+
+    // Applications have no fallible side data. Both entries use the
+    // same source slot, expression view and normalized instance. A hit
+    // skips the continuation unless it owns a pending computation.
+    #[inline(always)]
+    fn eval_memoized(
+        &mut self,
+        e: ExprId,
+        env: u32,
+        li: u32,
+        node: Expression<'w>,
+        evaluate: impl FnOnce(&mut Self, u32, u32) -> R<u32>,
+    ) -> R<u32> {
+        let loose = node.loose_range();
         let exact = self.source_memo_key(e, node, env, loose, li);
         let (_, _, kt, k1, k2) = exact;
-        let mut mkey = exact;
-        let mut cached = self.memo.get(&exact);
+        let (mut cached, mut vacancy) = self.memo.probe(&exact);
         if cached.is_none() && kt == 3 && k2 == 0 && (3..=MAX_EVAL_READ_RANGE).contains(&loose) {
             let (kt, k1, k2) =
                 self.evaluation_read_key(e, env, loose, node.has_free(), (kt, k1, k2))?;
-            mkey = (e.slot(), li, kt, k1, k2);
+            let mkey = (e.slot(), li, kt, k1, k2);
             if mkey != exact {
-                cached = self.memo.get(&mkey);
+                (cached, vacancy) = self.memo.probe(&mkey);
             }
         }
         let env = if loose == 0 { 0 } else { env };
@@ -217,7 +326,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
         }
         self.enter()?;
-        let r = self.eval_inner(e, env, li, kind);
+        let r = evaluate(self, env, li);
         self.leave();
         let r = r?;
         if pending != NONE {
@@ -225,7 +334,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             // its value: no second write is needed.
             self.vals[pending as usize] = Val::Ind(r);
         } else {
-            self.memo.insert(mkey, r, self.b, &mut self.reserved)?;
+            self.publish_evaluation(r, vacancy)?;
         }
         Ok(r)
     }
@@ -609,6 +718,29 @@ impl<'e, 'w> Kernel<'e, 'w> {
             // Preserve the full projection-free-spine check. Admit its known
             // passes even when source normalization and scratch capacity are warm.
             self.steps_by(u64::from(self.cells[spine as usize].len) + 1)?;
+            let len = self.cells[spine as usize].len;
+            // A warm top buffer would be popped, cleared, admitted without
+            // growth and returned to the same available pool slot. Its prior
+            // contents never survive reuse. All cold/error paths stay intact.
+            if self.scratch.last().is_some_and(|b| b.slots >= len as usize)
+                && let Some(at) = ind.nparams.checked_add(idx)
+            {
+                let mut cursor = spine;
+                let mut field = None;
+                // Each parent has length one less. Validate every tag, even
+                // before and after the selected argument, before returning.
+                while cursor != 0 {
+                    let cell = self.cells[cursor as usize];
+                    if cell.tag() != 0 {
+                        return no();
+                    }
+                    if cell.len - 1 == at {
+                        field = Some(cell.item);
+                    }
+                    cursor = cell.prev();
+                }
+                return field.map_or_else(no, Ok);
+            }
             let args = self.spine_args(spine)?;
             let field = args.get((ind.nparams + idx) as usize).copied();
             self.recycle(args)?;
@@ -749,17 +881,54 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let body = self.const_body(ci, li)?;
         self.replay(body, spine)
     }
-    fn replay(&mut self, acc: u32, spine: u32) -> R<u32> {
-        self.replay_from(acc, spine, 0)
+    pub(super) fn replay(&mut self, acc: u32, spine: u32) -> R<u32> {
+        // Keep the identical scratch owner, admission and cleanup across
+        // nested application. Accumulate raw value IDs only for a pure
+        // argument spine. No forcing or mutation happens during this walk.
+        let mut items = self.scratch.pop().unwrap_or_default();
+        items.clear();
+        if let Err(error) = self.scratch_room(&mut items, self.cells[spine as usize].len as usize) {
+            return self.scratch_finish(Err(error), [items]);
+        }
+        let mut cursor = spine;
+        while cursor != 0 {
+            let cell = self.cells[cursor as usize];
+            if cell.tag() != 0 {
+                // The suffix already contains raw arguments. The remaining
+                // prefix has exactly cell.len cells and ends in this projection.
+                // After reversal no argument run crosses the boundary.
+                let prefix = cell.len as usize;
+                while cursor != 0 {
+                    items.push(cursor);
+                    cursor = self.cells[cursor as usize].prev();
+                }
+                items.reverse();
+                return self.replay_mixed(acc, prefix, items);
+            }
+            items.push(cell.item);
+            cursor = cell.prev();
+        }
+        items.reverse();
+        let result = if items.is_empty() {
+            Ok(acc)
+        } else {
+            self.apply_many(acc, &items)
+        };
+        items.clear();
+        self.scratch_finish(result, [items])
     }
     /// Replay the cells strictly after `base` (up to the tip) onto `acc`.
-    pub(super) fn replay_from(&mut self, mut acc: u32, spine: u32, base: u32) -> R<u32> {
-        let mut items = self.spine_items_from(spine, base)?;
+    pub(super) fn replay_from(&mut self, acc: u32, spine: u32, base: u32) -> R<u32> {
+        let items = self.spine_items_from(spine, base)?;
+        self.replay_mixed(acc, items.len(), items)
+    }
+
+    fn replay_mixed(&mut self, mut acc: u32, prefix: usize, mut items: Scratch) -> R<u32> {
         let result = (|| {
             let mut start = 0;
-            for at in 0..items.len() {
-                // Invariant: unvisited entries are cell IDs; the completed
-                // range start..at holds the original raw argument value IDs.
+            for at in 0..prefix {
+                // Only at..prefix holds unvisited cell IDs. Both start..at
+                // and prefix.. contain raw argument values in source order.
                 // Nested application owns no borrow of the scratch pool.
                 let c = self.cells[items[at] as usize];
                 if c.tag() == 0 {

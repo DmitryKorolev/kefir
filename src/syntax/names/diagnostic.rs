@@ -140,16 +140,16 @@ fn component<'a>(
     if !d.charge_work(u64::from(n.len) + 1) {
         return None;
     }
-    if n.tag == 0 {
+    if n.tag() == 0 {
         return (id == NameId::ANONYMOUS).then_some(None);
     }
-    if !matches!(n.tag, 1 | 2) || n.prefix >= id.0 {
+    if !matches!(n.tag(), 1 | 2) || n.prefix >= id.0 {
         return None;
     }
     let bytes = names
         .bytes
         .get(n.offset as usize..(n.offset as usize).checked_add(n.len as usize)?)?;
-    Some(Some((NameId(n.prefix), n.tag, bytes)))
+    Some(Some((NameId(n.prefix), n.tag(), bytes)))
 }
 
 fn escaped_len(bytes: &[u8]) -> Option<usize> {
