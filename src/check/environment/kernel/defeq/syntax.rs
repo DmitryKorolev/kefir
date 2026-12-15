@@ -226,7 +226,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
         }
         let key = (e1.slot(), v1, l1, e2.slot(), v2, l2);
-        if self.syn_ok.contains(&key) {
+        // Recursion can grow the table. Retain only the full hash of this
+        // exact ordered key and remask at insertion using the current size.
+        let hash = Lossy::<(u32, u32, u32, u32, u32, u32), ()>::key_hash(&key);
+        if self.syn_ok.get_hashed(&key, hash).is_some() {
             return Ok(true);
         }
         let (n1, n2) = (self.exprs.get(e1, self.b)?, self.exprs.get(e2, self.b)?);
@@ -306,7 +309,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
             _ => false,
         };
         if r {
-            self.syn_ok.insert(key, (), self.b, &mut self.reserved)?;
+            self.syn_ok
+                .insert_hashed(key, (), hash, self.b, &mut self.reserved)?;
         }
         Ok(r)
     }

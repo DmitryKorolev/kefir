@@ -134,10 +134,19 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         } else {
                             c = exposed;
                         }
-                    } else if x < y {
-                        c = self.unfold_value(c)?;
-                    } else if y < x {
-                        a = self.unfold_value(a)?;
+                    } else if x != y {
+                        let mut left = x > y;
+                        if x.0 == 1 && y.0 == 1 {
+                            let (first, other) = if left { (a, c) } else { (c, a) };
+                            if self.prefer_unary_wrapper(first, other)? {
+                                left = !left;
+                            }
+                        }
+                        if left {
+                            a = self.unfold_value(a)?;
+                        } else {
+                            c = self.unfold_value(c)?;
+                        }
                     } else {
                         a = self.unfold_value(a)?;
                         c = self.unfold_value(c)?;
@@ -152,6 +161,102 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
         }
     }
+    // Both regular heads already have current constant views
+    // from delta_of. Syntax only predicts cost. Even a perfect match
+    // selects one ordinary delta step and proves nothing about its result.
+    #[inline(never)]
+    pub(in super::super) fn prefer_unary_wrapper(&mut self, first: u32, other: u32) -> R<bool> {
+        let (
+            Val::Const {
+                ci: head,
+                spine: args,
+                ..
+            },
+            Val::Const {
+                ci: wrapper,
+                spine: arg,
+                ..
+            },
+        ) = (self.vals[first as usize], self.vals[other as usize])
+        else {
+            return Ok(false);
+        };
+        if self.cells[arg as usize].len != 1
+            || self.cells[arg as usize].tag() != 0
+            || self.cells[args as usize].len < 2
+            || self.meta[first as usize].delta != NONE
+        {
+            return Ok(false);
+        }
+        let Some(body) = self.const_view(wrapper)?.value else {
+            return Ok(false);
+        };
+        let ExprKind::Lambda(_, _, body, _) =
+            self.exprs
+                .get(body, self.b)?
+                .kind(self.exprs, self.levels, self.b)?
+        else {
+            return Ok(false);
+        };
+        let result = self.exprs.get(body, self.b)?;
+        let binder = if let ExprKind::Projection(_, _, v) =
+            result.kind(self.exprs, self.levels, self.b)?
+        {
+            v
+        } else {
+            let Some((f, inner)) = result.application_operands(self.b) else {
+                return Ok(false);
+            };
+            let Some((g, v)) = self.exprs.get(inner, self.b)?.application_operands(self.b) else {
+                return Ok(false);
+            };
+            if !self.exprs.get(f, self.b)?.is_constant()
+                || !self.exprs.get(g, self.b)?.is_constant()
+            {
+                return Ok(false);
+            }
+            v
+        };
+        if self.exprs.get(binder, self.b)?.bound_index() != Some(0) {
+            return Ok(false);
+        }
+        // Two lambda arguments suggest multiple branches. Never traverse
+        // their bodies or an unbounded telescope to make this decision.
+        let Some(mut body) = self.const_view(head)?.value else {
+            return Ok(false);
+        };
+        for _ in 0..4 {
+            let ExprKind::Lambda(_, _, next, _) =
+                self.exprs
+                    .get(body, self.b)?
+                    .kind(self.exprs, self.levels, self.b)?
+            else {
+                break;
+            };
+            body = next;
+        }
+        let mut seen = false;
+        for _ in 0..4 {
+            let Some((next, arg)) = self.exprs.get(body, self.b)?.application_operands(self.b)
+            else {
+                break;
+            };
+            if matches!(
+                self.exprs
+                    .get(arg, self.b)?
+                    .kind(self.exprs, self.levels, self.b)?,
+                ExprKind::Lambda(..)
+            ) {
+                if seen {
+                    return Ok(true);
+                }
+                seen = true;
+            }
+            body = next;
+        }
+        Ok(false)
+    }
+
     /// A visible argument is only a scheduling hint. Keep the opposite head
     /// intact through a short chain of reductions, then resume ordinary
     /// comparison, including its universe checks, on the actual reduct.

@@ -775,6 +775,11 @@ pub(crate) struct Kernel<'e, 'w> {
     /// steps_by uses only this total-step bound; no second clock in its hot path.
     limit: u64,
     natural_probe_depth: u8,
+    /// Native `Nat` folds currently reducing an operand (`nat_value_in`).
+    /// Scheduling only: it decides when the open-term admission query runs,
+    /// never whether a fold is correct. Saved and restored around each
+    /// operand reduction, so it is balanced on every exit.
+    nat_fold_nesting: u32,
     neutral_head_only: bool,
     /// Scheduling only, reset at every new attempt. A failed full comparison
     /// of captures has no bearing on equality of the source terms.
@@ -930,6 +935,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             reserved: 0,
             limit: u64::MAX,
             natural_probe_depth: 0,
+            nat_fold_nesting: 0,
             neutral_head_only: false,
             full_capture_after: 0,
             capture_misses: [0; 8],

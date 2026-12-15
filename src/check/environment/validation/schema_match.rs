@@ -29,6 +29,7 @@ fn compare<const KEY: bool>(work: &mut Working<'_>, a: ExprId, b: ExprId) -> Res
     let mut pairs = Vec::new();
     let mut memo = Memo::default();
     work.budget.reserve(96)?;
+    #[inline(always)]
     fn pair(
         work: &mut Working<'_>,
         v: &mut Vec<(Pair, bool)>,
@@ -37,7 +38,9 @@ fn compare<const KEY: bool>(work: &mut Working<'_>, a: ExprId, b: ExprId) -> Res
     ) -> Result<(), Stop> {
         let n = v.len().checked_add(1).ok_or(ResourceError::Counter)?;
         work.budget.reserve_frames(1)?;
-        if let Err(e) = work.budget.grow_vec(v, n) {
+        if n > v.capacity()
+            && let Err(e) = work.budget.grow_vec(v, n)
+        {
             work.budget.release_frames(1)?;
             return Err(e.into());
         }
@@ -83,16 +86,29 @@ fn compare<const KEY: bool>(work: &mut Working<'_>, a: ExprId, b: ExprId) -> Res
                     _ => return Ok(false),
                 },
                 Pair::Expression(a, b) => {
-                    let a = work.expressions.get(a, work.budget)?.kind(
-                        work.expressions,
-                        work.levels,
-                        work.budget,
-                    )?;
-                    let b = work.expressions.get(b, work.budget)?.kind(
-                        work.expressions,
-                        work.levels,
-                        work.budget,
-                    )?;
+                    let left = work.expressions.get(a, work.budget)?;
+                    // Application rows have no side payload. Observe each
+                    // original read exactly once, even on tag mismatch.
+                    let (a, b) = if let Some((f, x)) = left.application_operands(work.budget) {
+                        let right = work.expressions.get(b, work.budget)?;
+                        if let Some((g, y)) = right.application_operands(work.budget) {
+                            pair(work, &mut pairs, Pair::Expression(x, y), false)?;
+                            pair(work, &mut pairs, Pair::Expression(f, g), false)?;
+                            continue;
+                        }
+                        (
+                            ExprKind::App(f, x),
+                            right.kind(work.expressions, work.levels, work.budget)?,
+                        )
+                    } else {
+                        let a = left.kind(work.expressions, work.levels, work.budget)?;
+                        let b = work.expressions.get(b, work.budget)?.kind(
+                            work.expressions,
+                            work.levels,
+                            work.budget,
+                        )?;
+                        (a, b)
+                    };
                     match (a, b) {
                         (ExprKind::Pi(_, a, c, _), ExprKind::Pi(_, b, d, _))
                         | (ExprKind::Lambda(_, a, c, _), ExprKind::Lambda(_, b, d, _))

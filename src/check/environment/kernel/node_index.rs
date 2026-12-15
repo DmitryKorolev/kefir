@@ -106,10 +106,18 @@ impl NodeIndex {
                 .iter()
                 .position(|&(_, id)| id == 0)
                 .ok_or(ResourceError::Invariant)?;
+            // The active prefix has exactly the doubled power-of-two size.
+            // A probe index is below that length. Its successor cannot
+            // overflow usize, and the mask wraps the last bucket to zero.
+            let slots = &mut self.slots[..size];
+            let mask = slots.len() - 1;
             for range in [gap + 1..old, 0..gap] {
+                // Each range ends at or before the old length, within
+                // the doubled slice. Make that bound explicit before scanning.
+                assert!(range.end <= slots.len());
                 for i in range {
-                    let (hash, id) = self.slots[i];
-                    let mut dst = hash as usize & (size - 1);
+                    let (hash, id) = slots[i];
+                    let mut dst = hash as usize & mask;
                     if id == 0 || i == dst {
                         continue;
                     }
@@ -118,11 +126,11 @@ impl NodeIndex {
                     // below, and no earlier row could have reached i+old.
                     // Thus no unvisited slot moves and no later removal
                     // can break a lookup path we have already built.
-                    self.slots[i].1 = 0;
-                    while self.slots[dst].1 != 0 {
-                        dst = (dst + 1) & (size - 1);
+                    slots[i].1 = 0;
+                    while slots[dst].1 != 0 {
+                        dst = dst.wrapping_add(1) & mask;
                     }
-                    self.slots[dst] = (hash, id);
+                    slots[dst] = (hash, id);
                 }
             }
         }

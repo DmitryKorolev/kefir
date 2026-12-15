@@ -390,7 +390,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
             })),
             ExprKind::Let(_, _, v, body, _) => {
                 let v = self.thunk(v, env, li)?;
-                self.mark_let(v)?;
                 let env = self.env_push(env, v, NONE)?;
                 self.eval(body, env, li)
             }

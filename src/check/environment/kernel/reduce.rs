@@ -18,12 +18,29 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.let_marks[word] |= 1 << (bit % 64);
         Ok(())
     }
-    /// Mark a let-bound value that may still need reduction.
-    pub(super) fn mark_let(&mut self, v: u32) -> R<()> {
-        if matches!(self.vals[v as usize], Val::Delayed { .. } | Val::Ind(_)) {
+    /// Mark a let-bound value that may still need reduction while the
+    /// checker is inside its binding. Returns whether this call
+    /// set the mark, so the binding can clear exactly what it added with
+    /// `unmark_let`: an enclosing binding's mark on a shared value survives.
+    pub(super) fn mark_let(&mut self, v: u32) -> R<bool> {
+        if matches!(self.vals[v as usize], Val::Delayed { .. } | Val::Ind(_))
+            && !self.let_bit(2 * u64::from(v))
+        {
             self.set_let_bit(2 * u64::from(v))?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+    /// Leave a binding opened by `mark_let`. Values are interned, so the same
+    /// thunk outlives the binding (a later comparison evaluates the same
+    /// `let` by substitution); it must not stay marked there.
+    pub(super) fn unmark_let(&mut self, v: u32, set: bool) {
+        if set {
+            let bit = 2 * u64::from(v);
+            if let Some(word) = self.let_marks.get_mut((bit / 64) as usize) {
+                *word &= !(1 << (bit % 64));
+            }
+        }
     }
     /// Whether `lazy_delta` may reduce `v` to fold it. Values not reached
     /// through a let-bound link, literals and values already reduced always
@@ -93,7 +110,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if lazy && !self.let_fold_allowed(v)? {
             return Ok(None);
         }
-        let w = self.whnf(v)?;
+        let saved = self.nat_fold_nesting;
+        self.nat_fold_nesting = saved.saturating_add(1);
+        let w = self.whnf(v);
+        self.nat_fold_nesting = saved;
+        let w = w?;
         match self.vals[w as usize] {
             Val::Nat(n) => Ok(Some(n)),
             Val::Const { ci, spine: 0, .. } => {
@@ -112,7 +133,16 @@ impl<'e, 'w> Kernel<'e, 'w> {
     // query under its existing budgets/errors. No value is forced here and
     // neither Boolean result grants equality, inequality or checkedness.
     pub(super) fn admit_native_query(&mut self, root: u32) -> R<bool> {
-        fn offer(stack: &mut [u32; 128], len: &mut usize, value: u32) -> bool {
+        // The inspection cap admits the fold, so it must reach past the type
+        // and instance arguments of a power tower: at 128 visits a Mathlib
+        // tower over an open exponent was admitted, and reducing it unfolded
+        // `Nat.pow` once per unit of that exponent. Reading only the slots a
+        // closure's term reads no longer stops early at an unread local, so
+        // a deeply buried read local can lie past 1,024 visits: the Arena
+        // `short-circuit-and-bad` file needs more than 1,024 and at most
+        // 2,048. The worklist lives in this frame only while the query runs;
+        // no fold recursion happens under it.
+        fn offer(stack: &mut [u32; ADMISSION_VISITS], len: &mut usize, value: u32) -> bool {
             if *len == stack.len() {
                 return false;
             }
@@ -120,18 +150,18 @@ impl<'e, 'w> Kernel<'e, 'w> {
             *len += 1;
             true
         }
-        let mut stack = [0; 128];
+        let mut stack = [0; ADMISSION_VISITS];
         stack[0] = root;
         let (mut len, mut visits) = (1, 0);
         while len != 0 {
-            if visits == 128 {
+            if visits == ADMISSION_VISITS {
                 return Ok(true);
             }
             visits += 1;
             self.step()?;
             len -= 1;
             let value = self.vals[stack[len] as usize];
-            let (mut env, loose, mut spine) = match value {
+            let (mut env, loose, mut spine, reads) = match value {
                 Val::Local { .. } => return Ok(false),
                 Val::Ind(v) | Val::Proj { x: v, .. } => {
                     if !offer(&mut stack, &mut len, v) {
@@ -144,7 +174,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     if node.has_free() {
                         return Ok(false);
                     }
-                    (env, node.loose_range(), 0)
+                    (env, node.loose_range(), 0, node.binding_mask())
                 }
                 Val::Lam(c) | Val::Pi(c) | Val::LamTy(c) => {
                     let dom = self.exprs.get(c.dom, self.b)?;
@@ -153,7 +183,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         return Ok(false);
                     }
                     let r = dom.loose_range().max(body.loose_range().saturating_sub(1));
-                    (c.env, r, 0)
+                    let reads = dom
+                        .binding_mask()
+                        .zip(body.binding_mask())
+                        .map(|(d, b)| d | (b >> 1));
+                    (c.env, r, 0, reads)
                 }
                 Val::Arrow { dom, cod } => {
                     if !offer(&mut stack, &mut len, dom) || !offer(&mut stack, &mut len, cod) {
@@ -161,26 +195,34 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     }
                     continue;
                 }
-                Val::Const { spine, .. } => (0, 0, spine),
+                Val::Const { spine, .. } => (0, 0, spine, Some(0)),
                 Val::Sort(_) | Val::Nat(_) | Val::Str(_) => continue,
             };
             if loose > 128 || self.cells[spine as usize].len > 128 {
                 return Ok(true);
             }
             self.steps_by(u64::from(loose) + u64::from(self.cells[spine as usize].len))?;
-            for _ in 0..loose {
+            // Inspect only the environment slots the closure's syntax reads
+            // (the stored bound-read mask; a wide term keeps only its range).
+            // A closure keeps every enclosing binder, so a slot below the
+            // loose range may hold a local the term never mentions; reading
+            // it as open withheld `Nat.mul 0 t` for a closed `t`, and the
+            // unfolded product then recursed once per unit of a literal.
+            for slot in 0..loose {
                 if env == 0 {
                     return Ok(false);
                 }
                 let node = self.envs[env as usize];
-                if !offer(&mut stack, &mut len, node.val) {
-                    return Ok(true);
-                }
-                if matches!(value, Val::LamTy(_))
-                    && node.ty != NONE
-                    && !offer(&mut stack, &mut len, node.ty)
-                {
-                    return Ok(true);
+                if reads.is_none_or(|bits| slot < u32::BITS && bits & (1 << slot) != 0) {
+                    if !offer(&mut stack, &mut len, node.val) {
+                        return Ok(true);
+                    }
+                    if matches!(value, Val::LamTy(_))
+                        && node.ty != NONE
+                        && !offer(&mut stack, &mut len, node.ty)
+                    {
+                        return Ok(true);
+                    }
                 }
                 env = node.parent;
             }
@@ -223,7 +265,20 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let Some(arg) = self.arg_item(spine) else {
                 return Ok(None);
             };
-            if lazy && !self.admit_native_query(v)? {
+            // Withhold the fold when a free local is reachable. Such an
+            // argument never becomes a literal, but reducing it can: `x + n`
+            // exposes `Nat.succ (x + (n - 1))`, which re-enters this rule, so
+            // an open sum with a literal near 10^19 would run one whnf per
+            // unit of `n`. Without the fold, `Nat.succ arg` is already a
+            // constructor application in whnf, so refusing it loses no
+            // equation; the admission query forces nothing. On the ordinary
+            // path the query runs once per descent, where folds first nest
+            // `NAT_FOLD_QUERY_NESTING` deep: reduction introduces no free
+            // locals, so a closed term there stays closed below it, and an
+            // open one is refused before the descent goes further.
+            if (lazy || self.nat_fold_nesting == NAT_FOLD_QUERY_NESTING)
+                && !self.admit_native_query(v)?
+            {
                 return Ok(None);
             }
             if let Some(x) = self.nat_value_in(arg, lazy)? {
@@ -262,7 +317,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if op.is_none() && pred.is_none() {
             return Ok(None);
         }
-        if lazy && !self.admit_native_query(v)? {
+        // Same guard as the successor fold: `x * n` exposes
+        // `x * (n - 1) + x`, whose fold would reduce the open product again,
+        // one level per unit of `n`. The unfolded application is a valid
+        // result without the fold.
+        if (lazy || self.nat_fold_nesting == NAT_FOLD_QUERY_NESTING)
+            && !self.admit_native_query(v)?
+        {
             return Ok(None);
         }
         let Some(args) = self.spine_args_opt(spine)? else {
@@ -379,20 +440,47 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(None);
         };
         let major_at = (rec.common + rec.nidx) as usize;
-        if (self.cells[spine as usize].len as usize) <= major_at {
+        let n = self.cells[spine as usize].len as usize;
+        if n <= major_at {
             return Ok(None);
         }
-        // A projected recursor application: reduce the application below the
-        // first projection, then replay the projections and later arguments.
-        if let Some(prefix) = self.proj_prefix(spine) {
-            return match self.iota(ci, li, prefix)? {
-                Some(r) => Ok(Some(self.replay_from(r, spine, prefix)?)),
-                None => Ok(None),
-            };
+        // Each predecessor reduces length by one. Reaching zero here
+        // means we collected all n unforced IDs without a projection.
+        let mut small = [0; 8];
+        let mut cursor = spine;
+        if let Some(dst) = small.get_mut(..n) {
+            for arg in dst.iter_mut().rev() {
+                let cell = self.cells[cursor as usize];
+                if cell.tag() != 0 {
+                    break;
+                }
+                *arg = cell.item;
+                cursor = cell.prev();
+            }
         }
-        let args = self.spine_args(spine)?;
-        let r = self.iota_args(ci, li, rec, &args, major_at);
-        self.scratch_finish(r, [args])
+        let mut held;
+        let args = if cursor == 0 {
+            // Match the scratch admission and nested pool occupancy of
+            // spine_args, including cleanup on a cold reservation error.
+            held = self.scratch.pop().unwrap_or_default();
+            held.clear();
+            if let Err(error) = self.scratch_room(&mut held, n) {
+                return self.scratch_finish(Err(error), [held]);
+            }
+            &small[..n]
+        } else {
+            // Reduce below the root-most projection and replay the suffix.
+            if let Some(prefix) = self.proj_prefix(spine) {
+                return match self.iota(ci, li, prefix)? {
+                    Some(r) => Ok(Some(self.replay_from(r, spine, prefix)?)),
+                    None => Ok(None),
+                };
+            }
+            held = self.spine_args(spine)?;
+            &held[..]
+        };
+        let r = self.iota_args(ci, li, rec, args, major_at);
+        self.scratch_finish(r, [held])
     }
     fn iota_args(
         &mut self,
@@ -730,3 +818,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
 
     // ---------- inference ----------
 }
+
+/// Fold nesting at which the ordinary path asks the open-term admission query,
+/// once per descent. Shallow literal arithmetic never reaches it; the open
+/// descent nests once per unit of a literal. Deep closed chains (the Arena
+/// `*-bad` perf files) pay one query instead of one per level.
+const NAT_FOLD_QUERY_NESTING: u32 = 16;
+
+/// Nodes the open-term admission query inspects before it admits a fold.
+pub(super) const ADMISSION_VISITS: usize = 4096;

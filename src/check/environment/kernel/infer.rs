@@ -583,11 +583,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     self.check_expr(v, tv, env)?;
                 }
                 let vv = self.thunk(v, env, li)?;
-                self.mark_let(vv)?;
+                let marked = self.mark_let(vv)?;
                 let env2 = self.env_push(env, vv, tv)?;
                 let scope = self.enter_lexical(env, env2, t, Some(v), (e, node), check && li == 0);
                 let result = self.infer(body, env2, li, check);
                 self.lexical.cursor = scope;
+                self.unmark_let(vv, marked);
                 result
             }
             ExprKind::Projection(s, idx, x) => {
@@ -884,11 +885,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     return Ok(());
                 }
                 let vv = self.thunk(v, env, 0)?;
-                self.mark_let(vv)?;
+                let marked = self.mark_let(vv)?;
                 let env2 = self.env_push(env, vv, tv)?;
                 let scope = self.enter_lexical(env, env2, t, Some(v), (e, node), true);
                 let result = self.check_expr(body, ty, env2);
                 self.lexical.cursor = scope;
+                self.unmark_let(vv, marked);
                 return result;
             }
             _ => {}

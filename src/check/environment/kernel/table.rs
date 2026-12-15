@@ -395,21 +395,29 @@ impl Exact {
             // in its half. Later clearing cannot open a completed probe path.
             // Growth below full load guarantees an original vacancy and termination.
             let first = (vacant + 1) & (old_size - 1);
+            // The active prefix has exactly the doubled power-of-two size.
+            // A probe index is below that length. Its successor cannot
+            // overflow usize, and the mask wraps the last bucket to zero.
+            let slots = &mut self.slots[..grown];
+            let mask = slots.len() - 1;
             for range in [first..old_size, 0..first] {
+                // Each range ends at or before the old length, within
+                // the doubled slice. Make that bound explicit before scanning.
+                assert!(range.end <= slots.len());
                 for at in range {
-                    let s = self.slots[at];
+                    let s = slots[at];
                     if s.val != NONE {
-                        let mut i = Self::home(&s.key, grown);
+                        let mut i = s.key[0] as usize & mask;
                         // At its new home the original loop clears this row, observes
                         // that vacancy on its first probe, and writes the same row back.
                         if i == at {
                             continue;
                         }
-                        self.slots[at].val = NONE;
-                        while self.slots[i].val != NONE {
-                            i = (i + 1) & (grown - 1);
+                        slots[at].val = NONE;
+                        while slots[i].val != NONE {
+                            i = i.wrapping_add(1) & mask;
                         }
-                        self.slots[i] = s;
+                        slots[i] = s;
                     }
                 }
             }
