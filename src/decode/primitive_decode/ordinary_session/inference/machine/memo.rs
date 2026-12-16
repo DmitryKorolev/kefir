@@ -191,6 +191,7 @@ impl Memo {
                     ExprKind::Sort(_)
                     | ExprKind::Constant(..)
                     | ExprKind::Natural(_)
+                    | ExprKind::ByteArray(_)
                     | ExprKind::String(_) => {}
                 }
                 let mut missing = None;

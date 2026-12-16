@@ -353,6 +353,7 @@ impl Machine {
             | ExprKind::Sort(_)
             | ExprKind::Constant(..)
             | ExprKind::Natural(_)
+            | ExprKind::ByteArray(_)
             | ExprKind::String(_) => {
                 *pending = Some(Normal {
                     expression: head.expression,

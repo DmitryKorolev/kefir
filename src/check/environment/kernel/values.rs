@@ -97,8 +97,60 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.envs.push(EnvNode { parent, val, ty });
         Ok(id)
     }
-    #[inline]
+    // At most 8192 exact graph-local links. An empty parent is absorbing.
+    // No link can outlive its immutable source graph or certify typing.
+    #[inline(never)]
+    pub(super) fn ancestor(&mut self, mut env: u32, mut distance: u32) -> R<u32> {
+        const SLOTS: usize = 8192;
+        // Entries are valid only for this attempt. Intervening probes can
+        // evict a pair but cannot change either endpoint's denotation.
+        if env == 0 {
+            return Ok(0);
+        }
+        let mut cost = 0u64;
+        if distance >= 16 && self.ancestor_links.is_empty() {
+            room(self.b, &mut self.reserved, &mut self.ancestor_links, SLOTS)?;
+            self.ancestor_links.resize(SLOTS, (0, 0));
+        }
+        while distance >= 16 && env != 0 {
+            let slot = env as usize & (SLOTS - 1);
+            let (key, hit) = self.ancestor_links[slot];
+            cost += 1;
+            if key == env {
+                env = hit;
+            } else {
+                let old = env;
+                for _ in 0..16 {
+                    if env == 0 {
+                        break;
+                    }
+                    cost += 1;
+                    env = self.envs[env as usize].parent;
+                }
+                self.ancestor_links[slot] = (old, env);
+            }
+            distance -= 16;
+            if cost >= 1024 {
+                self.steps_by(cost)?;
+                cost = 0;
+            }
+        }
+        for _ in 0..distance {
+            if env == 0 {
+                break;
+            }
+            cost += 1;
+            env = self.envs[env as usize].parent;
+        }
+        self.steps_by(cost)?;
+        Ok(env)
+    }
+    #[inline(always)]
     pub(super) fn env_at(&mut self, mut env: u32, mut i: u32) -> R<EnvNode> {
+        if i >= 64 && self.steps >= DEEP_READ_START {
+            env = self.ancestor(env, i)?;
+            i = 0;
+        }
         self.steps_by(u64::from(i) + 1)?;
         while i > 0 {
             if env == 0 {
@@ -834,10 +886,22 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// Operand observations borrow this append-only store. The byte
     /// reservation remains in `self.reserved` until this attempt retires.
     pub(super) fn nat(&mut self, n: NatLit) -> R<u32> {
+        // A small literal's existing interner key uses all its bits and no
+        // row ID. Only a fresh value can make a new literal row reachable.
+        let key = if let NatLit::Small(x) = n {
+            let k: ValueKey = (9, x as u32, (x >> 32) as u32, 0, 0);
+            let hash = Lossy::<ValueKey, u32>::key_hash(&k);
+            if let Some(id) = self.val_index.probe_hashed(&k, hash) {
+                return Ok(id);
+            }
+            Some((k, hash))
+        } else {
+            None
+        };
         let id = self.nats.len() as u32;
         room(self.b, &mut self.reserved, &mut self.nats, 1)?;
         self.nats.push(n);
-        self.push(Val::Nat(id))
+        self.push_fresh(Val::Nat(id), key)
     }
 
     // ---------- levels ----------

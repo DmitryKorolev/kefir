@@ -807,6 +807,8 @@ enum RootKey {
     NatVal,
     #[serde(rename = "strVal")]
     StrVal,
+    #[serde(rename = "byteArrayVal")]
+    ByteArrayVal,
     #[serde(rename = "mdata")]
     Metadata,
     #[serde(rename = "axiom")]
@@ -838,7 +840,11 @@ enum SyntaxPlan<'a> {
     Projection(Projection<'a>),
     NatVal(Cow<'a, str>),
     StrVal(Cow<'a, str>),
+    ByteArrayVal(Cow<'a, str>),
     Metadata(Metadata<'a>),
+}
+fn canonical_hex(text: &str) -> bool {
+    text.len().is_multiple_of(2) && text.bytes().all(|x| matches!(x, b'0'..=b'9' | b'a'..=b'f'))
 }
 impl SyntaxPlan<'_> {
     fn check(&self, d: &Decoder, b: &mut Budget) -> Result<(), Cause> {
@@ -875,6 +881,22 @@ impl SyntaxPlan<'_> {
                 }
             }
             Self::StrVal(_) => Ok(()),
+            Self::ByteArrayVal(text) => {
+                if !matches!(
+                    d.levels.profile(),
+                    crate::check::rules::RuleProfile::LeanExport320
+                ) {
+                    return Err(Cause::Unsupported(Unsupported::Record(
+                        DeclarationKind::Unknown,
+                    )));
+                }
+                b.charge_work(text.len() as u64).map_err(Cause::Resource)?;
+                if canonical_hex(text) {
+                    Ok(())
+                } else {
+                    Err(Cause::InvalidRecord)
+                }
+            }
             Self::Metadata(v) => v.check(d, b),
         }
     }
@@ -908,6 +930,7 @@ fn id_key(key: RootKey) -> Option<RootKey> {
         | RootKey::Let
         | RootKey::Projection
         | RootKey::NatVal
+        | RootKey::ByteArrayVal
         | RootKey::StrVal
         | RootKey::Metadata => RootKey::ExprId,
         _ => return None,
@@ -934,6 +957,7 @@ fn syntax_value<'de, M: MapAccess<'de>>(
         RootKey::Let => SyntaxPlan::Let(map.next_value()?),
         RootKey::Projection => SyntaxPlan::Projection(map.next_value()?),
         RootKey::NatVal => SyntaxPlan::NatVal(map.next_value()?),
+        RootKey::ByteArrayVal => SyntaxPlan::ByteArrayVal(map.next_value()?),
         RootKey::StrVal => SyntaxPlan::StrVal(map.next_value()?),
         RootKey::Metadata => SyntaxPlan::Metadata(map.next_value()?),
         _ => return Err(serde::de::Error::custom("record kind")),
@@ -1321,6 +1345,10 @@ impl Decoder {
             }
             SyntaxPlan::NatVal(v) => {
                 p.kind = Some(Kind::NatVal);
+                p.component = Some(PendingComponent::Text(v));
+            }
+            SyntaxPlan::ByteArrayVal(v) => {
+                p.kind = Some(Kind::ByteArrayVal);
                 p.component = Some(PendingComponent::Text(v));
             }
             SyntaxPlan::StrVal(v) => {

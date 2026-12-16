@@ -122,7 +122,23 @@ pub(super) fn computed_nat(
     budget: &mut Budget,
     retained: &mut u64,
 ) -> R<NatLit> {
+    computed_nat_in(op, a, b, budget, retained, false)
+}
+
+pub(super) fn computed_nat_in(
+    op: Operation,
+    a: &NatLit,
+    b: &NatLit,
+    budget: &mut Budget,
+    retained: &mut u64,
+    argument_probe: bool,
+) -> R<NatLit> {
     let value = with_binary_operands(a, b, budget, |a, b, budget| {
+        if argument_probe && op == Operation::Pow {
+            return crate::check::natural::binary_arithmetic_in(op, a, b, budget, retained, true)
+                .map_err(binary_error)?
+                .ok_or(KErr::Abort);
+        }
         crate::check::natural::binary_arithmetic(op, a, b, budget, retained).map_err(binary_error)
     })?;
     Ok(match value.as_small() {

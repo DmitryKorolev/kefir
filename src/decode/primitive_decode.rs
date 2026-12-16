@@ -110,6 +110,7 @@ enum Kind {
     App,
     NatVal,
     StrVal,
+    ByteArrayVal,
     Lambda,
     Pi,
     Let,
@@ -429,6 +430,7 @@ impl Decoder {
             | Kind::App
             | Kind::NatVal
             | Kind::StrVal
+            | Kind::ByteArrayVal
             | Kind::Lambda
             | Kind::Pi
             | Kind::Let
@@ -452,7 +454,14 @@ impl Decoder {
                         .resolve_export(slot, b)
                         .map_err(|e| fail(Cause::Resource(e)))
                 };
-                let appended = if matches!(kind, Kind::App) {
+                let appended = if matches!(kind, Kind::ByteArrayVal) {
+                    let Some(PendingComponent::Text(hex)) = pending.component else {
+                        return Err(fail(Cause::Resource(ResourceError::Invariant)));
+                    };
+
+                    self.expressions
+                        .append_hex_export(export, hex.as_bytes(), b)
+                } else if matches!(kind, Kind::App) {
                     // Preserve Pending presence checks and fn-then-arg resolution
                     // before the construction charge and common ID insertion.
                     let second = pending.refs[1]

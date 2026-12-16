@@ -210,10 +210,10 @@ pub(crate) struct Environment {
 }
 // Nine Vec headers (the last the no-rule memo) and the phase/frontier
 // state retain only original roots.
-// Fixed certificates include the 348-byte native Nat certificate. Entry layout
+// Fixed certificates include the 408-byte native Nat certificate. Entry layout
 // remains 48 bytes, with no per-declaration stage or arithmetic certificate.
 #[cfg(target_pointer_width = "64")]
-const _: [(); 992] = [(); size_of::<Environment>()];
+const _: [(); 1136] = [(); size_of::<Environment>()];
 // Preparation-only, same-owner checkpoint minted before begin_stage. It cannot
 // authorize publication or generated-root lookup; it only bounds retirement.
 struct SignatureStageCheckpoint {

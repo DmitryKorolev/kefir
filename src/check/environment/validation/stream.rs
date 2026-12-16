@@ -1,4 +1,5 @@
 //! Acceptance at EOF and first justified rejection.
+use super::consumer::Consumer;
 use super::{Admission, State};
 use crate::decode::primitive_decode::{
     DeclarationKind, Decoder, Item,
@@ -72,8 +73,8 @@ fn capture(
 /// Reporting-only ownership. All template handles are inaccessible; this token
 /// may outlive the decoder because its report data are owned bytes and counts.
 /// Retire with the originating budget, or discard the entire run and ledger.
-pub(crate) struct Complete {
-    state: State,
+pub(crate) struct Complete<C: Consumer = State> {
+    state: C,
     records: u64,
     input_bytes: u64,
     rejection: Option<Rejection>,
@@ -99,9 +100,10 @@ impl Rejection {
 }
 // Includes the exact Nat.div/Nat.mod frontiers.
 #[cfg(target_pointer_width = "64")]
-const _: [(); 1288 + std::mem::size_of::<super::theorem_judgments::RootCaches>()] =
+const _: [(); 1432 + std::mem::size_of::<super::theorem_judgments::RootCaches>()] =
     [(); std::mem::size_of::<Complete>()];
-impl Complete {
+impl Complete<State> {}
+impl<C: Consumer> Complete<C> {
     pub(crate) fn rejection(&self) -> Option<Rejection> {
         self.rejection
     }
@@ -112,10 +114,10 @@ impl Complete {
         self.input_bytes
     }
     pub(crate) fn checked(&self) -> u64 {
-        self.state.checked
+        self.state.checked()
     }
     pub(crate) fn axioms(&self) -> &[u8] {
-        self.state.axioms.encoded()
+        self.state.axioms()
     }
     pub(crate) fn retire(self, budget: &mut Budget) -> Result<(), ResourceError> {
         self.state.retire(budget)
@@ -188,7 +190,7 @@ pub(crate) fn check_with_axiom_policy<R: Read>(
     budget: &mut Budget,
     axiom_policy: crate::AxiomPolicy,
 ) -> Result<Complete, Stopped> {
-    let mut state = match State::new(budget) {
+    let state = match State::new(budget) {
         Ok(state) => state,
         Err(error) => {
             #[cfg(feature = "introspection")]
@@ -200,6 +202,18 @@ pub(crate) fn check_with_axiom_policy<R: Read>(
             return Err(Stopped::new(Mapped::Consumer(error.failure_report())));
         }
     };
+    check_with_consumer(reader, decoder, budget, axiom_policy, state)
+}
+
+/// Stream every record to `state`, the declaration consumer,
+/// stopping at the earliest failure in file order.
+pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
+    reader: &mut R,
+    decoder: &mut Decoder,
+    budget: &mut Budget,
+    axiom_policy: crate::AxiomPolicy,
+    mut state: C,
+) -> Result<Complete<C>, Stopped> {
     let mut stream = match Stream::<_, FailureReport>::new(reader, decoder, budget) {
         Ok(stream) => stream,
         Err(error) => {
@@ -256,18 +270,14 @@ pub(crate) fn check_with_axiom_policy<R: Read>(
                     .ok_or_else(|| ResourceError::Counter.failure_report())?;
                 kind = Some(declaration_kind);
                 let admission = match item {
-                    Item::Declaration(request) => state.check_with_axiom_policy(
-                        &request,
-                        attempted,
-                        decoder,
-                        budget,
-                        axiom_policy,
-                    )?,
+                    Item::Declaration(request) => {
+                        state.ordinary(&request, attempted, decoder, budget, axiom_policy)?
+                    }
                     Item::Inductive(request) => {
-                        state.check_inductive(&request, attempted, decoder, budget)?
+                        state.inductive(&request, attempted, decoder, budget)?
                     }
                     Item::Quotient(request) => {
-                        state.check_quotient(&request, attempted, decoder, budget)?
+                        state.quotient(&request, attempted, decoder, budget)?
                     }
                     Item::Syntax(_) => return Err(ResourceError::Invariant.failure_report()),
                 };
@@ -314,7 +324,7 @@ pub(crate) fn check_with_axiom_policy<R: Read>(
         let mut stopped = Stopped::new(cause);
         #[cfg(feature = "introspection")]
         let selected_before_cleanup = stopped.selected();
-        stopped.checked = state.checked;
+        stopped.checked = state.checked();
         stopped.records = records;
         stopped.input_bytes = input_bytes;
         stopped.record = record;

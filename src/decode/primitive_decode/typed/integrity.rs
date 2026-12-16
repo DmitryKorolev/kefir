@@ -149,6 +149,7 @@ fn walk(
                 Some(Shape::Boolean) => matches!(bytes, b"true" | b"false"),
                 Some(
                     Shape::String
+                    | Shape::ByteString
                     | Shape::NaturalString
                     | Shape::BinderInfo
                     | Shape::Safety
@@ -157,6 +158,7 @@ fn walk(
                 ) => {
                     if let Some(text) = decoded.as_ref() {
                         match shape {
+                            Some(Shape::ByteString) => canonical_hex(text),
                             Some(Shape::NaturalString) => {
                                 !text.is_empty() && text.as_bytes().iter().all(u8::is_ascii_digit)
                             }
@@ -237,7 +239,15 @@ impl<'de> Visitor<'de> for Container<'_, '_> {
                 if schema == Object::Root && key == "meta" {
                     self.state.metadata = true;
                 }
-                if let Some((bit, shape)) = schema.field(key.as_bytes()) {
+                if let Some((bit, shape)) = schema.field(key.as_bytes()).filter(|(_, shape)| {
+                    *shape != Shape::ByteString
+                        || self.state.decoder.is_some_and(|d| {
+                            matches!(
+                                d.levels.profile(),
+                                crate::check::rules::RuleProfile::LeanExport320
+                            )
+                        })
+                }) {
                     seen |= 1u64 << bit;
                     Some(shape)
                 } else {

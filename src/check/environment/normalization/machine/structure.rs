@@ -49,7 +49,9 @@ pub(super) fn eligible(
             }
             // Literal conversion precedes this structure alternative; these
             // representations must retain their dedicated reduction rules.
-            ExprKind::Natural(_) | ExprKind::String(_) => return Ok(false),
+            ExprKind::Natural(_) | ExprKind::ByteArray(_) | ExprKind::String(_) => {
+                return Ok(false);
+            }
             _ => break,
         }
     }

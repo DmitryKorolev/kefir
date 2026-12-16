@@ -6,7 +6,7 @@ external proof checker for Lean 4.
 kefir checks Lean developments without trusting Lean's own kernel, and aims to do
 it with as little memory and as few instructions as possible. It reads
 declarations exported by [lean4export](https://github.com/leanprover/lean4export)
-(format 3.1.0) and checks every type and proof itself, including inductive types
+(formats 3.1.0 and 3.2.0) and checks every type and proof itself, including inductive types
 and their recursors, which it re-derives rather than taking from the export.
 
 ![Mathlib: peak memory against instructions for every checker on the Lean Kernel Arena](images/kefir-pareto-mathlib-public-20261208-0014.png)
@@ -107,7 +107,7 @@ answers mean, and how it computes.
 
 ## Build and run
 
-Input is lean4export NDJSON, format 3.1.0. Requires Rust 1.100.1 or newer. Under
+Input is lean4export NDJSON, formats 3.1.0 and 3.2.0. Requires Rust 1.100.1 or newer. Under
 rustup, `rust-toolchain.toml` selects 1.100.1, the version kefir is tested and measured
 with; the JSON report's build identity records the compiler actually used. Then:
 

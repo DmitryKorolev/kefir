@@ -802,7 +802,8 @@ pub(super) const NAMES: [Name; 199] = [
         component: "aux",
     },
 ];
-pub(super) static EXPRESSIONS: [Expression; 3518] = [
+pub(super) const PPROD_320: u32 = 3521;
+pub(super) static EXPRESSIONS: [Expression; 3521] = [
     Expression([1, 2, 0, 0]),
     Expression([5, 1, 0, 0]),
     Expression([1, 3, 0, 0]),
@@ -4321,8 +4322,13 @@ pub(super) static EXPRESSIONS: [Expression; 3518] = [
     Expression([4, 3505, 3515, 0]),
     Expression([4, 631, 3516, 0]),
     Expression([4, 631, 3517, 0]),
+    // Alternative PProd family, with levels 3 = u and 7 = v.
+    // Its two domains are expressions 3 (Sort u) and 260 (Sort v).
+    Expression([1, 19, 0, 0]),
+    Expression([3, 260, 3519, 0]),
+    Expression([3, 3, 3520, 0]),
 ];
-pub(super) const LEVELS: [Level; 18] = [
+pub(super) const LEVELS: [Level; 19] = [
     Level([0, 0, 0]),
     Level([1, 1, 0]),
     Level([2, 44, 0]),
@@ -4341,6 +4347,7 @@ pub(super) const LEVELS: [Level; 18] = [
     Level([1, 6, 0]),
     Level([2, 185, 0]),
     Level([2, 184, 0]),
+    Level([3, 3, 7]),
 ];
 pub(super) const DECLARATIONS: [Declaration; 172] = [
     Declaration([257, 0, 1, 10, 0, 0, 0, 0]),

@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// Probe hooks: no-ops outside introspection builds.
+#[inline(always)]
+fn probe_fold(_slot: usize) {
+    #[cfg(feature = "introspection")]
+    super::probe::fold(_slot);
+}
+#[inline(always)]
+fn probe_exit(result: bool, _slot: usize) -> bool {
+    #[cfg(feature = "introspection")]
+    super::probe::query(_slot);
+    result
+}
+
 impl<'e, 'w> Kernel<'e, 'w> {
     pub(super) fn let_bit(&self, bit: u64) -> bool {
         self.let_marks
@@ -108,7 +121,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
     #[inline(never)]
     pub(super) fn nat_value_in(&mut self, v: u32, lazy: bool) -> R<Option<u32>> {
         if lazy && !self.let_fold_allowed(v)? {
+            probe_fold(2);
             return Ok(None);
+        }
+        // A symbolic product can recurse once per unit of its multiplier
+        // long before the local step allowance runs out.
+        if self.nat_fold_nesting >= RECOVERY_NESTING && self.recovering_fold {
+            return Err(KErr::Abort);
         }
         let saved = self.nat_fold_nesting;
         self.nat_fold_nesting = saved.saturating_add(1);
@@ -155,24 +174,24 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let (mut len, mut visits) = (1, 0);
         while len != 0 {
             if visits == ADMISSION_VISITS {
-                return Ok(true);
+                return Ok(probe_exit(true, 3));
             }
             visits += 1;
             self.step()?;
             len -= 1;
             let value = self.vals[stack[len] as usize];
             let (mut env, loose, mut spine, reads) = match value {
-                Val::Local { .. } => return Ok(false),
+                Val::Local { .. } => return Ok(probe_exit(false, 0)),
                 Val::Ind(v) | Val::Proj { x: v, .. } => {
                     if !offer(&mut stack, &mut len, v) {
-                        return Ok(true);
+                        return Ok(probe_exit(true, 4));
                     }
                     continue;
                 }
                 Val::Delayed { e, env, .. } => {
                     let node = self.exprs.get(e, self.b)?;
                     if node.has_free() {
-                        return Ok(false);
+                        return Ok(probe_exit(false, 1));
                     }
                     (env, node.loose_range(), 0, node.binding_mask())
                 }
@@ -180,7 +199,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     let dom = self.exprs.get(c.dom, self.b)?;
                     let body = self.exprs.get(c.body, self.b)?;
                     if dom.has_free() || body.has_free() {
-                        return Ok(false);
+                        return Ok(probe_exit(false, 1));
                     }
                     let r = dom.loose_range().max(body.loose_range().saturating_sub(1));
                     let reads = dom
@@ -191,7 +210,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 }
                 Val::Arrow { dom, cod } => {
                     if !offer(&mut stack, &mut len, dom) || !offer(&mut stack, &mut len, cod) {
-                        return Ok(true);
+                        return Ok(probe_exit(true, 4));
                     }
                     continue;
                 }
@@ -199,7 +218,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 Val::Sort(_) | Val::Nat(_) | Val::Str(_) => continue,
             };
             if loose > 128 || self.cells[spine as usize].len > 128 {
-                return Ok(true);
+                return Ok(probe_exit(true, 5));
             }
             self.steps_by(u64::from(loose) + u64::from(self.cells[spine as usize].len))?;
             // Inspect only the environment slots the closure's syntax reads
@@ -210,18 +229,18 @@ impl<'e, 'w> Kernel<'e, 'w> {
             // unfolded product then recursed once per unit of a literal.
             for slot in 0..loose {
                 if env == 0 {
-                    return Ok(false);
+                    return Ok(probe_exit(false, 2));
                 }
                 let node = self.envs[env as usize];
                 if reads.is_none_or(|bits| slot < u32::BITS && bits & (1 << slot) != 0) {
                     if !offer(&mut stack, &mut len, node.val) {
-                        return Ok(true);
+                        return Ok(probe_exit(true, 4));
                     }
                     if matches!(value, Val::LamTy(_))
                         && node.ty != NONE
                         && !offer(&mut stack, &mut len, node.ty)
                     {
-                        return Ok(true);
+                        return Ok(probe_exit(true, 4));
                     }
                 }
                 env = node.parent;
@@ -229,12 +248,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
             while spine != 0 {
                 let cell = self.cells[spine as usize];
                 if cell.tag() == 0 && !offer(&mut stack, &mut len, cell.item) {
-                    return Ok(true);
+                    return Ok(probe_exit(true, 4));
                 }
                 spine = cell.prev();
             }
         }
-        Ok(true)
+        Ok(probe_exit(true, 6))
     }
     pub(super) fn nat_reduce(&mut self, v: u32) -> R<Option<u32>> {
         self.nat_reduce_in(v, false)
@@ -279,9 +298,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
             if (lazy || self.nat_fold_nesting == NAT_FOLD_QUERY_NESTING)
                 && !self.admit_native_query(v)?
             {
+                probe_fold(1);
                 return Ok(None);
             }
             if let Some(x) = self.nat_value_in(arg, lazy)? {
+                probe_fold(0);
                 self.observe_natural(x, NONE)?;
                 let next = match nat_literal(&self.nats, x) {
                     NatLit::Small(n) if *n < u64::MAX => NatLit::Small(n + 1),
@@ -305,7 +326,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             return Ok(None);
         }
-        if self.cells[spine as usize].len != 2 || !self.const_view(ci)?.params.is_empty() {
+        if self.cells[spine as usize].len != 2 {
+            return Ok(None);
+        }
+        let info = self.const_view(ci)?;
+        // Only two completed negative codes in this epoch can skip both queries.
+        if !info.params.is_empty() || (info.natop == 1 && info.natpred == 1) {
             return Ok(None);
         }
         let op = self.natop(ci)?;
@@ -324,19 +350,108 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if (lazy || self.nat_fold_nesting == NAT_FOLD_QUERY_NESTING)
             && !self.admit_native_query(v)?
         {
-            return Ok(None);
+            if lazy
+                || self.fold_recovery_left == 0
+                || (self.testing_nonzero
+                    && op == Some(Operation::Add)
+                    && self.known_increment(spine))
+            {
+                probe_fold(1);
+                return Ok(None);
+            }
+            return self.recover_binary_fold(spine, op, pred);
         }
+        let result = self.binary_fold(spine, lazy, op, pred);
+        if self.recovering_fold && matches!(result, Ok(Some(_))) {
+            // Only a completed nested fold can reset the stall clock.
+            // Neither the enclosing limits nor charged work change.
+            self.fold_recovery_end = self.steps.saturating_add(self.fold_recovery_left);
+        }
+        result
+    }
+
+    // On an already refused open sum, ordinary reduction of a + 1 can
+    // expose a successor without normalizing a. Inspect only existing
+    // values in this attempt, never force a delayed argument for a hint.
+    // A hit merely leaves the ordinary reduction path in charge.
+    fn known_increment(&self, spine: u32) -> bool {
+        let Some(rhs) = self.arg_item(spine) else {
+            return false;
+        };
+        let rhs = match self.vals[rhs as usize] {
+            Val::Ind(v) => v,
+            _ => rhs,
+        };
+        let whnf = self.meta[rhs as usize].whnf;
+        let value = if whnf == NONE { rhs } else { whnf };
+        matches!(self.vals[value as usize], Val::Nat(id)
+            if matches!(nat_literal(&self.nats, id), NatLit::Small(1)))
+    }
+
+    // A reached local can be discarded by reduction. Try only the same
+    // validated operation. Operand evaluation increments nat_fold_nesting,
+    // so it cannot start a fresh recovery at this checkpoint.
+    #[inline(never)]
+    fn recover_binary_fold(
+        &mut self,
+        spine: u32,
+        op: Option<Operation>,
+        pred: Option<bool>,
+    ) -> R<Option<u32>> {
+        let saved = self.bounds;
+        let depth = self.binders.len();
+        let start = self.steps;
+        self.fold_recovery_end = start.saturating_add(self.fold_recovery_left);
+        self.recovering_fold = true;
+        let result = self.binary_fold(spine, false, op, pred);
+        self.recovering_fold = false;
+        self.restore_bounds(saved);
+        self.binders.truncate(depth);
+        if !matches!(result, Ok(Some(_))) {
+            self.fold_recovery_left = self.fold_recovery_left.saturating_sub(self.steps - start);
+        }
+        recovery_result(
+            result,
+            self.steps,
+            self.limit,
+            self.natural_store.completions,
+        )
+    }
+
+    fn binary_fold(
+        &mut self,
+        spine: u32,
+        lazy: bool,
+        op: Option<Operation>,
+        pred: Option<bool>,
+    ) -> R<Option<u32>> {
         let Some(args) = self.spine_args_opt(spine)? else {
             return Ok(None);
         };
         let (a, c) = (args[0], args[1]);
         self.recycle(args)?;
         let Some(x) = self.nat_value_in(a, lazy)? else {
+            probe_fold(3);
             return Ok(None);
         };
-        let Some(y) = self.nat_value_in(c, lazy)? else {
+        // natpred returns Some(false) only for the checked ≤ predicate.
+        // One ≤ n needs only zero versus successor. This is not a claim
+        // about strictness of any intervening operation. Suppress only
+        // optional recovery and restore the ambient hint before any exit.
+        let rhs = if pred == Some(false) && matches!(nat_literal(&self.nats, x), NatLit::Small(1)) {
+            let saved = self.testing_nonzero;
+            self.testing_nonzero = true;
+            let result = self.nat_value_in(c, lazy);
+            self.testing_nonzero = saved;
+            result
+        } else {
+            self.nat_value_in(c, lazy)
+        };
+        let Some(y) = rhs? else {
+            probe_fold(4);
             return Ok(None);
         };
+        probe_fold(0);
         // Both recursive observations are complete before borrowing digits.
         // Literal entries are immutable and cannot retire within this attempt.
         self.observe_pair(x, y)?;
@@ -387,6 +502,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     }
                     Err(crate::check::natural::Error::Resource(e)) => return Err(e.into()),
                     Err(crate::check::natural::Error::Unsupported) => {
+                        probe_fold(5);
                         return Err(KErr::LiteralArithmetic);
                     }
                 }
@@ -726,11 +842,20 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     /// Structure eta for iota: expand a non-constructor major of a structure type.
     pub(super) fn struct_ctor(&mut self, major: u32, family: u32) -> R<Option<(u32, u32)>> {
-        if !matches!(
-            self.vals[major as usize],
-            Val::Local { .. } | Val::Const { .. }
-        ) {
-            return Ok(None);
+        // The caller already has a typed major. In 3.2.0 an outer eta
+        // expansion can supply a lazy field to a nested recursor. Its
+        // projected type must independently expose this recursor's family
+        // and eta permission below. No permission flows from the parent.
+        // A projection is already forced. Require a populated type slot
+        // so infer_value cannot recurse through uncached parent projections.
+        match self.vals[major as usize] {
+            Val::Local { .. } | Val::Const { .. } => {}
+            Val::Proj { .. }
+                if matches!(
+                    self.levels.profile(),
+                    crate::check::rules::RuleProfile::LeanExport320
+                ) && self.cached_type(major) != NONE => {}
+            _ => return Ok(None),
         }
         // A warm ineligible family still avoids type observation. A cold
         // metadata slot is not evidence of ineligibility: observing the major's
@@ -824,6 +949,24 @@ impl<'e, 'w> Kernel<'e, 'w> {
 /// descent nests once per unit of a literal. Deep closed chains (the Arena
 /// `*-bad` perf files) pay one query instead of one per level.
 const NAT_FOLD_QUERY_NESTING: u32 = 16;
+const RECOVERY_NESTING: u32 = 512;
 
 /// Nodes the open-term admission query inspects before it admits a fold.
 pub(super) const ADMISSION_VISITS: usize = 4096;
+
+// A final partial charge block can cross the global cap even when a
+// local query succeeds. Only our own timeout may resume ordinary delta.
+fn recovery_result(
+    result: R<Option<u32>>,
+    steps: u64,
+    inherited_limit: u64,
+    completed: u64,
+) -> R<Option<u32>> {
+    match result {
+        Err(e @ (KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit)) => Err(e),
+        Err(KErr::Abort) if steps > inherited_limit => Err(KErr::Abort),
+        _ if over_step_cap(steps, completed) => step_limit(),
+        Err(KErr::Abort) => Ok(None),
+        other => other,
+    }
+}

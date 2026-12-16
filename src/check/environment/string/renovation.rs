@@ -1,5 +1,5 @@
 //! Exact nightly differences against the pinned 4.36 Nat.div/Nat.mod closure.
-//! See. This adapter grants no authority outside either closure.
+//! The separate byte-array pin matches its own 3.2.0 family flags and rules.
 
 use super::manifest;
 use crate::check::rules::RuleProfile;
@@ -9,17 +9,18 @@ const ARITHMETIC_PIN: usize = 2;
 
 pub(super) fn pins(profile: RuleProfile, referent: usize) -> u32 {
     if matches!(profile, RuleProfile::LeanExport310) {
-        return u32::MAX;
+        return (1 << super::BYTE_PIN) - 1;
     }
     let index = referent / 32;
     let bit = 1 << (referent % 32);
     let mask = manifest::DIV_CLOSURE_MASKS[ARITHMETIC_PIN][index]
         | manifest::MOD_CLOSURE_MASKS[ARITHMETIC_PIN][index];
-    if mask & bit != 0 {
+    let arithmetic = if mask & bit != 0 {
         1 << ARITHMETIC_PIN
     } else {
         0
-    }
+    };
+    arithmetic | (1 << super::BYTE_PIN)
 }
 
 pub(super) fn matches_family(name: u32, flags: RenovationFlags) -> bool {

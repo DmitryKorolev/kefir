@@ -409,10 +409,18 @@ impl Budget {
 
     /// Test whether a complete arithmetic plan fits before selecting its algorithm.
     pub(crate) fn has_work_headroom(&self, work: u64) -> bool {
-        self.snapshot
+        self.work_quote_fits(work).unwrap_or(false)
+    }
+
+    /// Before abandoning a speculative operation, preserve the same
+    /// counter-overflow precedence as charge_work without spending work.
+    pub(crate) fn work_quote_fits(&self, work: u64) -> Result<bool, ResourceError> {
+        let end = self
+            .snapshot
             .work_charged
             .checked_add(work)
-            .is_some_and(|end| end <= self.work_limit)
+            .ok_or(ResourceError::Counter)?;
+        Ok(end <= self.work_limit)
     }
 
     /// Deterministic optional-cache admission check; this does not reserve any

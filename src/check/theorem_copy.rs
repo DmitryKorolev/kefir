@@ -354,9 +354,11 @@ fn child(
             .get(s.expressions.resolve_slot(n.id, b)?, b)?
             .kind(s.expressions, s.levels, b)?
         {
-            ExprKind::Bound(_) | ExprKind::Free(_) | ExprKind::Natural(_) | ExprKind::String(_) => {
-                None
-            }
+            ExprKind::Bound(_)
+            | ExprKind::Free(_)
+            | ExprKind::Natural(_)
+            | ExprKind::ByteArray(_)
+            | ExprKind::String(_) => None,
             ExprKind::Sort(l) => (p == 0).then_some(Node::level(l)),
             ExprKind::App(a, c) => [Node::expr(a), Node::expr(c)].get(p).copied(),
             ExprKind::Lambda(name, a, c, _) | ExprKind::Pi(name, a, c, _) => {
@@ -457,6 +459,7 @@ fn key<'a>(
                 }
                 ExprKind::Projection(n, i, a) => ExprKind::Projection(name(n, b)?, i, expr(a, b)?),
                 ExprKind::Natural(v) => ExprKind::Natural(copy_bytes(v, bytes, b)?),
+                ExprKind::ByteArray(v) => ExprKind::ByteArray(copy_bytes(v, bytes, b)?),
                 ExprKind::String(v) => ExprKind::String(copy_bytes(v, bytes, b)?),
                 ExprKind::MData(v, wrapped) => {
                     ExprKind::MData(copy_bytes(v, bytes, b)?, expr(wrapped, b)?)
@@ -555,10 +558,12 @@ fn hash(key: &Key<'_>, b: &mut Budget) -> Result<u32, ResourceError> {
                     h.write_u32(l.slot())
                 }
             }
-            ExprKind::Natural(v) | ExprKind::String(v) => {
+            ExprKind::Natural(v) | ExprKind::String(v) | ExprKind::ByteArray(v) => {
                 b.charge_work(v.len() as u64 + 1)?;
                 h.write_u8(if matches!(k, ExprKind::Natural(_)) {
                     9
+                } else if matches!(k, ExprKind::ByteArray(_)) {
+                    12
                 } else {
                     10
                 });
@@ -592,7 +597,9 @@ fn matches(s: &Stores<'_>, key: &Key<'_>, id: u32, b: &mut Budget) -> Result<boo
         Key::Expr(kind) => {
             match kind {
                 ExprKind::Constant(_, v) => b.charge_work(v.len() as u64 + 1)?,
-                ExprKind::Natural(v) | ExprKind::String(v) => b.charge_work(v.len() as u64 + 1)?,
+                ExprKind::Natural(v) | ExprKind::String(v) | ExprKind::ByteArray(v) => {
+                    b.charge_work(v.len() as u64 + 1)?
+                }
                 ExprKind::MData(v, _) => b.charge_work(v.len() as u64 + 1)?,
                 _ => (),
             };

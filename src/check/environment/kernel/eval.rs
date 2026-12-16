@@ -403,6 +403,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 self.nat(lit)
             }
             ExprKind::String(_) => self.push(Val::Str(e)),
+            ExprKind::ByteArray(bytes) => self.expand_bytes(bytes),
             _ => no(),
         }
     }
@@ -468,6 +469,77 @@ impl<'e, 'w> Kernel<'e, 'w> {
         })();
         self.scratch_finish(res, [args])
     }
+    pub(super) fn byte_symbols(&mut self) -> R<[NameId; 7]> {
+        self.env
+            .byte_symbols(self.before, self.formation, self.names, self.b)?
+            .ok_or(KErr::Abort)
+    }
+
+    /// The exact checked closure fixes every constructor, its
+    /// universe arguments, and UInt8.ofNat : Nat → UInt8. No observer
+    /// result is assumed. Evaluation is delayed by thunk_general and
+    /// memoized by the ordinary source memo. Only this expansion shares
+    /// element applications, keyed exactly by their closed byte value.
+    #[inline(never)]
+    fn expand_bytes(&mut self, bytes: &[u8]) -> R<u32> {
+        let [_, uint, convert, nil, cons, array, wrap] = self.byte_symbols()?;
+        let ty_ci = self.const_info(uint)?;
+        let of_nat = self.const_info(convert)?;
+        let nil = self.const_info(nil)?;
+        let cons = self.const_info(cons)?;
+        let array = self.const_info(array)?;
+        let wrap = self.const_info(wrap)?;
+        self.b.charge_work(256 + bytes.len() as u64)?;
+        let zero = self.canon_level(LevelId::ZERO)?;
+        let nil_li = self.intern_li(nil, &[zero])?;
+        let cons_li = self.intern_li(cons, &[zero])?;
+        let array_li = self.intern_li(array, &[zero])?;
+        let ty = self.push(Val::Const {
+            ci: ty_ci,
+            li: 0,
+            spine: 0,
+        })?;
+        let type_arg = self.cell(0, ty, 0)?;
+        let mut tail = self.push(Val::Const {
+            ci: nil,
+            li: nil_li,
+            spine: type_arg,
+        })?;
+        let mut elements = [NONE; 256];
+        for &byte in bytes.iter().rev() {
+            self.step()?;
+            let element = &mut elements[usize::from(byte)];
+            if *element == NONE {
+                let lit = self.nat(NatLit::Small(u64::from(byte)))?;
+                let spine = self.cell(0, lit, 0)?;
+                *element = self.push(Val::Const {
+                    ci: of_nat,
+                    li: 0,
+                    spine,
+                })?;
+            }
+            let head = self.cell(type_arg, *element, 0)?;
+            let spine = self.cell(head, tail, 0)?;
+            tail = self.push(Val::Const {
+                ci: cons,
+                li: cons_li,
+                spine,
+            })?;
+        }
+        let spine = self.cell(type_arg, tail, 0)?;
+        let field = self.push(Val::Const {
+            ci: array,
+            li: array_li,
+            spine,
+        })?;
+        let spine = self.cell(0, field, 0)?;
+        self.push(Val::Const {
+            ci: wrap,
+            li: 0,
+            spine,
+        })
+    }
+
     /// Expand a string literal to `String.ofList [Char.ofNat c₁, …]` under the
     /// committed String certificate, as the existing route does.
     pub(super) fn expand_str(&mut self, e: ExprId) -> R<u32> {
@@ -769,25 +841,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let r = (|| loop {
             let value = self.vals[cur as usize];
             match value {
-                Val::Const { ci, li, spine } if self.const_view(ci)?.rec.is_some() => {
-                    match self.iota(ci, li, spine) {
-                        Ok(Some(next)) => match self.force(next) {
-                            Ok(n) => cur = n,
-                            Err(e) => break Err(e),
-                        },
-                        Ok(None) => break Ok(cur),
-                        Err(e) => break Err(e),
-                    }
-                }
-                Val::Const { ci, spine, .. } if self.const_view(ci)?.quot.is_some() => {
-                    match self.quot_reduce(ci, spine) {
-                        Ok(Some(next)) => match self.force(next) {
-                            Ok(n) => cur = n,
-                            Err(e) => break Err(e),
-                        },
-                        Ok(None) => break Ok(cur),
-                        Err(e) => break Err(e),
-                    }
+                Val::Const { ci, li, spine } => {
+                    let info = self.const_view(ci)?;
+                    let next = if info.rec.is_some() {
+                        self.iota(ci, li, spine)?
+                    } else if info.quot.is_some() {
+                        self.quot_reduce(ci, spine)?
+                    } else {
+                        None
+                    };
+                    let Some(next) = next else { break Ok(cur) };
+                    cur = self.force(next)?;
                 }
                 Val::Proj { x, idx, sci } => match self.whnf_core(x) {
                     Ok(xs) => match self.ctor_field(xs, idx, sci) {
@@ -808,7 +872,18 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.meta[v as usize].core = r;
         Ok(r)
     }
+    /// Introspection builds record the value under evaluation for the
+    /// depth-guard probe; production calls the body directly.
+    #[inline(always)]
     pub(super) fn whnf(&mut self, v: u32) -> R<u32> {
+        #[cfg(feature = "introspection")]
+        super::probe::whnf_enter(v);
+        let r = self.whnf_body(v);
+        #[cfg(feature = "introspection")]
+        super::probe::whnf_leave();
+        r
+    }
+    fn whnf_body(&mut self, v: u32) -> R<u32> {
         let v = self.force(v)?;
         let cached = self.meta[v as usize].whnf;
         if cached != NONE {

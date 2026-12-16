@@ -3,12 +3,29 @@
 use super::*;
 
 impl<'e, 'w> Kernel<'e, 'w> {
+    /// Bounds have been restored. A positive comparison can cross the
+    /// attempt cap between block flushes. Check before using its result,
+    /// preserving mandatory failures and any enclosing abort.
+    #[inline]
+    pub(super) fn check_argument_cap(&self, result: &R<bool>) -> R<()> {
+        match result {
+            Err(KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit) => Ok(()),
+            Err(KErr::Abort) if self.steps > self.limit => Ok(()),
+            _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
+            _ => Ok(()),
+        }
+    }
+
     /// Only a full probe with room in its enclosing bounds can start backoff.
     /// Return its private deadline so nested or short overruns cannot renew it.
     pub(super) fn begin_argument_congruence(&mut self) -> Option<u64> {
         let start = self.argument_steps();
         let full = start >= self.full_argument_probe_after;
-        let end = start.saturating_add(if full { ARGS_BUDGET } else { SYN_BUDGET });
+        let end = start.saturating_add(if full {
+            self.full_argument_allowance(ARGS_BUDGET)
+        } else {
+            SYN_BUDGET
+        });
         self.limit_arguments(end);
         full.then_some(end)
     }
@@ -19,6 +36,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if deadline.is_none_or(|end| now <= end) {
             return;
         }
+        // Count before backoff policy. A previous success can suppress
+        // backoff, but cannot make a later full overrun disappear.
+        self.full_argument_overruns = self.full_argument_overruns.saturating_add(1);
         if self.quot_types.is_none() {
             if self.ordinary_argument_success || self.bounds.arguments != u64::MAX {
                 return;
@@ -110,7 +130,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let result = match result {
             Err(e @ (KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit)) => Err(e),
             Err(KErr::Abort) if self.steps > self.limit => Err(KErr::Abort),
-            _ if self.steps > step_cap() => step_limit(),
+            _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
             Err(KErr::Unsupported | KErr::Abort) | Ok(false) => Ok(false),
             result => result,
         };
@@ -176,14 +196,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         })();
         self.restore_bounds(saved);
         self.binders.truncate(depth);
-        // Preserve the exact exhaustion signal before the existing post-probe
-        // boundary check. Mandatory failures keep their existing precedence.
-        match &result {
-            Err(KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit) => {}
-            Err(KErr::Abort) if self.steps > self.limit => {}
-            _ if self.steps > step_cap() => return step_limit(),
-            _ => {}
-        }
+        self.check_argument_cap(&result)?;
         match result {
             Ok(true) => {
                 self.argument_congruence_succeeded();
@@ -195,7 +208,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             // Respect the whole attempt's guard even if reached inside this
             // optional route. It abandons the value kernel, not the declaration.
-            Err(KErr::Unsupported) if self.steps <= step_cap() => {
+            Err(KErr::Unsupported)
+                if !over_step_cap(self.steps, self.natural_store.completions) =>
+            {
                 // Skip only this optional route for these two values in this
                 // attempt. Ordinary delta still has to establish conversion.
                 self.remember_failed_argument_probe(a, c)?;
@@ -274,7 +289,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 Err(error)
             }
             Err(KErr::Abort) if self.steps > self.limit => Err(KErr::Abort),
-            _ if self.steps > step_cap() => step_limit(),
+            _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
             Err(KErr::Abort) => Ok(false),
             result => result,
         }

@@ -469,6 +469,7 @@ impl Expressions {
                         ExprKind::Sort(_)
                         | ExprKind::Constant(..)
                         | ExprKind::Natural(_)
+                        | ExprKind::ByteArray(_)
                         | ExprKind::String(_) => Some(id),
                         kind => {
                             // This descriptor belongs to the immutable source node.

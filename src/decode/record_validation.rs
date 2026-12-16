@@ -32,7 +32,7 @@ pub(crate) fn root_fields(seen: u64, extension: bool) -> (bool, bool) {
                     b"str" | b"num" => Some(b"in"),
                     b"succ" | b"max" | b"imax" | b"param" => Some(b"il"),
                     b"bvar" | b"sort" | b"const" | b"app" | b"lam" | b"forallE" | b"letE"
-                    | b"proj" | b"natVal" | b"strVal" | b"mdata" => Some(b"ie"),
+                    | b"proj" | b"natVal" | b"strVal" | b"byteArrayVal" | b"mdata" => Some(b"ie"),
                     _ => None,
                 };
             }

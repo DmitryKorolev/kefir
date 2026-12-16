@@ -447,6 +447,9 @@ impl<'a> Printer<'a> {
                 let _ = self.output.token(number);
                 let _ = self.output.token(b"\n");
             }
+            ExprKind::ByteArray(_) => {
+                let _ = self.output.token(b"byteArray\n");
+            }
             ExprKind::String(text) => {
                 let _ = self.output.token(b"string ");
                 // Installation validated the whole payload. Decode only the

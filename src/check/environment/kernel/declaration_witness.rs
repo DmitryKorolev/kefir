@@ -289,6 +289,17 @@ impl Kernel<'_, '_> {
         }
         // Spend the additional depth only once along each path. Ordinary
         // constructor and proof-field guards still decide every child.
+        if expand_literals
+            && schedule.renovation_concrete
+            && self.exprs.has_byte_literal()
+            && self.env.is_byte_family(info.canon, self.names, self.b)?
+            && let Some([byte_family, ..]) =
+                self.env
+                    .byte_symbols(self.before, self.formation, self.names, self.b)?
+            && self.canon(byte_family)? == info.canon
+        {
+            expanded = true;
+        }
         let depth = if expanded {
             STRING_CONSTRUCTOR_DEPTH
         } else {

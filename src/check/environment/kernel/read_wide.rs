@@ -53,22 +53,43 @@ impl Kernel<'_, '_> {
             .rev()
             .find(|(_, word)| **word != 0)
             .map_or(0, |(i, word)| i as u32 * 64 + 64 - word.leading_zeros());
-        // One upfront charge covers a single streaming parent walk and value
-        // collection, even on a miss or failed capture. No per-hop Budget calls.
-        self.steps_by(u64::from(highest + reads))?;
-        let mut walk = env;
+        // The selected indices increase in both paths. Only the parent
+        // traversal between successive reads changes on deep attempts.
         let mut values = [0; 16];
-        let mut used = 0;
-        for position in 0..highest {
-            if walk == 0 {
-                return Ok(original);
+        if self.steps >= DEEP_READ_START {
+            self.steps_by(2 * u64::from(reads))?;
+            let (mut walk, mut pos, mut used) = (env, 0, 0);
+            for (word, mut bits) in mask.into_iter().enumerate() {
+                while bits != 0 {
+                    let index = word as u32 * 64 + bits.trailing_zeros();
+                    bits &= bits - 1;
+                    walk = self.ancestor(walk, index - pos)?;
+                    if walk == 0 {
+                        return Ok(original);
+                    }
+                    let n = self.envs[walk as usize];
+                    values[used] = n.val;
+                    used += 1;
+                    walk = n.parent;
+                    pos = index + 1;
+                }
             }
-            let node = self.envs[walk as usize];
-            if mask[(position / 64) as usize] & (1u64 << (position % 64)) != 0 {
-                values[used] = node.val;
-                used += 1;
+        } else {
+            self.steps_by(u64::from(highest + reads))?;
+            let mut walk = env;
+
+            let mut used = 0;
+            for position in 0..highest {
+                if walk == 0 {
+                    return Ok(original);
+                }
+                let node = self.envs[walk as usize];
+                if mask[(position / 64) as usize] & (1u64 << (position % 64)) != 0 {
+                    values[used] = node.val;
+                    used += 1;
+                }
+                walk = node.parent;
             }
-            walk = node.parent;
         }
         // Full memo-key equality checks both values, exact source and universes;
         // a hash collision never supplies an equality or checkedness fact.

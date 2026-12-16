@@ -14,6 +14,7 @@ use crate::resource::{
 #[cfg(target_pointer_width = "64")]
 use std::mem::size_of;
 
+pub(crate) mod consumer;
 mod copied_proposition;
 mod inductives;
 mod quotients;
@@ -32,7 +33,7 @@ pub(crate) struct State {
 }
 // Declaration entries remain unchanged.
 #[cfg(target_pointer_width = "64")]
-const _: [(); 1248 + size_of::<theorem_judgments::RootCaches>()] = [(); size_of::<State>()];
+const _: [(); 1392 + size_of::<theorem_judgments::RootCaches>()] = [(); size_of::<State>()];
 fn unsupported() -> FailureReport {
     FailureReport {
         outcome: FailureOutcome::Decline,
@@ -340,6 +341,26 @@ impl State {
         };
         result
     }
+    /// A reader introduced after a literal escaped in a definition could
+    /// otherwise reduce without ever forcing its argument. Recheck the current
+    /// committed prefix before any new judgment, including theorem reuse.
+    fn guard_byte_readers(
+        &self,
+        decoder: &Decoder,
+        budget: &mut Budget,
+    ) -> Result<(), FailureReport> {
+        if decoder.syntax().2.has_byte_literal()
+            && self
+                .environment
+                .byte_symbols(self.environment.len(), None, decoder.syntax().0, budget)
+                .map_err(ResourceError::failure_report)?
+                .is_none()
+        {
+            return Err(unsupported());
+        }
+        Ok(())
+    }
+
     fn check_inner(
         &mut self,
         request: &Request<'_>,
@@ -348,6 +369,7 @@ impl State {
         budget: &mut Budget,
         axiom_policy: crate::AxiomPolicy,
     ) -> Result<Admission, FailureReport> {
+        self.guard_byte_readers(decoder, budget)?;
         budget
             .charge_work(1)
             .map_err(ResourceError::failure_report)?;

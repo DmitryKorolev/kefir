@@ -6,6 +6,9 @@ use crate::check::environment::{Environment, StoredKind, view};
 
 const WAYS: usize = 8;
 const INITIAL_WORDS: usize = 1 << 16;
+// Relocation can preserve only producers still resident in
+// their eight-way sets. Grow before the first table is under pressure.
+const GROW_AT_SLOTS: usize = INITIAL_WORDS / 4;
 const LARGE_WORDS: usize = 1 << 19;
 
 #[derive(Default)]
@@ -203,7 +206,7 @@ impl CommittedSlots {
                 return Ok(());
             }
         }
-        let words = if slot < INITIAL_WORDS {
+        let words = if slot < GROW_AT_SLOTS {
             INITIAL_WORDS
         } else {
             LARGE_WORDS

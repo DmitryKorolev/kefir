@@ -688,7 +688,7 @@ fn slow(line: &[u8], roots: &mut Vec<(u32, u8)>) -> Option<Line> {
             }
         }
         if !known
-            && !["sort", "const", "natVal", "strVal", "bvar"]
+            && !["sort", "const", "natVal", "strVal", "byteArrayVal", "bvar"]
                 .iter()
                 .any(|k| v.get(k).is_some())
         {

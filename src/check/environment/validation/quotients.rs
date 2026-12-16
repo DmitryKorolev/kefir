@@ -169,6 +169,7 @@ impl State {
         decoder: &mut Decoder,
         budget: &mut Budget,
     ) -> Result<Admission, FailureReport> {
+        self.guard_byte_readers(decoder, budget)?;
         budget
             .charge_work(1)
             .map_err(ResourceError::failure_report)?;

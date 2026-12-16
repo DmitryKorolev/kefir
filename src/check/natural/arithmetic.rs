@@ -779,6 +779,118 @@ pub(crate) fn binary_arithmetic(
     b: &mut Budget,
     retained: &mut u64,
 ) -> Result<BinaryNat, Error> {
+    binary_arithmetic_in(op, left, right, b, retained, false)?
+        .ok_or(ResourceError::Invariant.into())
+}
+
+fn accumulate(out: &mut [u64], add: &[u64]) -> Result<(), Error> {
+    let add = trimmed(add);
+    if out.len() < add.len() {
+        return Err(ResourceError::Invariant.into());
+    }
+    let mut c = 0u128;
+    for (dst, &src) in out.iter_mut().zip(add) {
+        c += *dst as u128 + src as u128;
+        *dst = c as u64;
+        c >>= 64;
+    }
+    for x in &mut out[add.len()..] {
+        if c == 0 {
+            return Ok(());
+        }
+        c += *x as u128;
+        *x = c as u64;
+        c >>= 64;
+    }
+    if c != 0 {
+        return Err(ResourceError::Invariant.into());
+    }
+    Ok(())
+}
+fn limb_sum(x: &[u64], y: &[u64]) -> Result<Vec<u64>, Error> {
+    let mut out = output(x.len().max(y.len()) + 1)?;
+    out[..x.len()].copy_from_slice(x);
+    accumulate(&mut out, y)?;
+    Ok(out)
+}
+fn deduct(out: &mut [u64], y: &[u64]) -> Result<(), Error> {
+    let y = trimmed(y);
+    if out.len() < y.len() {
+        return Err(ResourceError::Invariant.into());
+    }
+    let mut borrow = false;
+    for (dst, &v) in out.iter_mut().zip(y) {
+        (*dst, borrow) = dst.borrowing_sub(v, borrow);
+    }
+    for x in &mut out[y.len()..] {
+        if !borrow {
+            break;
+        }
+        (*x, borrow) = x.overflowing_sub(1);
+    }
+    if borrow {
+        return Err(ResourceError::Invariant.into());
+    }
+    Ok(())
+}
+/// Little-endian product. Each schoolbook column fits u128 because
+/// (2^64-1)^2 + 2(2^64-1) = 2^128-1. The caller reserves the full
+/// recursive schedule before entry.
+fn limb_product(x: &[u64], y: &[u64]) -> Result<Vec<u64>, Error> {
+    let (x, y) = (trimmed(x), trimmed(y));
+    let (x, y) = if x.len() < y.len() { (y, x) } else { (x, y) };
+    if y.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = output(x.len() + y.len())?;
+    if y.len() >= 96 {
+        if x.len() >= 2 * y.len() {
+            for (i, chunk) in x.chunks(y.len()).enumerate() {
+                accumulate(&mut out[i * y.len()..], &limb_product(chunk, y)?)?;
+            }
+            return Ok(out);
+        }
+        let h = x.len() / 2;
+        let (xl, xh) = x.split_at(h);
+        let (yl, yh) = y.split_at(h);
+        let low = limb_product(xl, yl)?;
+        let high = limb_product(xh, yh)?;
+        let mut mid = limb_product(&limb_sum(xl, xh)?, &limb_sum(yl, yh)?)?;
+        // The two subtractions leave xl*yh + xh*yl, always nonnegative.
+        deduct(&mut mid, &low)?;
+        deduct(&mut mid, &high)?;
+        out[..low.len()].copy_from_slice(&low);
+        out[2 * h..2 * h + high.len()].copy_from_slice(&high);
+        accumulate(&mut out[h..], &mid)?;
+        return Ok(out);
+    }
+    for (i, &v) in y.iter().enumerate() {
+        if v == 0 {
+            continue;
+        }
+        let mut carry = 0u128;
+        for (dst, &u) in out[i..i + x.len()].iter_mut().zip(x) {
+            let w = u as u128 * v as u128 + *dst as u128 + carry;
+            *dst = w as u64;
+            carry = w >> 64;
+        }
+        out[i + x.len()] = carry as u64;
+    }
+    Ok(out)
+}
+fn product_price(x: u64, y: u64) -> u64 {
+    let (m, n) = (x.div_ceil(64), y.div_ceil(64));
+    128 * (m + 2) * (n + 2) + 1024 * (m + n + 16)
+}
+/// None only withholds an unaffordable optional power before execution.
+pub(crate) fn binary_arithmetic_in(
+    op: Operation,
+    left: &BinaryNat,
+    right: &BinaryNat,
+    b: &mut Budget,
+    retained: &mut u64,
+    argument_probe: bool,
+) -> Result<Option<BinaryNat>, Error> {
     // Both potential u64-to-BigUint temporaries remain covered until drop.
     let mut scratch = 0;
     reserve_more(64, &mut scratch, b)?;
@@ -816,7 +928,7 @@ pub(crate) fn binary_arithmetic(
                 b.charge_work(work)?;
                 reserve_more(space, &mut scratch, b)?;
                 let value = native(shift, &[1], &[])?.ok_or(ResourceError::Invariant)?;
-                return keep_limbs(value, b, retained);
+                return keep_limbs(value, b, retained).map(Some);
             }
         }
         if op == Operation::Mul && ab.min(bb) > 0 && ab.max(bb) > SCALAR_FORMAT_BITS {
@@ -836,30 +948,82 @@ pub(crate) fn binary_arithmetic(
                 b.charge_work(work)?;
                 reserve_more(space, &mut scratch, b)?;
                 let product = native(shift, value.limbs(), &[])?.ok_or(ResourceError::Invariant)?;
-                return keep_limbs(product, b, retained);
+                return keep_limbs(product, b, retained).map(Some);
             }
         }
-        if let Some((factor, exponent)) = wide_scalar_power
-            && !operation_plan(op, left, right).is_ok_and(|(_, space, work)| {
-                b.has_work_headroom(work) && b.has_storage_headroom(space)
-            })
-        {
-            let value = if let Ok((space, work)) = plans::wide_scalar_power(ab, exponent)
-                && b.has_work_headroom(work)
-                && b.has_storage_headroom(space)
+        if let Some((factor, exponent)) = wide_scalar_power {
+            // Compare complete quotes before executing any product.
+            // Pricing each square at the final width can exhaust a run of
+            // individually affordable powers. Keep the general plan on ties.
+            let fits = |space, work| b.has_work_headroom(work) && b.has_storage_headroom(space);
+            let general = operation_plan(op, left, right)
+                .ok()
+                .filter(|&(_, space, work)| fits(space, work));
+            if let Ok((space, work)) = plans::wide_scalar_power(ab, exponent)
+                && fits(space, work)
+                && general.as_ref().is_none_or(|&(_, _, cost)| work < cost)
             {
                 b.charge_work(work)?;
                 reserve_more(space, &mut scratch, b)?;
-                square_power(factor, exponent)
-            } else {
+                return keep_big(&square_power(factor, exponent), b, retained).map(Some);
+            }
+            if general.is_none() {
                 // The final width dominates each scalar step and the bounded
                 // planning pass. No square from the refused plan was run.
                 let limbs = (ab * u64::from(exponent)).div_ceil(32);
                 b.charge_work(plans::mul(&[64, limbs + 4, u64::from(exponent) + 1])?)?;
                 reserve_more(plans::mul(&[64, limbs + 4])?, &mut scratch, b)?;
-                scalar_power(factor as usize, exponent)
-            };
-            return keep_big(&value, b, retained);
+                return keep_big(&scalar_power(factor as usize, exponent), b, retained).map(Some);
+            }
+        }
+        const MAX_DIRECT: u64 = 1 << 22;
+        if op == Operation::Mul
+            && ab.min(bb) > 1024
+            && ab.max(bb) <= MAX_DIRECT
+            && ab + bb <= MAX_DIRECT
+        {
+            b.charge_work(product_price(ab, bb))?;
+            reserve_more(
+                576 * (ab.div_ceil(64) + bb.div_ceil(64) + 16),
+                &mut scratch,
+                b,
+            )?;
+            return keep_limbs(
+                limb_product(trimmed(left.limbs()), trimmed(right.limbs()))?,
+                b,
+                retained,
+            )
+            .map(Some);
+        }
+        if let Some(e) = wide_exponent
+            && ab > 32
+            && let Some(bits) = product_bits
+            && bits <= MAX_DIRECT
+        {
+            let mut work = 0;
+            let mut width = ab;
+            for k in (0..e.ilog2()).rev() {
+                work += product_price(width, width);
+                width *= 2;
+                if e >> k & 1 != 0 {
+                    work += product_price(width, ab);
+                    width += ab;
+                }
+            }
+            if argument_probe && !b.work_quote_fits(work)? {
+                return Ok(None);
+            }
+            b.charge_work(work)?;
+            reserve_more(576 * (bits.div_ceil(64) + 16), &mut scratch, b)?;
+            let base = trimmed(left.limbs());
+            let mut v = copy(base)?;
+            for k in (0..e.ilog2()).rev() {
+                v = limb_product(trimmed(&v), trimmed(&v))?;
+                if e >> k & 1 != 0 {
+                    v = limb_product(trimmed(&v), base)?;
+                }
+            }
+            return keep_limbs(v, b, retained).map(Some);
         }
         let asymmetric = op == Operation::Mul
             && ab.min(bb) > 0
@@ -877,6 +1041,16 @@ pub(crate) fn binary_arithmetic(
         } else {
             operation_plan(op, left, right)?
         };
+        // The affordable shift and scalar alternatives have already
+        // run. Withhold only before admission. A real charging error
+        // must still propagate, even during a speculative comparison.
+        if argument_probe
+            && ab > SCALAR_FORMAT_BITS
+            && wide_exponent.is_some()
+            && !b.work_quote_fits(work)?
+        {
+            return Ok(None);
+        }
         // The plan's space covers every native output buffer before it is
         // allocated: at most the longer operand plus one limb, or the exact
         // shifted or separated width.
@@ -889,17 +1063,17 @@ pub(crate) fn binary_arithmetic(
                 (right, left)
             };
             if let Some(product) = separated_product(long.limbs(), short.limbs(), b)? {
-                return keep_limbs(product, b, retained);
+                return keep_limbs(product, b, retained).map(Some);
             }
         }
         if let Some(value) = native(action, left.limbs(), right.limbs())? {
-            return keep_limbs(value, b, retained);
+            return keep_limbs(value, b, retained).map(Some);
         }
         // Backend: both limb operands stay alive beside their BigUint copies.
         let both = plans::add(&[conversion_bytes(left)?, conversion_bytes(right)?])?;
         reserve_more(both, &mut scratch, b)?;
         let (a, z) = (left.to_biguint()?, right.to_biguint()?);
-        keep_big(&apply(action, &a, &z), b, retained)
+        keep_big(&apply(action, &a, &z), b, retained).map(Some)
     })();
     b.release(scratch)?;
     result

@@ -155,6 +155,14 @@ impl Open {
         Ok(false)
     }
 
+    // The primary and overflow queues normally supply the exact original
+    // body witness. Saturation only selects a direct probe. It cannot
+    // establish that any particular application has been checked.
+    pub(in super::super) fn needs_body_probe(&self, work: u64) -> bool {
+        (super::MIN_WORK..EXPENSIVE).contains(&work)
+            && (work < super::OPEN_MIN_WORK || self.pending.len() == PENDING)
+    }
+
     pub(in super::super) fn can_stage_overflow(&self) -> bool {
         self.pending.len() == PENDING && self.pending_overflow.len() < EXTRA_PENDING
     }

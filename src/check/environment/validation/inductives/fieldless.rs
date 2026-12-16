@@ -620,6 +620,7 @@ impl State {
         decoder: &mut Decoder,
         budget: &mut Budget,
     ) -> Result<Admission, FailureReport> {
+        self.guard_byte_readers(decoder, budget)?;
         if request.types.iter().any(|family| family.num_nested != 0) {
             return self.check_original_nested(request, ordinal, decoder, budget);
         }

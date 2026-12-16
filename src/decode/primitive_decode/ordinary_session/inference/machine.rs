@@ -246,6 +246,7 @@ impl Machine {
                             };
                             *pending = Some(Inferred { ty, path: incoming });
                         }
+                        ExprKind::ByteArray(_) => return Err(Stop::Unsupported),
                         ExprKind::String(bytes) => {
                             if bytes.len() > crate::resource::profile::RECORD_BYTES {
                                 crate::decode::primitive_decode::ordinary_session::inference::machine::probe("string-oversize");

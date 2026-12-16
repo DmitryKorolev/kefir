@@ -429,6 +429,8 @@ impl GraphRetention {
             logical(count) * crate::resource::charged::bytes::<crate::syntax::levels::Level>()
         };
         // Borrowed metadata and speculative/failed-route receipts never escape.
+        let jumps = std::mem::take(&mut k.ancestor_links);
+        drop_vec(k, jumps)?;
         let views = std::mem::take(&mut k.consts);
         drop_vec(k, views)?;
         let failures = std::mem::take(&mut k.args_fail);

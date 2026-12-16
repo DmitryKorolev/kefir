@@ -50,6 +50,8 @@ mod levels;
 mod natural;
 mod node_index;
 use node_index::{NodeIndex, Probe};
+#[cfg(feature = "introspection")]
+mod describe;
 mod reduce;
 mod table;
 mod values;
@@ -201,8 +203,21 @@ fn step_cap() -> u64 {
 }
 /// Work is charged to the mandatory budget in blocks of this many steps.
 const CHARGE_BLOCK: u64 = 4096;
+
+/// Only completed wide results installed in this attempt earn progress.
+/// Test the common case first. Nested limits are always checked separately.
+#[inline]
+fn over_step_cap(steps: u64, completed: u64) -> bool {
+    let base = step_cap();
+    steps > base && (steps > (1 << 32) || steps - base > completed.saturating_mul(CHARGE_BLOCK))
+}
+/// Keep the deep-read table off short attempts.
+const DEEP_READ_START: u64 = 1 << 20;
 /// Step allowance for trying a shared head's arguments before unfolding it.
 const ARGS_BUDGET: u64 = 1 << 14;
+/// Only full local argument timeouts can select late recovery.
+const LATE_ARGUMENT_OVERRUNS: u16 = 1024;
+const LATE_ARGUMENT_BUDGET: u64 = 1 << 20;
 /// Maximum number of ordered scheduling facts in one declaration attempt.
 const MAX_FAILED_ARGUMENT_PROBES: usize = 1 << 17;
 /// Allowance for reducing a let-bound operand to a literal before `lazy_delta`
@@ -290,6 +305,63 @@ mod probe {
         // root spans are separately reported, never summed as exclusive work.
         static RECURSOR: Cell<[u64; 6]> = const { Cell::new([0; 6]) };
         static RECURSOR_DEPTH: Cell<u32> = const { Cell::new(0) };
+        // Native Nat folds: folded, withheld because the closedness query
+        // found the operands open, withheld by the let-fold budget, an
+        // operand that is not a literal (left, right), literal-arithmetic
+        // limit. A let-budget refusal also counts as a non-literal operand.
+        static FOLD: Cell<[u64; 6]> = const { Cell::new([0; 6]) };
+        // Closedness-query exits: local reached, free syntax, missing
+        // capture, visit cap (admits), worklist full (admits), wide term or
+        // spine (admits), complete (admits).
+        static QUERY: Cell<[u64; 7]> = const { Cell::new([0; 7]) };
+        /// Values under evaluation as a ring indexed by evaluation depth:
+        /// slot `d % WHNF_RING` holds the value entered at depth `d`, so the
+        /// innermost `WHNF_RING` frames are always present. Fixed storage:
+        /// probes must not allocate inside allocation-free kernel paths.
+        static WHNF: std::cell::RefCell<([u32; WHNF_RING], usize)> =
+            const { std::cell::RefCell::new(([0; WHNF_RING], 0)) };
+        /// First depth-guard trip of the attempt, already rendered.
+        pub(super) static DEPTH: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    pub(super) const WHNF_RING: usize = 4096;
+    #[inline(always)]
+    pub(super) fn whnf_enter(v: u32) {
+        WHNF.with(|r| {
+            let mut r = r.borrow_mut();
+            let depth = r.1;
+            r.0[depth % WHNF_RING] = v;
+            r.1 = depth + 1;
+        });
+    }
+    #[inline(always)]
+    pub(super) fn whnf_leave() {
+        WHNF.with(|r| {
+            let mut r = r.borrow_mut();
+            r.1 = r.1.saturating_sub(1);
+        });
+    }
+    /// The total evaluation depth and its innermost frames, outermost first.
+    pub(super) fn whnf_frames() -> (usize, Vec<u32>) {
+        WHNF.with(|r| {
+            let r = r.borrow();
+            let start = r.1.saturating_sub(WHNF_RING);
+            (r.1, (start..r.1).map(|d| r.0[d % WHNF_RING]).collect())
+        })
+    }
+    pub(super) fn fold(slot: usize) {
+        FOLD.with(|c| {
+            let mut v = c.get();
+            v[slot] = v[slot].saturating_add(1);
+            c.set(v);
+        });
+    }
+    pub(super) fn query(slot: usize) {
+        QUERY.with(|c| {
+            let mut v = c.get();
+            v[slot] = v[slot].saturating_add(1);
+            c.set(v);
+        });
     }
     pub(super) fn recursor_begin() -> bool {
         RECURSOR.with(|c| {
@@ -330,6 +402,10 @@ mod probe {
     ) {
         let site = SITE.with(|c| c.take());
         let recursor = RECURSOR.with(|c| c.replace([0; 6]));
+        let fold = FOLD.with(|c| c.replace([0; 6]));
+        let query = QUERY.with(|c| c.replace([0; 7]));
+        let depth = DEPTH.with(|c| c.borrow_mut().take());
+        WHNF.with(|c| c.borrow_mut().1 = 0);
         let n = ATTEMPT.with(|c| {
             c.set(c.get() + 1);
             c.get()
@@ -338,11 +414,25 @@ mod probe {
             return;
         }
         let at = site.map_or(0, |l| l.line());
+        let file = site.map_or("-", |l| l.file());
         let ok = result.is_ok();
         let error = result.as_ref().err();
         eprintln!(
-            "KERNEL attempt={n} name={name} ok={ok} steps={steps} error={error:?} fallback_line={at}"
+            "KERNEL attempt={n} name={name} ok={ok} steps={steps} error={error:?} fallback_line={at} fallback_site={file}:{at}"
         );
+        let [folded, open, let_budget, left, right, literal] = fold;
+        eprintln!(
+            "KERNEL   folds folded={folded} withheld_open={open} withheld_let_budget={let_budget} left_not_literal={left} right_not_literal={right} literal_limit={literal}"
+        );
+        let [local, free, missing, cap, full, wide, complete] = query;
+        eprintln!(
+            "KERNEL   closedness local={local} free={free} missing_capture={missing} cap={cap} worklist_full={full} wide={wide} complete={complete}"
+        );
+        if let Some(depth) = depth {
+            for line in depth.lines() {
+                eprintln!("KERNEL   depth_guard {line}");
+            }
+        }
         for (t, lookups, hits, off) in tables {
             eprintln!("KERNEL   table={t} lookups={lookups} hits={hits} off={off}");
         }
@@ -780,6 +870,14 @@ pub(crate) struct Kernel<'e, 'w> {
     /// never whether a fold is correct. Saved and restored around each
     /// operand reduction, so it is balanced on every exit.
     nat_fold_nesting: u32,
+    ancestor_links: Vec<(u32, u32)>,
+    // Active only during a single optional recovery, never retained.
+    fold_recovery_end: u64,
+    recovering_fold: bool,
+    /// Dynamic extent of a validated 1 ≤ n right operand observation.
+    /// Scheduling only, nested calls inherit it and no graph retains it.
+    testing_nonzero: bool,
+    fold_recovery_left: u64,
     neutral_head_only: bool,
     /// Scheduling only, reset at every new attempt. A failed full comparison
     /// of captures has no bearing on equality of the source terms.
@@ -790,6 +888,8 @@ pub(crate) struct Kernel<'e, 'w> {
     capture_misses: [u64; 8],
     /// Scheduling of optional same-head probes in this attempt only.
     full_argument_probe_after: u64,
+    // Scheduling evidence only. Never transferred with a retained graph.
+    full_argument_overruns: u16,
     // An ordinary attempt that has settled an outer argument comparison
     // keeps full opportunities. This scheduling bit is never retained.
     ordinary_argument_success: bool,
@@ -936,10 +1036,16 @@ impl<'e, 'w> Kernel<'e, 'w> {
             limit: u64::MAX,
             natural_probe_depth: 0,
             nat_fold_nesting: 0,
+            ancestor_links: Vec::new(),
+            fold_recovery_end: 0,
+            recovering_fold: false,
+            testing_nonzero: false,
+            fold_recovery_left: 1 << 22,
             neutral_head_only: false,
             full_capture_after: 0,
             capture_misses: [0; 8],
             full_argument_probe_after: 0,
+            full_argument_overruns: 0,
             ordinary_argument_success: false,
             ordinary_argument_overrun: false,
             bounds: ProbeBounds {
@@ -995,6 +1101,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
             next: NONE,
         });
         Ok(())
+    }
+
+    /// The late ceiling includes the ordinary shared-prefix margin. Each
+    /// caller still intersects this allowance with both enclosing limits.
+    #[inline]
+    fn full_argument_allowance(&self, ordinary: u64) -> u64 {
+        if self.full_argument_overruns >= LATE_ARGUMENT_OVERRUNS {
+            LATE_ARGUMENT_BUDGET
+        } else {
+            ordinary
+        }
     }
 
     fn argument_steps(&self) -> u64 {
@@ -1090,8 +1207,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.env_lossy.review();
         self.val_index.review();
         self.cell_index.review();
-        if self.steps > step_cap() {
+        if over_step_cap(self.steps, self.natural_store.completions) {
             return step_limit();
+        }
+        // A stall can abandon only speculative work. The flush and the
+        // mandatory attempt limit always take precedence.
+        if self.recovering_fold && self.steps > self.fold_recovery_end {
+            return Err(KErr::Abort);
         }
         Ok(())
     }
@@ -1100,6 +1222,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let probe = 0u8;
         let used = self.stack_base.abs_diff(std::ptr::addr_of!(probe) as usize);
         if self.depth >= MAX_DEPTH || (self.stack_base != 0 && used > STACK_BUDGET) {
+            #[cfg(feature = "introspection")]
+            self.probe_depth_guard(used);
             return no();
         }
         // Count the frame only once the step is allowed, so an error here

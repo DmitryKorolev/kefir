@@ -1,5 +1,5 @@
-//! One fixed-manifest query over immutable original stores. Completed expression
-//! pairs only; raw binders are never opened, so depth is not part of the key.
+//! One fixed-manifest query over immutable original stores. All obligations must succeed together.
+//! No partial result is published; raw binders are never opened, so depth is not part of the key.
 use super::manifest;
 use crate::resource::{Budget, ResourceError};
 use crate::syntax::expressions::{ExprId, Expressions};
@@ -198,6 +198,29 @@ impl Scan {
         });
         Ok(())
     }
+    fn retire(self, b: &mut Budget) -> Result<(), ResourceError> {
+        let frames = self.frames.len();
+        let bytes = self.frames.capacity() * crate::resource::charged::bytes::<Frame>()
+            + self.pairs.capacity() * crate::resource::charged::bytes::<Pair>();
+        drop(self);
+        let storage = b.release(bytes as u64);
+        let frames = b.release_frames(frames);
+        storage.and(frames)
+    }
+}
+trait Walk {
+    const POSTORDER: bool;
+    fn finished(&self) -> bool;
+    fn push(
+        &mut self,
+        expected: u32,
+        actual: u32,
+        mode: u32,
+        b: &mut Budget,
+    ) -> Result<(), ResourceError>;
+    fn pop(&mut self) -> Option<Frame>;
+    fn seen(&mut self, pair: Pair, b: &mut Budget) -> Result<bool, ResourceError>;
+    fn complete(&mut self, pair: Pair, b: &mut Budget) -> Result<(), ResourceError>;
     fn level_children(
         &mut self,
         [tag, a, c]: [u32; 3],
@@ -227,11 +250,11 @@ impl Scan {
         b: &mut Budget,
     ) -> Result<bool, ResourceError> {
         self.push(expected, actual.slot(), 0, b)?;
-        while let Some(Frame { pair, mode }) = self.frames.pop() {
+        while let Some(Frame { pair, mode }) = self.pop() {
             b.release_frames(1)?;
             b.charge_work(1)?;
             if mode == 1 {
-                self.insert(pair, b)?;
+                self.complete(pair, b)?;
                 continue;
             }
             if mode == 2 {
@@ -253,13 +276,15 @@ impl Scan {
                 }
                 continue;
             }
-            if self.contains(pair, b)? {
+            if self.seen(pair, b)? {
                 continue;
             }
             let actual = e.resolve_slot(pair.actual, b)?;
             let kind = e.get(actual, b)?.kind(e, l, b)?;
             // Completion is below every child (including exact universe checks).
-            self.push(pair.expected, pair.actual, 1, b)?;
+            if Self::POSTORDER {
+                self.push(pair.expected, pair.actual, 1, b)?;
+            }
             match (tag, kind) {
                 (0, ExprKind::Bound(x)) if a == x => {}
                 (7, ExprKind::Natural(value)) | (9, ExprKind::String(value)) => {
@@ -299,17 +324,126 @@ impl Scan {
                 _ => return Ok(false),
             }
         }
-        Ok(true)
+        Ok(self.finished())
     }
-    fn retire(self, b: &mut Budget) -> Result<(), ResourceError> {
-        let frames = self.frames.len();
-        let bytes = self.frames.capacity() * crate::resource::charged::bytes::<Frame>()
-            + self.pairs.capacity() * crate::resource::charged::bytes::<Pair>();
-        drop(self);
-        let storage = b.release(bytes as u64);
-        let frames = b.release_frames(frames);
-        storage.and(frames)
+}
+
+impl Walk for Scan {
+    const POSTORDER: bool = true;
+    fn finished(&self) -> bool {
+        self.frames.is_empty()
     }
+    fn push(
+        &mut self,
+        expected: u32,
+        actual: u32,
+        mode: u32,
+        b: &mut Budget,
+    ) -> Result<(), ResourceError> {
+        Scan::push(self, expected, actual, mode, b)
+    }
+    fn pop(&mut self) -> Option<Frame> {
+        self.frames.pop()
+    }
+    fn seen(&mut self, pair: Pair, b: &mut Budget) -> Result<bool, ResourceError> {
+        self.contains(pair, b)
+    }
+    fn complete(&mut self, pair: Pair, b: &mut Budget) -> Result<(), ResourceError> {
+        self.insert(pair, b)
+    }
+}
+
+// The byte pin uses the same structural comparison with a small, query-local
+// worklist. One root, one immutable syntax store, no opened binders. Every
+// obligation is conjunctive. Once a pair is visited, all its children must
+// succeed before the root can return true. No individual match is exported.
+// A collision can only require another visit. On saturation discard the
+// entire partial comparison and retry the original growable walk.
+struct Inline {
+    stack: [Frame; 96],
+    len: usize,
+    visited: [Pair; 128],
+    remaining: u32,
+    retry: bool,
+}
+impl Walk for Inline {
+    const POSTORDER: bool = false;
+    fn finished(&self) -> bool {
+        !self.retry && self.len == 0
+    }
+    fn push(
+        &mut self,
+        expected: u32,
+        actual: u32,
+        mode: u32,
+        b: &mut Budget,
+    ) -> Result<(), ResourceError> {
+        if self.len == self.stack.len() || self.remaining == 0 {
+            self.retry = true;
+            return Ok(());
+        }
+        self.remaining -= 1;
+        b.charge_work(1)?;
+        b.reserve_frames(1)?;
+        self.stack[self.len] = Frame {
+            pair: Pair { expected, actual },
+            mode,
+        };
+        self.len += 1;
+        Ok(())
+    }
+    fn pop(&mut self) -> Option<Frame> {
+        if self.retry || self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(self.stack[self.len])
+    }
+    fn seen(&mut self, pair: Pair, _: &mut Budget) -> Result<bool, ResourceError> {
+        let entry = &mut self.visited[pair.expected as usize & 127];
+        Ok(std::mem::replace(entry, pair) == pair)
+    }
+    fn complete(&mut self, _: Pair, _: &mut Budget) -> Result<(), ResourceError> {
+        Err(ResourceError::Invariant)
+    }
+}
+#[inline(never)]
+pub(super) fn byte_expression(
+    expected: u32,
+    actual: ExprId,
+    e: &Expressions,
+    l: &Levels,
+    n: &Names,
+    b: &mut Budget,
+) -> Result<bool, ResourceError> {
+    byte_walk(expected, actual, e, l, n, b, 4096)
+}
+fn byte_walk(
+    expected: u32,
+    actual: ExprId,
+    e: &Expressions,
+    l: &Levels,
+    n: &Names,
+    b: &mut Budget,
+    limit: u32,
+) -> Result<bool, ResourceError> {
+    b.charge_work(224)?;
+    let mut scan = Inline {
+        stack: [Frame {
+            pair: Pair::default(),
+            mode: 0,
+        }; 96],
+        len: 0,
+        visited: [Pair::default(); 128],
+        remaining: limit,
+        retry: false,
+    };
+    let result = scan.run(expected, actual, e, l, n, b);
+    b.release_frames(scan.len)?;
+    if scan.retry && result.is_ok() {
+        return expression(expected, actual, e, l, n, b);
+    }
+    result
 }
 pub(super) fn expression(
     expected: u32,

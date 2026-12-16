@@ -164,11 +164,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let work = self.steps - start;
             if let OriginalBodyProbe::Seeking { root, subject } = self.body_probe
                 && subject == e
-                && (source_judgments::MIN_WORK..source_judgments::OPEN_MIN_WORK).contains(&work)
+                && self
+                    .source_judgments
+                    .as_ref()
+                    .is_some_and(|rows| rows.open.needs_body_probe(work))
                 && !node.has_free()
                 && (e.slot() as usize) < self.expression_end
                 && self.markers == 0
-                && self.source_judgments.is_some()
                 && let Some(frames) = self.lexical.active(env, self.binders.len())
                 && node.loose_range() as usize <= frames.len()
             {
@@ -599,6 +601,15 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             ExprKind::Natural(_) => self.nat_type(),
             ExprKind::String(_) => self.str_type(),
+            ExprKind::ByteArray(_) => {
+                let [family, ..] = self.byte_symbols()?;
+                let ci = self.const_info(family)?;
+                self.push(Val::Const {
+                    ci,
+                    li: 0,
+                    spine: 0,
+                })
+            }
             _ => no(),
         }
     }

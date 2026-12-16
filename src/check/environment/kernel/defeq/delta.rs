@@ -92,9 +92,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
                             && self.cells[sa as usize].prev() != 0
                             && self.cells[sa as usize].prev() == self.cells[sc as usize].prev()
                         {
-                            let end = self
-                                .argument_steps()
-                                .saturating_add(ARGS_BUDGET + SYN_BUDGET);
+                            let end = self.argument_steps().saturating_add(
+                                self.full_argument_allowance(ARGS_BUDGET + SYN_BUDGET),
+                            );
                             self.limit_arguments(end);
                             Some(end)
                         } else {
@@ -109,6 +109,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         });
                         self.restore_bounds(saved);
                         self.binders.truncate(depth);
+                        self.check_argument_cap(&r)?;
                         match r {
                             Ok(true) => {
                                 self.argument_congruence_succeeded();
@@ -120,9 +121,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
                             // Our own allowance ran out: unfold instead, which is
                             // the complete route. An outer allowance propagates.
                             Err(KErr::Abort) if self.steps <= self.limit => {
-                                if self.steps > step_cap() {
-                                    return step_limit();
-                                }
                                 self.argument_congruence_overran(deadline);
                             }
                             Err(e) => return Err(e),
@@ -313,7 +311,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         match result {
             Err(e @ (KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit)) => Err(e),
             Err(KErr::Abort) if self.steps > self.limit => Err(KErr::Abort),
-            _ if self.steps > step_cap() => step_limit(),
+            _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
             Err(KErr::Unsupported | KErr::Abort) => Ok(None),
             r => r,
         }
@@ -428,7 +426,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
             match &result {
                 Err(KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit) => {}
                 Err(KErr::Abort) if self.steps > self.limit => {}
-                _ if self.steps > step_cap() => return step_limit(),
+                _ if over_step_cap(self.steps, self.natural_store.completions) => {
+                    return step_limit();
+                }
                 _ => {}
             }
             match result {

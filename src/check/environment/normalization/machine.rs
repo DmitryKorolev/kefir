@@ -592,6 +592,7 @@ impl Machine {
                 | ExprKind::Lambda(..)
                 | ExprKind::Pi(..)
                 | ExprKind::Natural(_)
+                | ExprKind::ByteArray(_)
                 | ExprKind::String(_) => {}
                 // Preserved metadata has no implemented
                 // interpretation; demanding its wrapped expression declines

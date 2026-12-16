@@ -85,7 +85,15 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(false);
         }
         let nesting = self.natural_probe_depth;
-        if nesting >= 3 || (nesting == 0 && self.bounds.arguments != u64::MAX) {
+        // A nullary definition may name exactly this sum. Comparing the
+        // summands can avoid computing either, even under an argument
+        // probe. limit_arguments below only tightens its inherited bound.
+        if nesting >= 3
+            || (nesting == 0
+                && self.bounds.arguments != u64::MAX
+                && !(left_op && sc == 0 && self.natop(ca)? == Some(Operation::Add)
+                    || right_op && sa == 0 && self.natop(cc)? == Some(Operation::Add)))
+        {
             return Ok(false);
         }
         self.natural_probe_depth = nesting + 1;
@@ -167,7 +175,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         match outcome {
             Err(e @ (KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit)) => Err(e),
             Err(KErr::Abort) if self.steps > self.limit => Err(KErr::Abort),
-            _ if self.steps > step_cap() => step_limit(),
+            _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
             Err(KErr::Unsupported | KErr::Abort) => Ok(false),
             r => r,
         }
