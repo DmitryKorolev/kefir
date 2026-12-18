@@ -2,6 +2,17 @@
 
 use super::*;
 
+// The staged environment already contains new signature slots. A checked
+// context may read a confirmed original only from the committed prefix,
+// never while bootstrapping the quotient package itself.
+fn descriptor_scope(staged: bool, context: bool, slot: Option<u32>, committed: usize) -> bool {
+    match (staged, context) {
+        (false, false) => true,
+        (true, true) => slot.is_some_and(|s| (s as usize) < committed),
+        _ => false,
+    }
+}
+
 impl<'e, 'w> Kernel<'e, 'w> {
     /// The name selects a supplier. Only its committed issuer bit, original
     /// source, matching parameters and full lexical comparison authorize reuse.
@@ -132,7 +143,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(());
         }
         let value = self.eval(body, 0, 0)?;
-        let Val::Const { ci, li, spine: 0 } = self.vals[value as usize] else {
+        let Val::Const {
+            ci, li, spine: 0, ..
+        } = self.vals[value as usize]
+        else {
             return Ok(());
         };
         if li == 0 || self.const_type.contains_key(&(ci, li)) {
@@ -142,6 +156,23 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if params.len() != self.li_levels(li).len() {
             return Err(ResourceError::Invariant.into());
         }
+        if !self.identity_arguments(params, li)? {
+            return Ok(());
+        }
+        map_put(
+            self.b,
+            &mut self.reserved,
+            &mut self.const_type,
+            (ci, li),
+            expected,
+        )?;
+        Ok(())
+    }
+
+    // Validated signatures have distinct formal names. Both callers have
+    // checked arity before comparing the ordered actuals.
+    fn identity_arguments(&mut self, params: &[NameId], li: u32) -> R<bool> {
+        debug_assert_eq!(params.len(), self.li_levels(li).len());
         self.b.charge_work(
             (params.len() as u64)
                 .checked_mul(Levels::DECODED_PARAM_SEARCH_WORK)
@@ -153,17 +184,37 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 .levels
                 .unique_decoded_param(canonical, self.li_levels(li)[i])
             {
-                return Ok(());
+                return Ok(false);
             }
         }
-        map_put(
-            self.b,
-            &mut self.reserved,
-            &mut self.const_type,
-            (ci, li),
-            (expected, 0),
-        )?;
-        Ok(())
+        Ok(true)
+    }
+
+    // Only change the substitution used to evaluate an original template.
+    // The constant value and its type/body memo keep their full level list.
+    // A matching parameter name alone would allow a second decoded handle.
+    // Reuse requires each actual to be the unique original handle for that
+    // formal, and no raw imax that active substitution could rebuild.
+    fn eval_template(&mut self, e: ExprId, li: u32, declared: &[NameId]) -> R<u32> {
+        if li != 0
+            && self.formation.is_none()
+            && self.checked_context.is_none()
+            && self.quot_types.is_none()
+            && (e.slot() as usize) < self.expression_end
+            && !self.levels.has_raw_imax_rebuild()
+        {
+            let inst = self.linsts[li as usize];
+            let params = match &inst.owner {
+                InstanceOwner::Singleton(n) => std::slice::from_ref(n),
+                InstanceOwner::Pair(pair) => pair.as_slice(),
+                InstanceOwner::Committed(span) => super::super::view(&self.env.names, *span)?,
+                InstanceOwner::Declared { .. } => return self.eval(e, 0, li),
+            };
+            if params == declared && self.identity_arguments(params, li)? {
+                return self.eval(e, 0, 0);
+            }
+        }
+        self.eval(e, 0, li)
     }
 
     pub(super) fn canon(&mut self, n: NameId) -> R<u32> {
@@ -215,6 +266,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             .constant_slots
             .get(ci as usize)
             .ok_or(ResourceError::Invariant)?;
+
         if slot.epoch == self.constant_epoch {
             return Ok(&self.consts[slot.view as usize]);
         }
@@ -257,9 +309,23 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         let ty = match sig.ty {
             TypeSource::Original(t) => Some(t),
-            // Validated quotient schemas, built by the caller only on demand.
+            // Explicit schemas belong to the current private checking session.
+            // Ordinary checks can also read a structurally confirmed original.
             TypeSource::Quotient(role) => match self.quot_types {
                 Some(q) => Some(q[role.index()]),
+                None if descriptor_scope(
+                    self.formation.is_some(),
+                    self.checked_context.is_some(),
+                    sig.slot,
+                    env.len(),
+                ) && self.mode == Mode::Safe
+                    && !self.levels.has_raw_imax_rebuild()
+                    && let Some(ty) = self.env.quotient.as_ref().and_then(|package| {
+                        package.original_type(role, self.exprs.descriptor_end(self.expression_end))
+                    }) =>
+                {
+                    Some(ty)
+                }
                 None => {
                     self.wants_quot = true;
                     None
@@ -327,6 +393,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
             ind: None,
             natop: 0,
             natpred: 0,
+            selector: match delta {
+                Some((2, _)) => Selector::Unknown,
+
+                _ => Selector::Other,
+            },
             quot: match sig.kind {
                 StoredKind::Quotient(role) => Some(role),
                 _ => None,
@@ -338,7 +409,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     info.rec = Some(Rec {
                         family: self.canon(r.family)?,
                         k: r.k,
-                        data_major: r.data_major,
                         eta: r.num_indices == 0
                             && r.rules.len() == 1
                             && if matches!(
@@ -360,6 +430,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         common: r.common_prefix,
                         cparams: r.constructor_params,
                         nidx: r.num_indices,
+                        data_major: r.data_major,
                         rules: r.rules,
                     });
                 }
@@ -387,30 +458,79 @@ impl<'e, 'w> Kernel<'e, 'w> {
         Ok(info)
     }
     pub(super) fn const_type(&mut self, ci: u32, li: u32) -> R<u32> {
-        if let Some(&(v, _)) = self.const_type.get(&(ci, li)) {
+        if let Some(&v) = self.const_type.get(&(ci, li)) {
             return Ok(v);
         }
-        let Some(ty) = self.const_view(ci)?.ty else {
+        let info = self.const_view(ci)?;
+        let params = info.params;
+        let Some(ty) = info.ty else {
             return no();
         };
-        let v = self.eval(ty, 0, li)?;
+        let v = self.eval_template(ty, li, params)?;
         map_put(
             self.b,
             &mut self.reserved,
             &mut self.const_type,
             (ci, li),
-            (v, 0),
+            v,
         )?;
         Ok(v)
     }
+    /// Only inspect binders that this application can consume. A shorter
+    /// prefix leaves the answer unknown for later applications.
+    pub(super) fn selector(&mut self, ci: u32, supplied: u32) -> R<Selector> {
+        let info = self.const_view(ci)?;
+        if !matches!(info.selector, Selector::Unknown) {
+            return Ok(info.selector);
+        }
+        let Some(mut body) = info.value else {
+            return Ok(Selector::Other);
+        };
+        let abbreviation = matches!(info.delta, Some((2, _)));
+        // Only abbreviations can use the projection shortcut on long
+        // spines. A shorter call may still fit the register window.
+        if !abbreviation && supplied > SMALL_SPINE as u32 {
+            return Ok(Selector::Unknown);
+        }
+        let mut arity = 0;
+        let shape = loop {
+            self.step()?;
+            match self
+                .exprs
+                .get(body, self.b)?
+                .kind(self.exprs, self.levels, self.b)?
+            {
+                ExprKind::Lambda(_, _, next, _) => {
+                    if !abbreviation && arity == SMALL_SPINE as u32 {
+                        break Selector::Other;
+                    }
+                    if arity == supplied {
+                        return Ok(Selector::Unknown);
+                    }
+                    arity += 1;
+                    body = next;
+                }
+                ExprKind::Projection(..) if abbreviation => {
+                    break Selector::Projection { arity, body };
+                }
+
+                _ => break Selector::Other,
+            }
+        };
+        self.const_view_mut(ci)?.selector = shape;
+        Ok(shape)
+    }
+
     pub(super) fn const_body(&mut self, ci: u32, li: u32) -> R<u32> {
         if let Some(&v) = self.const_body.get(&(ci, li)) {
             return Ok(v);
         }
-        let Some(body) = self.const_view(ci)?.value else {
+        let info = self.const_view(ci)?;
+        let params = info.params;
+        let Some(body) = info.value else {
             return no();
         };
-        let v = self.eval(body, 0, li)?;
+        let v = self.eval_template(body, li, params)?;
         map_put(
             self.b,
             &mut self.reserved,
@@ -450,11 +570,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let Some((nat, _, _)) = self.nat_ctors()? else {
             return no();
         };
-        let v = self.push(Val::Const {
-            ci: nat,
-            li: 0,
-            spine: 0,
-        })?;
+        let v = self.push(Val::constant(nat, 0, 0))?;
         self.nat_type = v;
         Ok(v)
     }

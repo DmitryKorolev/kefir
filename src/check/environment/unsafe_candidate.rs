@@ -1,7 +1,7 @@
 //! Validator-only full unsafe-definition candidate transaction.
 use super::*;
 
-impl Environment {
+impl<'source> Environment<'source> {
     /// Header checking and its session cleanup have succeeded in the prior
     /// environment. No other staged entry exists. The returned phase is usable
     /// only by this candidate's unsafe body session; check_use enforces safety.
@@ -57,7 +57,7 @@ impl Environment {
         &mut self,
         phase: Formation,
         budget: &mut Budget,
-    ) -> Result<PreparedCommit<'_>, ResourceError> {
+    ) -> Result<PreparedCommit<'_, 'source>, ResourceError> {
         self.check_visibility(phase.before(), Some(phase))?;
         self.require_public_stage()?;
         budget.charge_work(1)?;

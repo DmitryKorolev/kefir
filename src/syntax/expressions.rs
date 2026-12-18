@@ -72,7 +72,8 @@ const META: u32 = 8;
 struct Descriptor {
     // Construction invariant: tag < 16, binder < 4, flags < 16 and depth
     // fits the unchanged STRUCTURE_DEPTH limit. Every publication uses new;
-    // only the debug-scope MARK bit may later change. No operand is narrowed.
+    // only the debug-scope MARK bit may change in the logical view.
+    // Edge hints belong to the stored form. No operand is narrowed.
     header: u32,
     fields: [u32; 3],
 }
@@ -80,6 +81,12 @@ struct Descriptor {
 // privately, so every view dispatch masks the logical tag.
 const TAG_MASK: u32 = 15;
 const BINDER_SHIFT: u32 = 8;
+// Applications have no binder annotation. Use its two spare physical bits
+// for a saturating edge hint. It only guides omission of memoization.
+// Never expose it through a descriptor, a fingerprint or the source grammar.
+const APP_ARGUMENT: u32 = 1 << BINDER_SHIFT;
+const APP_OPERATOR: u32 = 2 << BINDER_SHIFT;
+const APP_SHARED: u32 = APP_ARGUMENT | APP_OPERATOR;
 const FLAGS_SHIFT: u32 = 10;
 const FLAGS_MASK: u32 = 15;
 const DEPTH_SHIFT: u32 = 14;
@@ -141,6 +148,9 @@ const STORED_ORDINAL_SHIFT: u32 = 4;
 const STORED_ORDINAL_MASK: u32 = 15 << STORED_ORDINAL_SHIFT;
 const STORED_BITS: u32 = STORED_ESCAPE | STORED_ORDINAL_MASK;
 const OPERAND_BLOCK: usize = 16;
+/// Below this frontier the source-based graph allowance cannot expand.
+/// Smaller rows need no construction hint and remain lazy on later use.
+pub(crate) const CONSTRUCTION_FRONTIER: usize = (20 << 20) / 16;
 const _: () = assert!(STRUCTURE_DEPTH < (1 << 17));
 
 #[derive(Clone, Copy)]
@@ -189,6 +199,31 @@ impl BoundReads {
 }
 
 impl StoredExpression {
+    // The application tag has no third operand. A nonzero private
+    // nibble bounds construction along both edges, counting shared uses
+    // separately. It never certifies that a constant is well typed.
+    fn application_bound(self) -> u32 {
+        if self.header & TAG_MASK == 3 {
+            (self.header & STORED_ORDINAL_MASK) >> STORED_ORDINAL_SHIFT
+        } else {
+            0
+        }
+    }
+
+    fn construction_bound(self, argument: Self) -> u32 {
+        let function = match self.header & TAG_MASK {
+            6 if self.header & STORED_ESCAPE == 0
+                && (self.header & STORED_ORDINAL_MASK) <= (4 << STORED_ORDINAL_SHIFT) =>
+            {
+                0
+            }
+            3 if self.application_bound() != 0 => self.application_bound(),
+            _ => return 0,
+        };
+        let cost = function + 1 + argument.application_bound();
+        if cost <= 15 { cost } else { 0 }
+    }
+
     fn stored_depth(self) -> u32 {
         (self.header & !STORED_ESCAPE) >> DEPTH_SHIFT
     }
@@ -270,6 +305,9 @@ impl Expression<'_> {
     // argument; callers must never exchange stores or origin identities.
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn third(self, expressions: &Expressions) -> Result<u32, ResourceError> {
+        if self.is_application() && self.stored.header & STORED_ESCAPE == 0 {
+            return Ok(0);
+        }
         if matches!(self.tag(), 4 | 5) {
             return self.body(expressions);
         }
@@ -311,7 +349,14 @@ impl Expression<'_> {
     }
     fn raw_descriptor(self, expressions: &Expressions) -> Result<Descriptor, ResourceError> {
         Ok(Descriptor {
-            header: (self.stored.header & !STORED_BITS & ((1 << DEPTH_SHIFT) - 1))
+            header: (self.stored.header
+                & !STORED_BITS
+                & ((1 << DEPTH_SHIFT) - 1)
+                & if self.is_application() {
+                    !APP_SHARED
+                } else {
+                    u32::MAX
+                })
                 | (self.stored.depth() << DEPTH_SHIFT),
             fields: [
                 self.stored.fields[0],
@@ -331,6 +376,48 @@ impl Expression<'_> {
     fn flags(self) -> u32 {
         self.stored.flags()
     }
+    #[inline]
+    pub(crate) fn id(self) -> ExprId {
+        self.id
+    }
+    #[inline]
+    pub(crate) fn leaf_lookups(self) -> Option<u64> {
+        match self.tag() {
+            2 => Some(2),
+            6 => Some(1),
+            _ => None,
+        }
+    }
+    pub(crate) fn neutral_application_reads(self) -> Option<u32> {
+        if self.tag() != 3 || self.stored.header & STORED_ORDINAL_MASK == 0 {
+            return None;
+        }
+        if self.stored.header & STORED_ESCAPE == 0 {
+            return Some(0);
+        }
+        self.plain_binding_mask()
+    }
+
+    pub(crate) fn sole_operator(self) -> bool {
+        self.stored.header & (TAG_MASK | APP_SHARED) == (3 | APP_OPERATOR)
+    }
+
+    // Return the number of innermost bindings discarded by inference_scope
+    // only for an open application with one observed non-callee use.
+    #[inline]
+    pub(crate) fn private_scope_skip(self) -> Option<u32> {
+        if self.stored.header & (TAG_MASK | APP_SHARED) != (3 | APP_ARGUMENT)
+            || self.flags() & (FREE | META) != 0
+            || self.stored.loose == 0
+        {
+            return None;
+        }
+        Some(
+            self.binding_mask()
+                .map_or(0, |mask| mask.trailing_zeros().min(8)),
+        )
+    }
+
     /// Necessary condition for exact syntactic identity including binder and
     /// let labels, never semantic evidence.
     pub(crate) fn syntax_fingerprint(self) -> u32 {
@@ -367,12 +454,6 @@ impl Expression<'_> {
     pub(crate) fn bound_index(self) -> Option<u32> {
         (self.tag() == 0).then_some(self.stored.fields[0])
     }
-    /// Same inline tag as raw_kind. Only a completed evaluation
-    /// of this very row can stand in for level resolution.
-    #[inline(always)]
-    pub(crate) fn is_sort(self) -> bool {
-        self.tag() == 2
-    }
     /// The same immutable row selects the Constant arm of raw_kind.
     #[inline(always)]
     pub(crate) fn is_constant(self) -> bool {
@@ -382,6 +463,9 @@ impl Expression<'_> {
     #[inline(always)]
     pub(crate) fn is_application(self) -> bool {
         self.tag() == 3
+    }
+    pub(crate) fn bounded_constant_application(self) -> bool {
+        self.stored.application_bound() != 0
     }
     /// Read the two inline operands when walking an application spine.
     /// A non-application is decoded by kind() at the head of the spine.
@@ -393,6 +477,38 @@ impl Expression<'_> {
         budget.observe(crate::resource::Event::TableLookups, 1);
         let [function, argument] = self.stored.fields;
         Some((ExprId(function), ExprId(argument)))
+    }
+    /// Read only the domain and body from a stored Pi or lambda. Both
+    /// variants use the original row's inline or escaped body encoding.
+    #[inline]
+    pub(crate) fn pi_operands(
+        self,
+        expressions: &Expressions,
+        budget: &mut Budget,
+    ) -> Result<Option<(ExprId, ExprId)>, ResourceError> {
+        budget.observe(crate::resource::Event::TableLookups, 1);
+        if self.tag() != 5 {
+            return Ok(None);
+        }
+        Ok(Some((
+            ExprId(self.stored.fields[1]),
+            ExprId(self.body(expressions)?),
+        )))
+    }
+    #[inline]
+    pub(crate) fn lambda_operands(
+        self,
+        expressions: &Expressions,
+        budget: &mut Budget,
+    ) -> Result<Option<(ExprId, ExprId)>, ResourceError> {
+        budget.observe(crate::resource::Event::TableLookups, 1);
+        if self.tag() != 4 {
+            return Ok(None);
+        }
+        Ok(Some((
+            ExprId(self.stored.fields[1]),
+            ExprId(self.body(expressions)?),
+        )))
     }
     pub(crate) fn has_free(self) -> bool {
         self.flags() & FREE != 0
@@ -512,7 +628,7 @@ pub(crate) struct Expressions {
     /// Renumbered mode; None in streaming mode.
     renumber: Option<Box<renumber::Plan>>,
     /// A renumbered decode contradicted the hint (see renumber.rs).
-    contradicted: std::cell::Cell<bool>,
+    contradicted: std::sync::atomic::AtomicBool,
     byte_literal_seen: bool,
 }
 
@@ -605,6 +721,25 @@ impl Expressions {
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn forget_readback(&self, start: u32, end: u32) {
+        if let Some(plan) = self.renumber.as_deref()
+            && let Some(region) = self.nodes.region()
+            && let (Some(lo), Some(hi)) = (plan.proof_end(start), plan.proof_end(end))
+        {
+            region.forget_readback(lo as usize, hi as usize);
+        }
+    }
+
+    /// Scheduling only. A preassigned physical end does not measure
+    /// progress through the input and must not determine worker cuts.
+    /// This count is never used to authorize a syntax lookup.
+    pub(crate) fn scheduling_rows(&self) -> usize {
+        self.renumber
+            .as_deref()
+            .map_or_else(|| self.len(), |plan| plan.exports() as usize)
+    }
+
     /// No row has been decoded or generated (in either mode).
     pub(crate) fn is_unused(&self) -> bool {
         self.nodes.len() == self.nodes.gap()
@@ -766,6 +901,15 @@ impl Expressions {
         }
     }
 
+    /// The captured role establishes declaration visibility.
+    /// In renumbered mode physical length alone includes future exports,
+    /// page padding, proof blocks and temporary generated syntax.
+    pub(crate) fn descriptor_end(&self, frontier: usize) -> usize {
+        self.renumber
+            .as_deref()
+            .map_or(frontier, |plan| frontier.min(plan.permanent_end() as usize))
+    }
+
     /// Whether rows are numbered by a pre-scan hint.
     #[inline(always)]
     pub(crate) fn is_renumbered(&self) -> bool {
@@ -786,7 +930,7 @@ impl Expressions {
     /// Whether a renumbered decode contradicted its hint. The run must then
     /// discard every result and restart in streaming mode.
     pub(crate) fn contradicted(&self) -> bool {
-        self.contradicted.get()
+        self.contradicted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Switch an empty store to renumbered mode. False, with the
@@ -1258,8 +1402,29 @@ impl Expressions {
 
     #[cold]
     fn contradiction(&self) -> ResourceError {
-        self.contradicted.set(true);
+        self.contradicted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         ResourceError::Invariant
+    }
+
+    // Generated, retired or failed appends can conservatively leave extra
+    // edges. An inaccurate hint incurs more checking, never less validation.
+    // Both operands may be identical, so read the current bits on each write.
+    #[inline]
+    fn note_edge(&mut self, id: ExprId, row: StoredExpression, role: u32) {
+        if row.header & TAG_MASK == 3
+            && row.loose != 0
+            && row.header & APP_SHARED != APP_SHARED
+            && self.renumber.is_none()
+        {
+            let header = &mut self.nodes[id.0 as usize].header;
+            let bits = if *header & APP_SHARED == 0 {
+                role
+            } else {
+                APP_SHARED
+            };
+            *header |= bits;
+        }
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -1272,12 +1437,14 @@ impl Expressions {
         // append or append_application charged before either child lookup. Keep
         // their order and all common validation/planning in prepare_append.
         let (x, y) = (self.summary(a, budget)?, self.summary(b, budget)?);
+        self.note_edge(a, x, APP_OPERATOR);
+        self.note_edge(b, y, APP_ARGUMENT);
         let depth = x
             .depth()
             .max(y.depth())
             .checked_add(1)
             .ok_or(ResourceError::Counter)?;
-        let (slot, plan) = self.prepare_append::<EXPORT>(
+        let (slot, mut plan) = self.prepare_append::<EXPORT>(
             AppendFacts {
                 tag: 3,
                 binder: BinderInfo::Default,
@@ -1288,6 +1455,11 @@ impl Expressions {
             },
             budget,
         )?;
+        // App's logical third field is always zero, so this cannot
+        // alias a block-local escape or change allocation planning.
+        if self.nodes.len() >= CONSTRUCTION_FRONTIER {
+            plan.node.header |= x.construction_bound(y) << STORED_ORDINAL_SHIFT;
+        }
         self.publish_node::<EXPORT>(plan);
         Ok(ExprId(slot))
     }
@@ -1345,6 +1517,8 @@ impl Expressions {
                 let name_summary = names.summary(name, budget)?;
                 let (domain_node, body_node) =
                     (self.summary(domain, budget)?, self.summary(body, budget)?);
+                self.note_edge(domain, domain_node, APP_ARGUMENT);
+                self.note_edge(body, body_node, APP_ARGUMENT);
                 tag = if matches!(kind, ExprKind::Lambda(..)) {
                     4
                 } else {
@@ -1384,6 +1558,9 @@ impl Expressions {
                     self.summary(value, budget)?,
                     self.summary(body, budget)?,
                 );
+                self.note_edge(ty, t, APP_ARGUMENT);
+                self.note_edge(value, v, APP_ARGUMENT);
+                self.note_edge(body, r, APP_ARGUMENT);
                 tag = 7;
                 fields[0] =
                     u32::try_from(self.lets.len()).map_err(|_| ExpressionError::NumericRange)?;
@@ -1396,6 +1573,7 @@ impl Expressions {
             ExprKind::Projection(name, index, target) => {
                 let n = names.summary(name, budget)?;
                 let t = self.summary(target, budget)?;
+                self.note_edge(target, t, APP_ARGUMENT);
                 tag = 8;
                 fields = [name.0, index, target.0];
                 (n.depth.max(t.depth()), t.reads(), t.flags())
@@ -1438,6 +1616,7 @@ impl Expressions {
                 // byte-identical payloads rebuild to the same row, and any
                 // payload difference changes the identity level.
                 let child = self.summary(wrapped, budget)?;
+                self.note_edge(wrapped, child, APP_ARGUMENT);
                 budget.charge_work(
                     u64::try_from(payload.len()).map_err(|_| ResourceError::Counter)? + 1,
                 )?;
@@ -1567,6 +1746,7 @@ impl Expressions {
         budget.charge_work(u64::from(payload.1) + 2)?;
         span(&self.bytes, payload.0, payload.1)?;
         let child = self.summary(wrapped, budget)?;
+        self.note_edge(wrapped, child, APP_ARGUMENT);
         let depth = child.depth().checked_add(1).ok_or(ResourceError::Counter)?;
         if crate::resource::traced!("expressions.limit", (depth, STRUCTURE_DEPTH), {
             depth > STRUCTURE_DEPTH

@@ -25,7 +25,7 @@ pub(super) fn annotation(
         _ => None,
     })
 }
-impl Environment {
+impl Environment<'_> {
     /// Called only after the ordinary declaration's full checking and cleanup.
     /// Inspect at most three original nodes; no reduction or cache publication.
     pub(super) fn prepare_annotation(

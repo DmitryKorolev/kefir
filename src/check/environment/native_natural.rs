@@ -19,7 +19,7 @@ fn pins(profile: RuleProfile) -> u32 {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) struct Certificate {
     masks: [[u32; manifest::MASK_WORDS]; PIN_COUNT],
     slots: [u32; 6],
@@ -206,7 +206,7 @@ fn inherited_shape(
     Ok(false)
 }
 
-impl Environment {
+impl Environment<'_> {
     /// Called after complete ordinary validation and cleanup, before installing
     /// the same original. A pending returned copy grants no execution authority.
     /// Construction invariant: string is self.string or the successful pending

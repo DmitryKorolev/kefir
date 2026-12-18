@@ -265,7 +265,7 @@ fn members<'a>(request: &'a Group<'_>) -> impl Iterator<Item = Member<'a>> + Clo
         .chain(request.constructors.iter().map(Member::Constructor))
         .chain(request.recursors.iter().map(Member::Recursor))
 }
-impl Environment {
+impl Environment<'_> {
     /// The caller has completed ordinary original group validation and all
     /// session cleanup. This copy is not committed authority. Auxiliary stages
     /// cannot call this endpoint; its original signatures must still be live.

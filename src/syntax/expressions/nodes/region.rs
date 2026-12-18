@@ -250,6 +250,33 @@ impl Region {
         to - from
     }
 
+    /// Forget clean pages populated again by frozen readers. Only the
+    /// already released prefix has an immutable backing copy. In contrast
+    /// to release_below, this never writes or changes the release frontier.
+    pub(in crate::syntax::expressions) fn forget_readback(&self, first: usize, end: usize) {
+        let Some((start, _)) = self.proof else { return };
+        let (Some(lo), Some(hi)) = (first.checked_mul(ROW), end.checked_mul(ROW)) else {
+            return;
+        };
+        let from = lo.max(start) / self.page * self.page;
+        let to = hi.min(start + self.released) / self.page * self.page;
+        if from < start || to <= from {
+            return;
+        }
+        // SAFETY: the bounds restrict this advice to aligned pages whose
+        // private copies were already dropped successfully. No row in
+        // this prefix is mutable during frozen checking. Losing a clean
+        // translation leaves every byte and address unchanged, including
+        // for concurrent readers. Failed advice just retains residency.
+        unsafe {
+            madvise(
+                self.base.as_ptr().add(from).cast(),
+                to - from,
+                MADV_DONTNEED,
+            );
+        }
+    }
+
     /// Whether every write to the backing file has reached it intact: no
     /// writeback has failed since the file was created. Without a file,
     /// nothing was ever read back and the answer is yes.

@@ -285,7 +285,7 @@ pub(crate) struct WorkSession<'a> {
 /// owner cannot detect an ignored error from a raw store exposed below.
 /// This type supplies no checkedness and no environment installer.
 pub(crate) struct Working<'a> {
-    pub names: &'a mut Names,
+    pub names: &'a mut Names<'static>,
     pub levels: &'a mut Levels,
     pub expressions: &'a mut Expressions,
     pub context: &'a mut LocalContext,
@@ -392,13 +392,28 @@ impl Working<'_> {
         parameters: &[NameId],
         roots: &[ExprId],
     ) -> Result<(), Stop> {
+        self.check_root_scope_with_summary(parameters, roots, None)
+    }
+    fn check_root_scope_with_summary(
+        &mut self,
+        parameters: &[NameId],
+        roots: &[ExprId],
+        summary: Option<&mut crate::syntax::levels::OriginalScopeSummary>,
+    ) -> Result<(), Stop> {
         if let Some(error) = self.owned_failure {
             return Err(error);
         }
         self.owned_failure = Some(Stop::Resource(ResourceError::Invariant));
         let result = self
             .expressions
-            .check_scope(self.levels, self.names, parameters, roots, self.budget)
+            .check_original_coverage(
+                self.levels,
+                self.names,
+                parameters,
+                roots,
+                self.budget,
+                summary,
+            )
             .map_err(Stop::Scope);
         self.owned_failure = result.as_ref().err().copied();
         result
@@ -414,7 +429,15 @@ impl Working<'_> {
         parameters: &[NameId],
         roots: &[ExprId],
     ) -> Result<(), Stop> {
-        match self.check_root_scope(parameters, roots) {
+        self.check_input_scope_with_summary(parameters, roots, None)
+    }
+    pub(crate) fn check_input_scope_with_summary(
+        &mut self,
+        parameters: &[NameId],
+        roots: &[ExprId],
+        summary: Option<&mut crate::syntax::levels::OriginalScopeSummary>,
+    ) -> Result<(), Stop> {
+        match self.check_root_scope_with_summary(parameters, roots, summary) {
             Err(Stop::Scope(ScopeError::OpenExpression(_))) => {
                 self.owned_failure = Some(Stop::Judgment(Negative::OpenDeclaration));
                 Err(Stop::Judgment(Negative::OpenDeclaration))

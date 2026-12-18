@@ -143,25 +143,161 @@ impl<N: LevelNames> Scope<'_, N> {
     }
 }
 
+// A separate vector keeps the hot evaluator row layout unchanged. Bit 15
+// means that the exact ordinary traversal is needed. Every other bit names
+// one distinct structured name in the input coordinator's immutable table.
+#[derive(Default)]
+pub(crate) struct OriginalScopeSummary {
+    parameters: [u32; 15],
+    used: usize,
+    levels: Vec<u16>,
+    expressions: Vec<u16>,
+}
+impl OriginalScopeSummary {
+    const UNKNOWN: u16 = 1 << 15;
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.levels.capacity() as u64 + self.expressions.capacity() as u64) * 2
+    }
+    fn known(&self, canonical: u32) -> u16 {
+        self.parameters[..self.used]
+            .iter()
+            .position(|&id| id == canonical)
+            .map_or(0, |i| 1 << i)
+    }
+    fn record(&mut self, canonical: u32) -> u16 {
+        let bit = self.known(canonical);
+        if bit != 0 {
+            return bit;
+        }
+        if self.used == self.parameters.len() {
+            return Self::UNKNOWN;
+        }
+        let slot = self.used;
+        self.parameters[slot] = canonical;
+        self.used += 1;
+        1 << slot
+    }
+    fn level(
+        &mut self,
+        id: LevelId,
+        levels: &Levels,
+        names: &impl LevelNames,
+        b: &mut Budget,
+    ) -> Result<u16, ResourceError> {
+        let end = id.slot() as usize + 1;
+        if end > levels.len() {
+            return Ok(Self::UNKNOWN);
+        }
+        if end > self.levels.len() {
+            b.charge_work((end - self.levels.len()) as u64)?;
+            b.grow_vec(&mut self.levels, end)?;
+            for slot in self.levels.len()..end {
+                let id = levels.resolve_slot(slot as u32, b)?;
+                let previous = |x: LevelId| {
+                    self.levels
+                        .get(x.slot() as usize)
+                        .copied()
+                        .unwrap_or(Self::UNKNOWN)
+                };
+                let mask = match levels.get(id, b)?.kind() {
+                    LevelKind::Zero => 0,
+                    LevelKind::Succ(x) => previous(x),
+                    LevelKind::Max(x, y) | LevelKind::IMax(x, y) => previous(x) | previous(y),
+                    LevelKind::Param(n) => self.record(names.summary(n, b)?.canonical),
+                };
+                self.levels.push(mask);
+            }
+        }
+        Ok(self.levels[end - 1])
+    }
+    fn begin(
+        &mut self,
+        exprs: &Expressions,
+        levels: &Levels,
+        names: &impl LevelNames,
+        params: &[NameId],
+        roots: &[ExprId],
+        b: &mut Budget,
+    ) -> Result<u32, ResourceError> {
+        if exprs.is_renumbered() || params.is_empty() {
+            return Ok(0);
+        }
+        let end = roots
+            .iter()
+            .map(|r| r.slot() as usize + 1)
+            .max()
+            .unwrap_or(0);
+        if end > exprs.len() {
+            return Ok(0);
+        }
+        if end > self.expressions.len() {
+            b.grow_vec(&mut self.expressions, end)?;
+            b.charge_work((end - self.expressions.len()) as u64)?;
+            for i in self.expressions.len()..end {
+                let id = exprs.resolve_slot(i as u32, b)?;
+                let row = exprs.get(id, b)?;
+                let child = |id: ExprId| {
+                    self.expressions
+                        .get(id.slot() as usize)
+                        .copied()
+                        .unwrap_or(Self::UNKNOWN)
+                };
+                let mask = if !row.has_param() {
+                    0
+                } else if let Some((x, y)) = row.application_operands(b) {
+                    child(x) | child(y)
+                } else {
+                    match row.kind(exprs, levels, b)? {
+                        ExprKind::Sort(l) => self.level(l, levels, names, b)?,
+                        ExprKind::Constant(_, ls) => {
+                            let mut set = 0;
+                            for &l in ls {
+                                set |= self.level(l, levels, names, b)?;
+                            }
+                            set
+                        }
+                        ExprKind::Pi(_, x, y, _)
+                        | ExprKind::Lambda(_, x, y, _)
+                        | ExprKind::App(x, y) => child(x) | child(y),
+                        ExprKind::Let(_, x, y, z, _) => child(x) | child(y) | child(z),
+                        ExprKind::MData(_, x) | ExprKind::Projection(_, _, x) => child(x),
+                        _ => Self::UNKNOWN,
+                    }
+                };
+                self.expressions.push(mask);
+            }
+        }
+        let mut allowed = 0;
+        for &n in params {
+            allowed |= self.known(names.summary(n, b)?.canonical);
+        }
+        Ok(u32::from(allowed))
+    }
+    #[inline]
+    fn covered(&self, allowed: u32, id: u32) -> bool {
+        self.expressions
+            .get(id as usize)
+            .is_some_and(|&s| u32::from(s) & !allowed == 0)
+    }
+}
 impl Expressions {
-    /// Declaration-root coverage and closedness only, not inference. Immutable
-    /// construction-derived loose/free summaries justify the O(1) root checks:
-    /// loose_range == 0 iff no bound index escapes the root's binders; has_free
-    /// is false iff no free local occurs. nonDep never suppresses these summaries.
-    /// Every name/level/expression originates in this run. No metadata node exists
-    /// yet; future metadata constructors must preserve these summary invariants.
-    /// A declaration can install nothing until its other semantic checks finish.
-    pub(crate) fn check_scope(
+    pub(crate) fn check_original_coverage(
         &self,
         levels: &Levels,
         names: &impl LevelNames,
         parameters: &[NameId],
         roots: &[ExprId],
         b: &mut Budget,
+        mut summary: Option<&mut OriginalScopeSummary>,
     ) -> Result<(), ScopeError> {
-        run_scope(levels, names, parameters, b, |scope| {
+        let context = if let Some(h) = summary.as_deref_mut() {
+            h.begin(self, levels, names, parameters, roots, b)?
+        } else {
+            0
+        };
+        let mut discovered = Map::default();
+        let result = run_scope(levels, names, parameters, b, |scope| {
             scope.b.charge_work(3)?; // entry and two allocation releases
-            let mut discovered = Map::default();
             let mut pending = Vec::new();
             let result = (|| {
                 for &root in roots {
@@ -170,11 +306,25 @@ impl Expressions {
                     if node.loose_range() != 0 || node.has_free() {
                         return Err(ScopeError::OpenExpression(root));
                     }
+                    if context != 0
+                        && summary
+                            .as_deref()
+                            .is_some_and(|h| h.covered(context, root.slot()))
+                    {
+                        continue;
+                    }
                     schedule_expression(self, root, &mut discovered, &mut pending, scope.b)?;
                     while let Some(id) = pending.pop() {
                         scope.b.release_frames(1)?;
                         scope.b.charge_work(1)?;
                         scope.b.observe(crate::resource::Event::MachineSteps, 1);
+                        if context != 0
+                            && summary
+                                .as_deref()
+                                .is_some_and(|h| h.covered(context, id.slot()))
+                        {
+                            continue;
+                        }
                         match self.get(id, scope.b)?.kind(self, levels, scope.b)? {
                             ExprKind::Sort(level) => scope.root(level)?,
                             ExprKind::Constant(_, args) => {
@@ -239,27 +389,34 @@ impl Expressions {
             })();
             let frames = scope.b.release_frames(pending.len());
             let worklist = release_vec(pending, scope.b);
-            let seen = release_vec(discovered.entries, scope.b);
             frames?;
             worklist?;
-            seen?;
             result
-        })
+        });
+        release_vec(discovered.entries, b)?;
+        result
     }
 }
 impl Map {
     /// Mark a handle as scheduled in this call's discovery set.
     #[inline(always)]
-    fn discover(&mut self, a: u32, budget: &mut Budget) -> Result<bool, ResourceError> {
+    fn discover(&mut self, handle: u32, budget: &mut Budget) -> Result<bool, ResourceError> {
+        // Only discovery maps use mutable words. Within this walk, each
+        // (word, bit) names exactly one scheduled handle, even across growth.
+        let a = handle / u32::BITS;
+        let bit = 1u32 << (handle % u32::BITS);
         if !self.entries.is_empty() {
             let key = Entry {
                 a,
                 hash: Self::hash(a),
-                value: 0,
+                value: bit,
             };
             let slot = Self::position(&self.entries, key, budget)?;
-            if self.entries[slot].hash != 0 {
-                return Ok(false);
+            let entry = &mut self.entries[slot];
+            if entry.hash != 0 {
+                let fresh = entry.value & bit == 0;
+                entry.value |= bit;
+                return Ok(fresh);
             }
             if self.used < self.entries.len() / 4 * 3 {
                 // No mutation or growth separates lookup and insertion. Both
@@ -276,7 +433,7 @@ impl Map {
                 return Ok(true);
             }
         }
-        self.insert(a, 0, budget)?;
+        self.insert(a, bit, budget)?;
         Ok(true)
     }
 }

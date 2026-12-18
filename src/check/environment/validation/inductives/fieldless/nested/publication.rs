@@ -32,10 +32,10 @@ impl Publication {
     pub(super) fn prepare<'a>(
         &self,
         request: &Request<'_>,
-        environment: &'a mut Environment,
+        environment: &'a mut Environment<'static>,
         decoder: &Decoder,
         budget: &mut Budget,
-    ) -> Result<PreparedCommit<'a>, ResourceError> {
+    ) -> Result<PreparedCommit<'a, 'static>, ResourceError> {
         if !self.ready || environment.len() != self.before {
             return Err(ResourceError::Invariant);
         }

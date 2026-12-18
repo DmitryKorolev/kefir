@@ -1,6 +1,6 @@
 //! The kernel rule profile follows the validated export format.
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuleProfile {
     /// Lean export 3.1.0, with permissions derived during inductive validation.
     LeanExport310,

@@ -9,6 +9,13 @@ mod eta;
 mod nat;
 mod syntax;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Compared {
+    Terms,
+    NonProof,
+    Types,
+}
+
 impl<'e, 'w> Kernel<'e, 'w> {
     /// Attempt-local scheduling only. Full ordered value IDs name the same
     /// operands in this graph. A hit skips an optional argument probe and
@@ -20,35 +27,53 @@ impl<'e, 'w> Kernel<'e, 'w> {
         Ok(())
     }
 
-    pub(super) fn defeq(&mut self, a: u32, c: u32) -> R<bool> {
-        self.defeq_with(a, c, false)
+    // Only a pair of forced values can own a direct receipt. A forced
+    // value never becomes a suspension again. Its ordinary identity and
+    // the completed yes answer survive the same graph transitions.
+    #[inline(always)]
+    fn pair_state(&self, a: u32, c: u32) -> PairState {
+        self.meta[a.max(c) as usize].pair(a.min(c))
     }
-    /// `not_proof`: the caller knows `a`'s type is not a proposition (its
-    /// sort is not zero), so proof irrelevance cannot apply to this pair and
-    /// its type is not inferred. Types are preserved by reduction, so the
-    /// knowledge holds for every head form `a` reduces to.
-    pub(super) fn defeq_with(&mut self, a: u32, c: u32, not_proof: bool) -> R<bool> {
+
+    #[inline(always)]
+    fn remember_forced(&mut self, key: (u32, u32)) -> R<()> {
+        debug_assert!(key.0 < key.1);
+        if self.meta[key.1 as usize].record_pair(key.0) {
+            return Ok(());
+        }
+        self.eq_ok.insert(key, (), self.b, &mut self.reserved)
+    }
+
+    pub(super) fn defeq(&mut self, a: u32, c: u32) -> R<bool> {
+        self.defeq_with(a, c, Compared::Terms)
+    }
+    /// Each operand is a type, so its own type reduces to a sort.
+    /// Sorts inhabit successor universes and cannot be propositions.
+    pub(super) fn defeq_types(&mut self, a: u32, c: u32) -> R<bool> {
+        self.defeq_with(a, c, Compared::Types)
+    }
+    /// Reduction preserves the typing information supplied by the caller.
+    /// Only general term comparisons need to test for proof irrelevance.
+    pub(super) fn defeq_with(&mut self, a: u32, c: u32, mode: Compared) -> R<bool> {
         if a == c {
             return Ok(true);
         }
         self.enter()?;
-        let r = self.defeq_inner(a, c, not_proof);
+        let r = self.defeq_inner(a, c, mode);
         self.leave();
         r
     }
-    fn defeq_inner(&mut self, a: u32, c: u32, not_proof: bool) -> R<bool> {
+    fn defeq_inner(&mut self, a: u32, c: u32, mode: Compared) -> R<bool> {
         if let (
             Val::Delayed {
                 e: e1,
                 env: v1,
                 li: l1,
-                ..
             },
             Val::Delayed {
                 e: e2,
                 env: v2,
                 li: l2,
-                ..
             },
         ) = (self.vals[a as usize], self.vals[c as usize])
             && e1 == e2
@@ -67,6 +92,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 // Keep useful forced-pair entries: early congruence may fill
                 // a vacant bucket, but must not displace an existing fact.
                 if self.eq_ok.bucket_vacant(&key) {
+                    self.meta[key.1 as usize].delayed_spill(key.0);
                     self.eq_ok.insert(key, (), self.b, &mut self.reserved)?;
                 }
                 return Ok(true);
@@ -77,13 +103,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 e: e1,
                 env: v1,
                 li: l1,
-                ..
             },
             Val::Delayed {
                 e: e2,
                 env: v2,
                 li: l2,
-                ..
             },
         ) = (self.vals[a as usize], self.vals[c as usize])
             && e1 != e2
@@ -97,27 +121,58 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(true);
         }
         let key = if a < c { (a, c) } else { (c, a) };
-        if self.eq_ok.contains(&key) {
+        // If neither argument forwarded, neither force could have
+        // changed this owner's state. A fresh representable forced
+        // pair has never overflowed. Delayed pairs were checked above.
+        let state = self.pair_state(a, c);
+
+        if state == PairState::Confirmed || (state == PairState::Spill && self.eq_ok.contains(&key))
+        {
             return Ok(true);
         }
-        let mut equal = match self.quick(a, c)? {
+        let mut r = match self.quick(a, c)? {
             Some(equal) => equal,
-            None => self.defeq_slow(a, c, not_proof)?,
+            None => self.defeq_slow(a, c, mode)?,
         };
-        if !equal
+        if !r
             && matches!(
                 self.levels.profile(),
                 crate::check::rules::RuleProfile::LeanExport320
             )
         {
-            equal = self.renovation_eta(a, c)?;
+            r = self.renovation_eta(a, c)?;
         }
-        if equal {
-            self.eq_ok.insert(key, (), self.b, &mut self.reserved)?;
+        if r {
+            self.remember_forced(key)?;
         }
-        Ok(equal)
+        Ok(r)
     }
-    pub(super) fn defeq_slow(&mut self, a: u32, c: u32, not_proof: bool) -> R<bool> {
+    pub(super) fn defeq_slow(&mut self, a: u32, c: u32, mode: Compared) -> R<bool> {
+        // A fully applied, committed inductive family has no head reduction.
+        // Its parameters and indices are checked by the usual typed spine comparison.
+        if mode == Compared::Types
+            && let (
+                Val::Const {
+                    ci: x,
+                    li: lx,
+                    spine: sx,
+                    ..
+                },
+                Val::Const {
+                    ci: y,
+                    li: ly,
+                    spine: sy,
+                    ..
+                },
+            ) = (self.vals[a as usize], self.vals[c as usize])
+            && let Some(ind) = self.const_view(x)?.ind
+            && Some(self.cells.get(sx).len) == ind.nparams.checked_add(ind.nidx)
+            && self.cells.get(sy).len == self.cells.get(sx).len
+            && x == y
+            && self.same_levels(lx, ly)?
+        {
+            return self.same_spines(a, c);
+        }
         if self.try_recursor_congruence(a, c)? {
             return Ok(true);
         }
@@ -133,19 +188,42 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(true);
         }
         // Proof irrelevance before any unfolding.
-        if !not_proof
+        if mode == Compared::Terms
             && let Some(ta) = self.is_proof(a)?
             && let Some(tc) = self.infer_value(c)?
         {
-            return self.defeq(ta, tc);
+            return self.defeq_types(ta, tc);
         }
         let offered = (a, c);
-        let (a, c) = match self.lazy_delta(a, c, true)? {
+        let (a, c) = match self.lazy_delta(a, c, true, mode == Compared::Types)? {
             Lazy::Decided(r) => return Ok(r),
             Lazy::Stuck(a, c) => (a, c),
         };
+        self.finish_conversion(a, c, offered, mode)
+    }
+
+    /// Both operands have reached stuck heads. Projection, eta and
+    /// proof-aware argument comparison have the same premises in both loops.
+    pub(super) fn finish_conversion(
+        &mut self,
+        a: u32,
+        c: u32,
+        offered: (u32, u32),
+        mode: Compared,
+    ) -> R<bool> {
         if self.try_projection_congruence(a, c, offered)? {
             return Ok(true);
+        }
+        // Compare the selected fields (or neutral projections) before either
+        // field unfolds on its own. If both normal forms are already cached,
+        // reuse them below without an extra level of conversion.
+        if matches!(self.vals[a as usize], Val::Proj { .. })
+            && matches!(self.vals[c as usize], Val::Proj { .. })
+            && (self.meta[a as usize].head() == NONE || self.meta[c as usize].head() == NONE)
+            && let Some(wa) = self.expose_stuck_projection(a)?
+            && let Some(wc) = self.expose_stuck_projection(c)?
+        {
+            return self.defeq_with(wa, wc, mode);
         }
         // Stuck projections reduce their structures fully before the
         // structural rules.
@@ -154,7 +232,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         {
             let (wa, wc) = (self.whnf(a)?, self.whnf(c)?);
             if wa != a || wc != c {
-                return self.defeq(wa, wc);
+                return self.defeq_with(wa, wc, mode);
             }
         }
         // A string literal against anything else: compare its expansion.
@@ -205,6 +283,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 }
             }
             _ => {}
+        }
+        if mode == Compared::Types {
+            // An inhabitant of a sort cannot have a function, Nat or structure type.
+            return Ok(false);
         }
         if matches!(self.vals[a as usize], Val::Lam(_)) {
             return self.eta(a, c);

@@ -208,7 +208,10 @@ struct Tree {
 #[derive(Default)]
 pub(super) struct Derived {
     heat: Map<u32, u32>,
-    /// `(constant, level instance)` → tree index + 1, or 0 for no rule.
+    /// Failed derivations can depend on the remaining step allowance. They
+    /// expire with the attempt even if its successful trees survive.
+    failures: Map<(u32, u32), ()>,
+    /// Every entry is an index plus one into the graph's completed trees.
     trees: Map<(u32, u32), u32>,
     list: Vec<Tree>,
     rules: Vec<Rule>,
@@ -301,7 +304,7 @@ impl Kernel<'_, '_> {
         // literals the full call later meets.
         if self.derived.deriving
             && !self.derived.native
-            && self.cells[spine as usize].len <= 2
+            && self.cells.get(spine).len <= 2
             && (self.natop(ci)?.is_some() || self.natpred(ci)?.is_some())
         {
             self.derived.native = true;
@@ -309,7 +312,8 @@ impl Kernel<'_, '_> {
         let tree = match self.derived.trees.get(&(ci, li)) {
             Some(&t) => t,
             None => {
-                if self.derived.deriving
+                if self.derived.failures.contains_key(&(ci, li))
+                    || self.derived.deriving
                     || self.derived.derivations >= MAX_DERIVATIONS
                     || self.env.no_rule(self.const_view(ci)?.canon)
                 {
@@ -336,7 +340,7 @@ impl Kernel<'_, '_> {
         }
         let t = self.derived.list[tree as usize - 1];
         let n = t.arity as usize;
-        let total = self.cells[spine as usize].len as usize;
+        let total = self.cells.get(spine).len as usize;
         if total < n || total - n > MAX_ARITY {
             return Ok(None);
         }
@@ -346,20 +350,20 @@ impl Kernel<'_, '_> {
         let mut args: [Arg; MAX_ARITY] = [0; MAX_ARITY];
         let mut s = spine;
         for e in extra[..ne].iter_mut().rev() {
-            let c = self.cells[s as usize];
-            if c.tag() != 0 {
+            let c = self.cells.get(s);
+            if c.tag != 0 {
                 return Ok(None);
             }
             *e = c.item;
-            s = c.prev();
+            s = c.prev;
         }
         for a in args[..n].iter_mut().rev() {
-            let c = self.cells[s as usize];
-            if c.tag() != 0 {
+            let c = self.cells.get(s);
+            if c.tag != 0 {
                 return Ok(None);
             }
             *a = u64::from(c.item);
-            s = c.prev();
+            s = c.prev;
         }
         let mut calls = 0u32;
         loop {
@@ -431,12 +435,8 @@ impl Kernel<'_, '_> {
                         next[k] = self.materialize(args[k])?;
                     }
                     let tail = self.call(ci, li, &next[..n])?;
-                    let spine = self.cell(last.prev(), tail, 0)?;
-                    let out = self.push(Val::Const {
-                        ci: ctor,
-                        li: cli,
-                        spine,
-                    })?;
+                    let spine = self.cell(last.prev, tail, 0)?;
+                    let out = self.push(Val::constant(ctor, cli, spine))?;
                     return Ok(Some(self.apply_extra(out, &extra[..ne])?));
                 }
                 Leaf::Call(fields) => {
@@ -458,7 +458,7 @@ impl Kernel<'_, '_> {
             let v = self.materialize(a)?;
             s = self.cell(s, v, 0)?;
         }
-        let v = self.push(Val::Const { ci, li, spine: s })?;
+        let v = self.push(Val::constant(ci, li, s))?;
         Ok(Some(self.apply_extra(v, &extra[..ne])?))
     }
 
@@ -528,14 +528,11 @@ impl Kernel<'_, '_> {
                                 TItem::Proj { tag, sci } => self.cell(sp, sci, tag)?,
                             };
                         }
-                        self.push(Val::Const { ci, li, spine: sp })?
+                        self.push(Val::constant(ci, li, sp))?
                     }
-                    TNode::Delayed { e, li, env } => self.push(Val::Delayed {
-                        primary: false,
-                        e,
-                        env: at(env, &out),
-                        li,
-                    })?,
+                    // Reconstructed suspensions use the same creation path as
+                    // source arguments, including scope normalization and sharing.
+                    TNode::Delayed { e, li, env } => self.thunk(e, at(env, &out), li)?,
                     TNode::Clo {
                         form,
                         loose,
@@ -592,14 +589,14 @@ impl Kernel<'_, '_> {
             Head::BigNat(n) => Ok(u64::from(self.predecessor_value(n)?)),
             Head::Ctor { spine, .. } => {
                 // Constructor arguments are params then fields, root first.
-                let len = self.cells[spine as usize].len;
+                let len = self.cells.get(spine).len;
                 let at = u32::from(g.nparams) + u32::from(k);
                 let mut s = spine;
                 for _ in 0..len.checked_sub(at + 1).ok_or(ResourceError::Invariant)? {
-                    s = self.cells[s as usize].prev();
+                    s = self.cells.get(s).prev;
                 }
-                let c = self.cells[s as usize];
-                if c.tag() != 0 {
+                let c = self.cells.get(s);
+                if c.tag != 0 {
                     return Err(ResourceError::Invariant.into());
                 }
                 Ok(u64::from(c.item))
@@ -697,7 +694,7 @@ impl Kernel<'_, '_> {
             }
             Head::Ctor { canon, spine } => {
                 canon == g.ctor
-                    && self.cells[spine as usize].len == u32::from(g.nparams) + u32::from(g.nfields)
+                    && self.cells.get(spine).len == u32::from(g.nparams) + u32::from(g.nfields)
             }
             Head::Stuck => false,
         })
@@ -718,24 +715,13 @@ impl Kernel<'_, '_> {
         Ok(c)
     }
 
-    /// Capture: release heat and "no rule" entries, which belong to
-    /// this attempt (a starved derivation's 0 says nothing about a later
-    /// one), and keep only positive trees in `trees`. `list` and `rules` hold
-    /// positive trees only and are kept as they are, with their templates.
+    /// Successful trees and their index already have the graph's lifetime.
+    /// Only attempt-local lookup failures and heat need retirement here.
     pub(super) fn keep_trees(&mut self) -> R<()> {
-        self.steps_by(self.derived.trees.len() as u64 + 1)?;
         let heat = std::mem::take(&mut self.derived.heat);
         retention::drop_map(self, heat)?;
-        let all = std::mem::take(&mut self.derived.trees);
-        let mut kept = Map::default();
-        for (&key, &tree) in &all {
-            if tree != 0 {
-                map_put(self.b, &mut self.reserved, &mut kept, key, tree)?;
-            }
-        }
-        retention::drop_map(self, all)?;
-        self.derived.trees = kept;
-        Ok(())
+        let failures = std::mem::take(&mut self.derived.failures);
+        retention::drop_map(self, failures)
     }
 
     /// Derive and install a tree for `(ci, li)`; returns its index + 1 or 0.
@@ -799,13 +785,23 @@ impl Kernel<'_, '_> {
                 self.env.set_no_rule(info.canon);
             }
         }
-        map_put(
-            self.b,
-            &mut self.reserved,
-            &mut self.derived.trees,
-            (ci, li),
-            tree,
-        )?;
+        if tree == 0 {
+            map_put(
+                self.b,
+                &mut self.reserved,
+                &mut self.derived.failures,
+                (ci, li),
+                (),
+            )?;
+        } else {
+            map_put(
+                self.b,
+                &mut self.reserved,
+                &mut self.derived.trees,
+                (ci, li),
+                tree,
+            )?;
+        }
         Ok(tree)
     }
 
@@ -1006,13 +1002,13 @@ impl Kernel<'_, '_> {
     /// projection cell stores a structure identifier in place of a field.
     /// Neither representation supplies an ordinary recursive field here.
     fn rebuild_prefix(&self, root: u32) -> Option<(u32, u32, Cell)> {
-        let Val::Const { ci, li, spine } = self.vals[root as usize] else {
+        let Val::Const { ci, li, spine, .. } = self.vals[root as usize] else {
             return None;
         };
         if spine == 0 || self.proj_prefix(spine).is_some() {
             return None;
         }
-        Some((ci, li, self.cells[spine as usize]))
+        Some((ci, li, self.cells.get(spine)))
     }
 
     /// The result preserves the matched constructor's prefix and its final
@@ -1037,13 +1033,14 @@ impl Kernel<'_, '_> {
         let Val::Local { id: tail, spine: 0 } = self.vals[tail as usize] else {
             return Ok(false);
         };
-        let Val::Const { ci, li, spine } = self.vals[matched as usize] else {
+        let Val::Const { ci, li, spine, .. } = self.vals[matched as usize] else {
             return Ok(false);
         };
         let Val::Const {
             ci: out_ci,
             li: out_li,
             spine: out_spine,
+            ..
         } = self.vals[result as usize]
         else {
             return Ok(false);
@@ -1056,23 +1053,15 @@ impl Kernel<'_, '_> {
         {
             return Ok(false);
         }
-        let input = self.cells[spine as usize];
-        let output = self.cells[out_spine as usize];
-        if input.tag() != 0 || output.tag() != 0 {
+        let input = self.cells.get(spine);
+        let output = self.cells.get(out_spine);
+        if input.tag != 0 || output.tag != 0 {
             return Ok(false);
         }
-        if input.prev() != output.prev() {
+        if input.prev != output.prev {
             // Constructor and levels already agree, compare just the prefixes.
-            let a = self.push(Val::Const {
-                ci,
-                li,
-                spine: input.prev(),
-            })?;
-            let b = self.push(Val::Const {
-                ci,
-                li,
-                spine: output.prev(),
-            })?;
+            let a = self.push(Val::constant(ci, li, input.prev))?;
+            let b = self.push(Val::constant(ci, li, output.prev))?;
             if !self.same(a, b)? {
                 return Ok(false);
             }
@@ -1219,7 +1208,9 @@ impl Kernel<'_, '_> {
                 .try_reserve(rb.memo.len().max(16))
                 .map_err(|_| alloc_failed())?;
         }
+
         rb.memo.insert(key, t);
+
         Ok(())
     }
 
@@ -1269,20 +1260,20 @@ impl Kernel<'_, '_> {
                     if spine == 0 {
                         break 'out Some(head);
                     }
-                    let cell = self.cells[spine as usize];
+                    let cell = self.cells.get(spine);
                     // A single projection of the pattern local denotes the
                     // projection of its runtime replacement.
-                    if cell.prev() == 0 && cell.tag() != 0 {
+                    if cell.prev == 0 && cell.tag != 0 {
                         break 'out Self::read_node(
                             rb,
                             TNode::Proj {
                                 x: head,
-                                idx: cell.tag() - 1,
+                                idx: cell.tag - 1,
                                 sci: cell.item,
                             },
                         )?;
                     }
-                    if self.cells[spine as usize].len as usize > MAX_ARITY {
+                    if self.cells.get(spine).len as usize > MAX_ARITY {
                         break 'out None;
                     }
                     let Some((items, len, _)) = self.read_spine(rb, spine, depth, splits, false)?
@@ -1291,7 +1282,7 @@ impl Kernel<'_, '_> {
                     };
                     Self::read_node(rb, TNode::App { head, items, len })?
                 }
-                Val::Const { ci, li, spine } => {
+                Val::Const { ci, li, spine, .. } => {
                     let Some((items, len, closed)) =
                         self.read_spine(rb, spine, depth, splits, true)?
                     else {
@@ -1316,13 +1307,11 @@ impl Kernel<'_, '_> {
                     }
                     Self::read_node(rb, TNode::Const { ci, li, items, len })?
                 }
-                Val::Delayed { e, env, li, .. } => {
-                    match self.read_env(rb, env, depth + 1, splits)? {
-                        None => None,
-                        Some(TRef::Closed(_)) => Some(TRef::Closed(v)),
-                        Some(env) => Self::read_node(rb, TNode::Delayed { e, li, env })?,
-                    }
-                }
+                Val::Delayed { e, env, li } => match self.read_env(rb, env, depth + 1, splits)? {
+                    None => None,
+                    Some(TRef::Closed(_)) => Some(TRef::Closed(v)),
+                    Some(env) => Self::read_node(rb, TNode::Delayed { e, li, env })?,
+                },
                 Val::Lam(c) | Val::Pi(c) | Val::LamTy(c) => {
                     let form = match self.vals[v as usize] {
                         Val::Lam(_) => 0,
@@ -1387,7 +1376,7 @@ impl Kernel<'_, '_> {
         splits: &[Split],
         proj: bool,
     ) -> R<Option<(u32, u32, bool)>> {
-        let len = self.cells[s as usize].len as usize;
+        let len = self.cells.get(s).len as usize;
         if len > TEMPLATE_VISITS {
             return Ok(None);
         }
@@ -1401,8 +1390,8 @@ impl Kernel<'_, '_> {
                 return Ok(None);
             }
             for (k, &c) in cells.iter().enumerate() {
-                let cell = self.cells[c as usize];
-                if cell.tag() != 0 {
+                let cell = self.cells.get(c);
+                if cell.tag != 0 {
                     if !proj {
                         return Ok(None);
                     }
@@ -1420,10 +1409,10 @@ impl Kernel<'_, '_> {
             }
             spare(&mut rb.items, cells.len())?;
             for (k, &c) in cells.iter().enumerate() {
-                let cell = self.cells[c as usize];
-                rb.items.push(if cell.tag() != 0 {
+                let cell = self.cells.get(c);
+                rb.items.push(if cell.tag != 0 {
                     TItem::Proj {
-                        tag: cell.tag(),
+                        tag: cell.tag,
                         sci: cell.item,
                     }
                 } else {
@@ -1457,7 +1446,7 @@ impl Kernel<'_, '_> {
         let node = self.envs[env as usize];
         // A typed environment asserts its value's type; rebuilding it with a
         // caller's argument is left to ordinary evaluation.
-        if node.ty != NONE {
+        if node.ty() != NONE {
             return Ok(None);
         }
         let Some(parent) = self.read_env(rb, node.parent, depth + 1, splits)? else {
@@ -1466,10 +1455,10 @@ impl Kernel<'_, '_> {
         let Some(val) = self.read_value(rb, node.val, depth + 1, splits)? else {
             return Ok(None);
         };
-        let ty = if node.ty == NONE {
+        let ty = if node.ty() == NONE {
             None
         } else {
-            let Some(t) = self.read_value(rb, node.ty, depth + 1, splits)? else {
+            let Some(t) = self.read_value(rb, node.ty(), depth + 1, splits)? else {
                 return Ok(None);
             };
             Some(t)
@@ -1510,6 +1499,7 @@ impl Kernel<'_, '_> {
             ci: family,
             li: family_li,
             spine: params,
+            ..
         } = self.vals[ty as usize]
         else {
             return Ok(());
@@ -1521,7 +1511,7 @@ impl Kernel<'_, '_> {
         if ind.nidx != 0
             || ind.ctors.len() > MAX_CTORS
             || ind.nparams as usize > MAX_ARITY
-            || self.cells[params as usize].len != ind.nparams
+            || self.cells.get(params).len != ind.nparams
         {
             return Ok(());
         }
@@ -1564,11 +1554,7 @@ impl Kernel<'_, '_> {
                 s = self.cell(s, y, 0)?;
                 t = self.instantiate(tw, y)?;
             }
-            let value = self.push(Val::Const {
-                ci: c,
-                li: family_li,
-                spine: s,
-            })?;
+            let value = self.push(Val::constant(c, family_li, s))?;
             splits[depth] = Split {
                 guard: Guard {
                     arg: i as u8,
@@ -1593,7 +1579,7 @@ impl Kernel<'_, '_> {
         for &a in args {
             s = self.cell(s, a, 0)?;
         }
-        self.push(Val::Const { ci, li, spine: s })
+        self.push(Val::constant(ci, li, s))
     }
 
     /// The original argument whose value a stuck recursor in `r` waits on.
@@ -1607,7 +1593,7 @@ impl Kernel<'_, '_> {
                     };
                     let major_at = (rec.common + rec.nidx) as usize;
                     let prefix = self.proj_prefix(spine).unwrap_or(spine);
-                    if self.cells[prefix as usize].len as usize <= major_at {
+                    if self.cells.get(prefix).len as usize <= major_at {
                         return Ok(None);
                     }
                     let Some(items) = self.spine_args_opt(prefix)? else {
@@ -1639,8 +1625,8 @@ impl Kernel<'_, '_> {
     fn blocking_argument(&self, major: u32, args: &[u32], open: u64) -> Option<usize> {
         let projected = match self.vals[major as usize] {
             Val::Local { id, spine } if spine != 0 => {
-                let cell = self.cells[spine as usize];
-                (cell.prev() == 0 && cell.tag() != 0).then_some(id)
+                let cell = self.cells.get(spine);
+                (cell.prev == 0 && cell.tag != 0).then_some(id)
             }
             _ => None,
         };
@@ -1724,12 +1710,11 @@ impl Kernel<'_, '_> {
             spare(&mut todo, 2)?;
             match (self.vals[x as usize], self.vals[y as usize]) {
                 (
-                    Val::Delayed { e, env: v, li, .. },
+                    Val::Delayed { e, env: v, li },
                     Val::Delayed {
                         e: e2,
                         env: v2,
                         li: l2,
-                        ..
                     },
                 ) if e == e2 && li == l2 => {
                     let read = self.read_plan(e)?;
@@ -1768,11 +1753,12 @@ impl Kernel<'_, '_> {
                     }
                 }
                 (
-                    Val::Const { ci, li, spine },
+                    Val::Const { ci, li, spine, .. },
                     Val::Const {
                         ci: c2,
                         li: l2,
                         spine: s2,
+                        ..
                     },
                 ) if ci == c2 && li == l2 => {
                     if !self.same_spine(spine, s2, &mut todo)? {
@@ -1822,13 +1808,13 @@ impl Kernel<'_, '_> {
             let (p, q) = (self.envs[x as usize], self.envs[y as usize]);
             let wanted = read.is_none_or(|m| m[i / 64] >> (i % 64) & 1 == 1);
             if wanted {
-                if (p.ty == NONE) != (q.ty == NONE) {
+                if (p.ty() == NONE) != (q.ty() == NONE) {
                     return Ok(false);
                 }
                 spare(todo, 2)?;
                 todo.push(Pair::Value(p.val, q.val));
-                if p.ty != NONE {
-                    todo.push(Pair::Value(p.ty, q.ty));
+                if p.ty() != NONE {
+                    todo.push(Pair::Value(p.ty(), q.ty()));
                 }
             }
             x = p.parent;
@@ -1839,23 +1825,23 @@ impl Kernel<'_, '_> {
 
     /// Pair the cells of two spines; projection cells must agree exactly.
     fn same_spine(&mut self, mut s: u32, mut t: u32, todo: &mut Vec<Pair>) -> R<bool> {
-        if self.cells[s as usize].len != self.cells[t as usize].len {
+        if self.cells.get(s).len != self.cells.get(t).len {
             return Ok(false);
         }
         while s != t && s != 0 {
             self.step()?;
-            let (p, q) = (self.cells[s as usize], self.cells[t as usize]);
-            if p.tag() != q.tag() {
+            let (p, q) = (self.cells.get(s), self.cells.get(t));
+            if p.tag != q.tag {
                 return Ok(false);
             }
-            if p.tag() == 0 {
+            if p.tag == 0 {
                 spare(todo, 1)?;
                 todo.push(Pair::Value(p.item, q.item));
             } else if p.item != q.item {
                 return Ok(false);
             }
-            s = p.prev();
-            t = q.prev();
+            s = p.prev;
+            t = q.prev;
         }
         Ok(s == t)
     }

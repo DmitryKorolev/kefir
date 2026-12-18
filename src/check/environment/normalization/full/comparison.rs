@@ -608,6 +608,9 @@ impl Machine {
                 )?;
                 if self.delta_sides & 64 != 0 {
                     self.quotient_history = QuotientHistory::Admitted;
+                    if self.delta_sides == delta::FORWARDING {
+                        self.delta_sides = 3;
+                    }
                 } else if self.delta_sides == 0
                     && self.quotient_history != QuotientHistory::Admitted
                 {

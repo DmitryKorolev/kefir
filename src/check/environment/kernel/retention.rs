@@ -13,7 +13,7 @@ struct Owned {
     vals: Vec<Val>,
     meta: Vec<Meta>,
     type_cache: TypePages,
-    cells: Vec<Cell>,
+    cells: Spines,
     envs: Vec<EnvNode>,
     locals: Vec<u32>,
     linsts: Vec<LInst>,
@@ -22,14 +22,11 @@ struct Owned {
     nats: Vec<NatLit>,
     let_marks: Vec<u64>,
     memo: Exact,
-    clo_index: Lossy<(u32, u32, u32, u32, u32, u32), u32>,
+    clo_index: Lossy<Candidate<[u32; 2]>, u32>,
     env_index: NodeIndex,
     env_lossy: Lossy<EnvKey, u32>,
-    infer_cache: Map<(u32, u32, u32), (u32, bool)>,
-    // Exact constant and universe instance in this graph. The second word
-    // is zero or the last ordinary arity proven non-proof under an explicit
-    // Pi prefix. Only whole-graph transfer can preserve it.
-    const_type: Map<(u32, u32), (u32, u32)>,
+    infer_cache: Map<(u32, u32, u32), Inferred>,
+    const_type: Map<(u32, u32), u32>,
     const_body: Map<(u32, u32), u32>,
     absent: Map<u32, u64>,
     arg_proof_status: Map<(u32, u32), bool>,
@@ -39,8 +36,8 @@ struct Owned {
     level_index: Map<(u8, u32, u32), LevelId>,
     succ_of: Map<u32, LevelId>,
     eq_ok: Lossy<(u32, u32), ()>,
-    val_index: Lossy<(u32, u32, u32, u32, u32), u32>,
-    cell_index: Lossy<(u32, u32, u32), u32>,
+    val_index: Lossy<Candidate<()>, u32>,
+    cell_index: Lossy<SequenceKey, u32>,
     local_index: Map<(u32, u32), u32>,
     str_expansion: Map<u32, u32>,
     scratch: Vec<Scratch>,
@@ -48,6 +45,7 @@ struct Owned {
     read_environments: Map<(u64, [u32; 16]), u32>,
     wide_read_environments: Map<read_wide::RepresentativeKey, u32>,
     read_plans: Map<u32, Option<[u64; 4]>>,
+    read_bounds: Map<u32, u64>,
     large_read_nodes: Map<(u32, u32, u32), u32>,
     large_read_types: Map<read_large::LargeReadKey, u32>,
     alpha_types: Map<AlphaKey, (u32, [u32; 8])>,
@@ -101,6 +99,7 @@ impl Owned {
             read_environments: std::mem::take(&mut k.read_environments),
             wide_read_environments: std::mem::take(&mut k.wide_read_environments),
             read_plans: std::mem::take(&mut k.read_plans),
+            read_bounds: std::mem::take(&mut k.read_bounds),
             large_read_nodes: std::mem::take(&mut k.large_read_nodes),
             large_read_types: std::mem::take(&mut k.large_read_types),
             alpha_types: std::mem::take(&mut k.alpha_types),
@@ -124,6 +123,8 @@ impl Owned {
         k.type_cache = self.type_cache;
         k.cells = self.cells;
         k.envs = self.envs;
+        k.bindings = eval::Bindings::default();
+        k.wide_bindings = None;
         k.locals = self.locals;
         k.linsts = self.linsts;
         k.linst_levels = self.linst_levels;
@@ -154,6 +155,7 @@ impl Owned {
         k.read_environments = self.read_environments;
         k.wide_read_environments = self.wide_read_environments;
         k.read_plans = self.read_plans;
+        k.read_bounds = self.read_bounds;
         k.large_read_nodes = self.large_read_nodes;
         k.large_read_types = self.large_read_types;
         k.alpha_types = self.alpha_types;
@@ -168,15 +170,32 @@ impl Owned {
 }
 
 struct Snapshot {
+    raw_imax_rebuild: bool,
     state: Owned,
     levels: Vec<crate::syntax::levels::Level>,
-    base: usize,
+    source_level_end: usize,
     before: usize,
     // Payload only. The persistent one-slot allocation belongs to Retention.
     reserved: u64,
 }
 
 const QUOTA: u64 = 20 << 20;
+const _: () = assert!(crate::syntax::expressions::CONSTRUCTION_FRONTIER as u64 * 16 == QUOTA);
+
+#[inline]
+fn reuse_quota(source_end: usize) -> u64 {
+    ((source_end as u64) * 16).clamp(QUOTA, 32 << 20)
+}
+
+impl Kernel<'_, '_> {
+    /// Only incremental reuse earns room for early construction. This
+    /// neither changes the capture policy nor admits an allocation.
+    #[inline]
+    pub(super) fn has_reuse_headroom(&self) -> bool {
+        let ceiling = reuse_quota(self.expression_end);
+        self.restored_hits != 0 && ceiling > QUOTA && self.reserved < ceiling
+    }
+}
 
 /// Only newly appended values earn the large allowance. Restoring an
 /// oversized graph does not itself renew it. A hit affects capacity only,
@@ -186,12 +205,11 @@ fn capture_quota(values: usize, restored: usize, hits: u64, source_end: usize) -
     if values.saturating_sub(restored) >= 1 << 19 {
         112 << 20
     } else if hits != 0 {
-        ((source_end as u64) * 16).clamp(QUOTA, 32 << 20)
+        reuse_quota(source_end)
     } else {
         QUOTA
     }
 }
-
 // Constant-size reachability evidence in test binaries only; no production
 // state, event, charge or per-declaration telemetry is added.
 
@@ -273,21 +291,39 @@ where
 }
 fn index_charge<K: LossyKey, V: Copy>(index: &Lossy<K, V>) -> usize
 where
-    Option<(NonZeroU32, K, V)>: crate::resource::charged::Charged,
+    Option<(K::Stamp, V)>: crate::resource::charged::Charged,
 {
     index.size * Lossy::<K, V>::SLOT
 }
 
 fn drop_lossy<K: LossyKey, V: Copy>(k: &mut Kernel<'_, '_>, values: Lossy<K, V>) -> R<()>
 where
-    Option<(NonZeroU32, K, V)>: crate::resource::charged::Charged,
+    Option<(K::Stamp, V)>: crate::resource::charged::Charged,
 {
     let bytes = index_charge(&values);
     drop(values);
     release(k, bytes as u64)
 }
 
+// Keep the graph retention policy independent of how the inference
+// result is packed. Price a full ID and checked flag on every profile.
+// Only the handoff estimate includes this difference. Real allocations,
+// releases and the snapshot reservation always use the stored layout.
+fn inference_padding(len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let capacity = logical(len);
+    let separate = map_bytes::<(u32, u32, u32), (u32, bool)>(capacity);
+    let stored = map_bytes::<(u32, u32, u32), Inferred>(capacity);
+    (separate - stored) as u64
+}
+
 impl Retention {
+    pub(in crate::check::environment) fn has_published_graph(&self) -> bool {
+        self.graph.published
+    }
+
     pub(super) fn stores_for_attempt(&mut self) -> (&mut GraphRetention, &mut SourceJudgments) {
         (&mut self.graph, &mut self.source)
     }
@@ -377,7 +413,8 @@ impl GraphRetention {
         let Some(snapshot) = self.slot.pop() else {
             return Ok(false);
         };
-        if snapshot.base != k.level_end
+        if snapshot.source_level_end != k.level_end
+            || snapshot.raw_imax_rebuild != k.levels.has_raw_imax_rebuild()
             || snapshot.before > k.before
             || snapshot.state.constant_epoch == u32::MAX
         {
@@ -387,27 +424,29 @@ impl GraphRetention {
         let Snapshot {
             state,
             levels,
-            base,
+            source_level_end: base,
             before: _,
+            raw_imax_rebuild: _,
             reserved,
         } = snapshot;
-        k.reserved = reserved;
+
         // Same State means the same syntax/name origin. Root universe scope was
         // checked by validation before entry. Exact explicit levels and typed
         // bindings, not ambient parameter-list positions, key retained facts.
+        k.reserved = reserved;
         k.steps_by(levels.len() as u64)?;
         k.levels.restore_retained_nodes(base, &levels, k.b)?;
         drop_vec(k, levels)?;
         state.install(k);
         k.restored_end = k.vals.len();
-        // Taking the graph ends its old attempt. Replayed generated levels
-        // remain values only; subst_end stays the original source frontier.
+
+        // The substitution frontier remains the original source frontier.
+        // Restoring generated rows grants no additional input scope.
         Ok(true)
     }
 
     pub(super) fn capture(&mut self, k: &mut Kernel<'_, '_>) -> R<()> {
         if !k.natural_store.is_empty()
-            || k.markers != 0
             || !k.binders.is_empty()
             || !k.free_values.is_empty()
             || k.quot_types.is_some()
@@ -417,6 +456,7 @@ impl GraphRetention {
         if !self.slot.is_empty() || self.published {
             return Err(ResourceError::Invariant.into());
         }
+
         let base = k.level_end;
         let count = k
             .levels
@@ -428,11 +468,14 @@ impl GraphRetention {
         } else {
             logical(count) * crate::resource::charged::bytes::<crate::syntax::levels::Level>()
         };
+
         // Borrowed metadata and speculative/failed-route receipts never escape.
-        let jumps = std::mem::take(&mut k.ancestor_links);
-        drop_vec(k, jumps)?;
         let views = std::mem::take(&mut k.consts);
         drop_vec(k, views)?;
+        if !k.distant.is_empty() {
+            let links = std::mem::take(&mut k.distant);
+            drop_vec(k, links)?;
+        }
         let failures = std::mem::take(&mut k.args_fail);
         drop_map(k, failures)?;
         let comparisons = std::mem::take(&mut k.level_eq);
@@ -448,13 +491,23 @@ impl GraphRetention {
             k.syn_ok = Lossy::default();
         }
         release(k, bytes as u64)?;
-        let markers = std::mem::take(&mut k.marker_vals);
-        drop_map(k, markers)?;
+
         // Only positive rule trees travel with the graph.
         k.keep_trees()?;
-        // Count the persistent header exactly once, even before its allocation.
+        // Leave room for the next evaluation table when deciding whether
+        // to carry this graph into another declaration. Doubling admits
+        // the replacement while the current table is still charged.
+        // This estimate affects retention only. The real reservation
+        // still happens at growth, including within a single declaration.
+        let replacement = k.memo.slots.len() as u64 * 2 * Exact::SLOT as u64;
+        // The two tables grow independently. Reserve space here for the
+        // larger possible replacement. Each real allocation is charged in full.
+        let leaf_bytes = k.memo.leaves.rows.len() as u64 * 2 * LeafTable::BYTES as u64;
+        let replacement = replacement.max(leaf_bytes);
         let footprint = k
             .reserved
+            .saturating_add(inference_padding(k.infer_cache.len()))
+            .saturating_add(replacement)
             .saturating_add(level_bytes as u64)
             .saturating_add(crate::resource::charged::bytes::<Snapshot>() as u64);
         let quota = capture_quota(
@@ -465,6 +518,7 @@ impl GraphRetention {
         );
         if footprint > quota {
             let need = footprint - quota;
+
             // Construction indexes point into the owned graph. No graph edge
             // points back into an index, and a miss grants no typing judgment.
             let sizes = [
@@ -497,7 +551,9 @@ impl GraphRetention {
                     discard!(clo_index);
                     discard!(env_lossy);
                 }
-                None => return Ok(()),
+                None => {
+                    return Ok(());
+                }
             }
         }
         self.allocate_header(k.b)?;
@@ -511,10 +567,12 @@ impl GraphRetention {
         // follows. Every retained reference is original or inside this graph.
         let state = Owned::take(k);
         let reserved = std::mem::replace(&mut k.reserved, 0);
+
         self.slot.push(Snapshot {
+            raw_imax_rebuild: k.levels.has_raw_imax_rebuild(),
             state,
             levels,
-            base,
+            source_level_end: k.level_end,
             before: k.before,
             reserved,
         });
@@ -551,5 +609,5 @@ impl GraphRetention {
 
 // Charged sizes (64-bit layout) of this module's stored types.
 crate::resource::charged::charged! {
-    Snapshot => 1880,
+    Snapshot => 1984,
 }

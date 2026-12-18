@@ -9,18 +9,15 @@ declarations exported by [lean4export](https://github.com/leanprover/lean4export
 (formats 3.1.0 and 3.2.0) and checks every type and proof itself, including inductive types
 and their recursors, which it re-derives rather than taking from the export.
 
-![Mathlib: peak memory against instructions for every checker on the Lean Kernel Arena](images/kefir-pareto-mathlib-public-20261208-0014.png)
+For large files, kefir checks independent proofs in parallel and shares
+repeated computations within each worker. The parallel checker and evaluator
+build on [Alexey Ivanov’s work](https://github.com/SaveTheRbtz/kefir/tree/codex/arena-minute).
 
-On the [Lean Kernel Arena](https://arena.lean-lang.org) results of 2026-12-08
-(arena `7ef9802f`, kefir `9c69e55`), kefir has the lowest peak memory of any checker
-on Mathlib, Navier–Stokes, CSLib, Cedar, Std and Init, and is on the
-memory–instruction Pareto frontier for each of them. On con-leche, gruszka uses both
-less memory and fewer instructions. On Reachability, lazylean uses less memory and
-more instructions. kefir is not the fastest: on Mathlib, alien, nano-lean and gruszka
-execute about 5.3×, 4.8× and 3.8× fewer instructions, with 9.9×, 4.6× and 1.7×
-kefir's peak memory. Current standings are on the Arena.
+## Proof checks
 
-![Memory–instruction Pareto frontiers for the seven library inputs and Reachability](images/kefir-pareto-eight-inputs-public-20261208-0014.png)
+kefir accepted all 56 archived [Alpöge–Anonymous–Claude solution exports](https://math.mit.edu/~drew/alpoge-anon-claude/)
+and the [Beal solution export](https://math.mit.edu/~drew/beal/).
+All 57 reports listed only `propext`, `Quot.sound` and `Classical.choice`.
 
 Acceptance is relative to the axioms the report lists. It does not establish that
 a theorem states the intended claim or that its assumptions are justified.
@@ -113,7 +110,7 @@ with; the JSON report's build identity records the compiler actually used. Then:
 
 ```sh
 cargo build --release --locked
-IN=path/to/export.ndjson ./target/release/kefir
+./target/release/kefir check path/to/export.ndjson
 ```
 
 For a build tuned to the machine it runs on, use
@@ -134,8 +131,35 @@ training inputs are kefir's Init.Prelude and wide-arithmetic exports. The
 build fails unless both are accepted. Outside Nix the script needs the
 pinned toolchain with its `llvm-tools` component.
 
-The CLI reads the file named by `IN` and writes its JSON report to stdout.
-It does not elaborate Lean source or run tactics. The same checker is available
+On 64-bit Windows, install Rust with the MSVC toolchain and the Visual
+Studio C++ build tools. Run these commands from PowerShell in the checkout.
+
+```powershell
+cargo build --release --locked
+.\target\release\kefir.exe check C:\proofs\export.ndjson
+```
+
+The `check` command is optional. Options can precede or follow the path.
+An explicit path takes precedence over `IN`. The JSON report goes to stdout.
+With `kefir` on your PATH, either of these commands works.
+
+```sh
+kefir check path/to/export.ndjson --proof-threads=4
+kefir --proof-threads=4 path/to/export.ndjson
+```
+
+Use `--` before a filename beginning with a dash or named `check`.
+For Lean's `lake comparator`, add this entry to the challenge configuration
+using the absolute path to the installed executable.
+
+```json
+{ "external_kernels": { "kefir": ["/path/to/kefir", "check"] } }
+```
+
+Comparator appends the solution export and requires exit 0. Kefir retains
+its default axiom policy and Comparator checks the permitted axiom list.
+
+Kefir does not elaborate Lean source or run tactics. The same checker is available
 in process through `Run::new(false).check(reader, writer)`.
 
 | Exit | Outcome |
@@ -144,6 +168,29 @@ in process through `Run::new(false).check(reader, writer)`.
 | 1 | Reject: an implemented check established invalidity |
 | 2 | Decline: support, policy or resource limits prevented accepting or rejecting |
 | 3 | Input error or internal failure, distinguished by the report's diagnostic code |
+
+### Proof threads
+
+For native regular files of at least 8 MiB, kefir uses the CPU allowance
+available to the process to size its proof-checking team. To limit the
+team, pass a positive decimal count. Use one for serial checking.
+
+```sh
+IN=path/to/export.ndjson ./target/release/kefir --proof-threads=8
+```
+
+The limit applies to proof workers. Decoding and coordination run
+separately. Actual concurrency depends on CPU availability and pending
+proofs. Fewer than 2,048 queued proofs use one worker. A larger team
+splits the remaining resource budget more ways and can trigger serial
+replay. Use a smaller limit to leave CPUs available for other work or
+to give each worker more of the shared budget.
+
+The library uses automatic sizing with `Run::check_file` and accepts
+an explicit limit with `Run::check_file_parallel`. The streaming
+`Run::check` entry point stays serial.
+
+WASI builds check proofs serially.
 
 ### Axiom policy
 
@@ -184,8 +231,9 @@ that needs more ends with an internal failure (exit 3), never a verdict.
 Resource budgets are part of checking and are fixed in this release. Exhausting a budget
 declines; it never accepts or rejects.
 
-- **Stack:** checking runs on one thread with a 2 GiB stack reservation. This is address
-  space, used only as deep recursion needs it. The evaluator tracks its own stack use and
+- **Stack:** Native checking reserves 2 GiB of virtual address space for the
+  checking thread and for each proof worker. Physical memory use depends on
+  recursion depth. The evaluator tracks its own stack use and
   gives up an attempt before the end of the reservation.
 - **Storage:** up to 16 GiB of managed live storage, plus fixed limits on input size,
   record size, nesting depth and charged work.

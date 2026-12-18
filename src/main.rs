@@ -9,14 +9,53 @@ fn exit_code(outcome: Outcome) -> i32 {
         Outcome::InputError | Outcome::InternalError => 3,
     }
 }
+#[derive(Default)]
+struct Arguments {
+    declarations: bool,
+    policy: AxiomPolicy,
+    proof_threads: Option<usize>,
+    file: Option<std::ffi::OsString>,
+}
+
 fn arguments_from(
     args: impl IntoIterator<Item = std::ffi::OsString>,
-) -> Result<(bool, AxiomPolicy), InputError> {
+) -> Result<Arguments, InputError> {
     let mut declarations = false;
     let mut policy = None;
+    let mut proof_threads = None;
+    let mut file = None;
+    let mut positional_only = false;
+    let mut args = args.into_iter().peekable();
+    let check = args.next_if(|arg| arg == "check").is_some();
     for arg in args {
+        if !positional_only && arg == "--" {
+            if file.is_some() {
+                return Err(InputError::Arguments);
+            }
+            positional_only = true;
+            continue;
+        }
+        if positional_only || !arg.as_encoded_bytes().starts_with(b"-") {
+            if arg.is_empty() || file.replace(arg).is_some() {
+                return Err(InputError::Arguments);
+            }
+            continue;
+        }
         if cfg!(feature = "introspection") && arg == "--declarations" && !declarations {
             declarations = true;
+        } else if let Some(value) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--proof-threads="))
+        {
+            if !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(InputError::Arguments);
+            }
+            let threads = value.parse::<usize>().map_err(|_| InputError::Arguments)?;
+            if !(1..=Run::MAX_PROOF_THREADS).contains(&threads)
+                || proof_threads.replace(threads).is_some()
+            {
+                return Err(InputError::Arguments);
+            }
         } else if arg == "--axiom-policy=exclude-native-marked" && policy.is_none() {
             policy = Some(AxiomPolicy::ExcludeNativeMarked);
         } else if arg == "--axiom-policy=allow-all-declared-axioms" && policy.is_none() {
@@ -25,9 +64,17 @@ fn arguments_from(
             return Err(InputError::Arguments);
         }
     }
-    Ok((declarations, policy.unwrap_or_default()))
+    if (check || positional_only) && file.is_none() {
+        return Err(InputError::Arguments);
+    }
+    Ok(Arguments {
+        declarations,
+        policy: policy.unwrap_or_default(),
+        proof_threads,
+        file,
+    })
 }
-fn arguments() -> Result<(bool, AxiomPolicy), InputError> {
+fn arguments() -> Result<Arguments, InputError> {
     arguments_from(std::env::args_os().skip(1))
 }
 fn main() {
@@ -67,7 +114,10 @@ fn run_main() -> i32 {
     std::panic::set_hook(Box::new(|_| {}));
     let setup = catch_unwind(|| {
         let arguments = arguments();
-        let (declarations, policy) = arguments.unwrap_or_default();
+        let (declarations, policy) = arguments
+            .as_ref()
+            .map(|a| (a.declarations, a.policy))
+            .unwrap_or_default();
         (new_run(declarations, policy), arguments)
     });
     let (mut run, arguments) = match setup {
@@ -79,20 +129,28 @@ fn run_main() -> i32 {
     // the unlocked handle is.
     let mut output = std::io::stdout();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        if let Err(error) = arguments {
-            return run.input_error(error, &mut output);
-        }
+        let arguments = match arguments {
+            Ok(args) => args,
+            Err(error) => return run.input_error(error, &mut output),
+        };
         if let Some(outcome) = run.bootstrap_error(&mut output) {
             return outcome;
         }
-        let Some(path) = std::env::var_os("IN").filter(|path| !path.is_empty()) else {
+        let Some(path) = arguments
+            .file
+            .or_else(|| std::env::var_os("IN").filter(|path| !path.is_empty()))
+        else {
             return run.input_error(InputError::Io, &mut output);
         };
         let mut input = match std::fs::File::open(path) {
             Ok(input) => input,
             Err(_) => return run.input_error(InputError::Io, &mut output),
         };
-        run.check_file(&mut input, &mut output)
+        if let Some(threads) = arguments.proof_threads {
+            run.check_file_parallel(&mut input, &mut output, threads)
+        } else {
+            run.check_file(&mut input, &mut output)
+        }
     }))
     .unwrap_or_else(|_| {
         catch_unwind(AssertUnwindSafe(|| run.report_panic(&mut output)))

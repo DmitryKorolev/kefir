@@ -56,7 +56,7 @@ pub(crate) struct Request {
     pub saved_depth: u32,
 }
 
-impl Environment {
+impl Environment<'_> {
     pub(crate) fn finite_available(&self, scope: &Scope<'_>) -> bool {
         self.finite.frontier != 0
             && self.finite.frontier as usize <= scope.before

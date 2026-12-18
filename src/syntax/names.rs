@@ -77,14 +77,34 @@ const _: () = assert!(size_of::<Entry>() == 12);
 /// still requires remapping this table separately.
 /// These flat stores own their charged capacities until the run ledger is
 /// retired; dropping Names is not permission to reuse that ledger's live count.
-pub(crate) struct Names {
+pub(crate) struct Names<'a> {
+    prefix: Option<(&'a Names<'a>, usize)>,
     nodes: Vec<Name>,
     bytes: Vec<u8>,
     entries: Vec<Entry>,
     unique: usize,
 }
 
-impl Names {
+/// A view borrows the original storage and its canonical index. A prefix
+/// of a prefix can only narrow what the first view made visible.
+impl<'a> TryFrom<(&'a Names<'a>, usize)> for Names<'a> {
+    type Error = ResourceError;
+    fn try_from((names, end): (&'a Names<'a>, usize)) -> Result<Self, Self::Error> {
+        if end == 0 || end > names.len() {
+            return Err(ResourceError::Invariant);
+        }
+        let owner = names.prefix.map_or(names, |(source, _)| source);
+        Ok(Self {
+            prefix: Some((owner, end)),
+            nodes: Vec::new(),
+            bytes: Vec::new(),
+            entries: Vec::new(),
+            unique: 0,
+        })
+    }
+}
+
+impl<'a> Names<'a> {
     /// Optional diagnostics read exact validated components without semantic
     /// lookup events or work charges. The returned bytes borrow this table.
     #[cfg(feature = "introspection")]
@@ -120,7 +140,9 @@ impl Names {
         Ok((n.tag() != 0).then_some(NameId(n.prefix)))
     }
     pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
+        self.prefix
+            .as_ref()
+            .map_or(self.nodes.len(), |(_, end)| *end)
     }
 
     /// Read the existing canonical component index without creating a raw name.
@@ -132,6 +154,16 @@ impl Names {
         component: Component<'_>,
         b: &mut Budget,
     ) -> Result<Option<NameId>, ResourceError> {
+        if let Some((source, end)) = &self.prefix {
+            if prefix.0 as usize >= *end {
+                return Err(ResourceError::Invariant);
+            }
+            // The immutable index returns the first raw representative. A
+            // later first occurrence did not exist in this declaration prefix.
+            return Ok(source
+                .find_component(prefix, component, b)?
+                .filter(|n| (n.0 as usize) < *end));
+        }
         let (tag, bytes) = match component {
             Component::Number(n) => (1, n),
             Component::String(s) => (2, s.as_bytes()),
@@ -166,7 +198,7 @@ impl Names {
         b: &mut Budget,
     ) -> Result<(), ResourceError> {
         b.charge_work(1)?;
-        if end == 0 || end > self.nodes.len() {
+        if self.prefix.is_some() || end == 0 || end > self.nodes.len() {
             return Err(ResourceError::Invariant);
         }
         while self.nodes.len() > end {
@@ -278,11 +310,16 @@ impl Names {
             bytes: Vec::new(),
             entries: Vec::new(),
             unique: 0,
+            prefix: None,
         })
     }
 
     fn get(&self, id: NameId) -> Result<Name, ResourceError> {
-        self.nodes
+        let nodes = match &self.prefix {
+            Some((source, end)) => source.nodes.get(..*end).ok_or(ResourceError::Invariant)?,
+            None => self.nodes.as_slice(),
+        };
+        nodes
             .get(id.0 as usize)
             .copied()
             .ok_or(ResourceError::Invariant)
@@ -297,7 +334,11 @@ impl Names {
     fn payload(&self, n: Name) -> &[u8] {
         // Construction checks this span before append. Storage is append-only;
         // a name never references record-buffer memory or an uncommitted prefix.
-        &self.bytes[n.offset as usize..n.offset as usize + n.len as usize]
+        let bytes = self
+            .prefix
+            .as_ref()
+            .map_or(&self.bytes, |(source, _)| &source.bytes);
+        &bytes[n.offset as usize..n.offset as usize + n.len as usize]
     }
 
     fn hash(prefix: u32, tag: u32, bytes: &[u8]) -> u64 {
@@ -394,6 +435,9 @@ impl Names {
         component: Component<'_>,
         b: &mut Budget,
     ) -> Result<NameId, NameError> {
+        if self.prefix.is_some() {
+            return Err(ResourceError::Invariant.into());
+        }
         let (tag, bytes) = match component {
             Component::Number(n) => (1, n),
             Component::String(s) => (2, s.as_bytes()),
@@ -540,7 +584,7 @@ impl Names {
     }
 }
 
-impl LevelNames for Names {
+impl LevelNames for Names<'_> {
     fn raw_summary(&self, id: NameId) -> Result<NameSummary, ResourceError> {
         let n = self.get(id)?;
         Ok(NameSummary {
@@ -550,7 +594,7 @@ impl LevelNames for Names {
     }
 }
 
-impl OrderedLevelNames for Names {
+impl OrderedLevelNames for Names<'_> {
     fn compare_names(
         &self,
         a: NameId,

@@ -18,6 +18,46 @@ pub(super) enum Probe {
 }
 
 impl NodeIndex {
+    // The hash only selects probes. IDs are issued in insertion order and
+    // every hit checks the complete key against its original graph node.
+    #[inline]
+    pub(super) fn hash_three(a: u32, b: u32, c: u32) -> u32 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+        {
+            use std::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
+            // SAFETY: this build requires SSE4.2.
+            unsafe {
+                _mm_crc32_u32(
+                    _mm_crc32_u64(0, u64::from(a) | (u64::from(b) << 32)) as u32,
+                    c,
+                )
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
+        {
+            Lossy::<(u32, u32, u32), u32>::key_hash(&(a, b, c)) as u32
+        }
+    }
+
+    #[inline]
+    pub(super) fn hash_neutral(key: ValueKey) -> u32 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+        {
+            use std::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
+            // SAFETY: this build requires SSE4.2.
+            unsafe {
+                let first = u64::from(key.0) | (u64::from(key.1) << 32);
+                let second = u64::from(key.2) | (u64::from(key.3) << 32);
+                let hash = _mm_crc32_u64(_mm_crc32_u64(0, first), second);
+                _mm_crc32_u32(hash as u32, key.4)
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
+        {
+            Lossy::<ValueKey, u32>::key_hash(&key) as u32
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.slots.clear();
         self.used = 0;
@@ -51,17 +91,6 @@ impl NodeIndex {
         }
     }
 
-    /// The adjacent edge occupies no slot but still counts toward
-    /// exactly the same growth and storage admission as an indexed edge.
-    #[inline]
-    pub(super) fn admit_link(&mut self, b: &mut Budget, reserved: &mut u64) -> R<()> {
-        if self.used >= self.slots.len() - self.slots.len() / 4 {
-            self.grow(b, reserved)?;
-        }
-        self.used += 1;
-        Ok(())
-    }
-
     /// No index mutation may intervene between a vacant probe and insertion.
     /// The caller finishes any fallible arena reservation before publishing an ID.
     #[inline]
@@ -83,6 +112,7 @@ impl NodeIndex {
         }
         self.slots[at] = (hash, id);
         self.used += 1;
+
         Ok(())
     }
 
@@ -92,48 +122,24 @@ impl NodeIndex {
         let size = old.checked_mul(2).ok_or(ResourceError::Counter)?.max(16);
         let bytes = size.checked_mul(8).ok_or(ResourceError::Counter)?;
         charge_bytes(b, reserved, bytes)?;
-        // Retain the existing allocation when possible. The old logical
-        // buffer stays charged alongside the new one until migration ends.
-        self.slots
-            .try_reserve_exact(size - old)
-            .map_err(|_| alloc_failed())?;
-        self.slots.resize(size, (0, 0));
-        if old != 0 {
-            // At most 3/4 of the old slots can be occupied. Start just
-            // after a vacancy so old homes precede their rows in this
-            // cyclic order, including for clusters wrapping past zero.
-            let gap = self.slots[..old]
-                .iter()
-                .position(|&(_, id)| id == 0)
-                .ok_or(ResourceError::Invariant)?;
-            // The active prefix has exactly the doubled power-of-two size.
-            // A probe index is below that length. Its successor cannot
-            // overflow usize, and the mask wraps the last bucket to zero.
-            let slots = &mut self.slots[..size];
-            let mask = slots.len() - 1;
-            for range in [gap + 1..old, 0..gap] {
-                // Each range ends at or before the old length, within
-                // the doubled slice. Make that bound explicit before scanning.
-                assert!(range.end <= slots.len());
-                for i in range {
-                    let (hash, id) = slots[i];
-                    let mut dst = hash as usize & mask;
-                    if id == 0 || i == dst {
-                        continue;
-                    }
-                    // Project the new probe sequence modulo old. It
-                    // starts at the old home and stops by i: i is vacant
-                    // below, and no earlier row could have reached i+old.
-                    // Thus no unvisited slot moves and no later removal
-                    // can break a lookup path we have already built.
-                    slots[i].1 = 0;
-                    while slots[dst].1 != 0 {
-                        dst = dst.wrapping_add(1) & mask;
-                    }
-                    slots[dst] = (hash, id);
-                }
+        let mut next = if old == 0 {
+            std::mem::take(&mut self.slots)
+        } else {
+            Vec::new()
+        };
+        next.try_reserve_exact(size).map_err(|_| alloc_failed())?;
+        next.resize(size, (0, 0));
+        for &(hash, id) in &self.slots {
+            if id == 0 {
+                continue;
             }
+            let mut at = hash as usize & (size - 1);
+            while next[at].1 != 0 {
+                at = (at + 1) & (size - 1);
+            }
+            next[at] = (hash, id);
         }
+        self.slots = next;
         let old_bytes = (old as u64) * 8;
         b.release(old_bytes)?;
         *reserved = reserved

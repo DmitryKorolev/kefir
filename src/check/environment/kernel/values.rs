@@ -8,12 +8,190 @@ pub(super) enum NeutralHead {
     Constant(u32, u32),
 }
 
+impl SequenceKey {
+    #[inline]
+    fn new(base: u32, args: &[u32]) -> Self {
+        debug_assert!((2..=8).contains(&args.len()));
+
+        let hash = args.iter().fold(base, |h, &word| {
+            h.rotate_left(7).wrapping_mul(0x85eb_ca6b) ^ word
+        });
+        // A matching tag fixes the extent of the suffix in the producer's cell arena.
+        Self((hash & SEQUENCE_HASH) | ((args.len() as u32 - 2) << 29))
+    }
+}
+
+#[inline]
+pub(super) fn sequence_matches(
+    value: Val,
+    cells: &Spines,
+    head: NeutralHead,
+    prev: u32,
+    args: &[u32],
+) -> bool {
+    let tail = match (head, value) {
+        (NeutralHead::Local(a), Val::Local { id, spine }) if a == id => spine,
+        (NeutralHead::Constant(a, l), Val::Const { ci, li, spine, .. }) if a == ci && l == li => {
+            spine
+        }
+        _ => return false,
+    };
+    cells.matches(tail, prev, args)
+}
+
+/// Read the N set positions from nearest to farthest. Each gap skips
+/// only parent links, so the inner loop need not test the mask. The root
+/// is its own parent. A walk that reaches it in a gap will still
+/// fail at the next selected position.
+#[inline(always)]
+fn capture<const N: usize>(envs: &[EnvNode], mut env: u32, mut bits: u64) -> Option<[u32; N]> {
+    debug_assert_eq!(bits.count_ones() as usize, N);
+    let mut values = [0; N];
+    for value in &mut values {
+        let skip = bits.trailing_zeros();
+        // A bit in position 63 is legal. Never shift by 64.
+        bits = (bits >> skip) >> 1;
+        for _ in 0..skip {
+            env = envs[env as usize].parent;
+        }
+        if env == 0 {
+            return None;
+        }
+        let node = envs[env as usize];
+        *value = node.val;
+        env = node.parent;
+    }
+    Some(values)
+}
+
+#[inline]
+fn binder_rank(active: &[u32], ty: u32) -> u32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let (count, rest) = {
+        use std::arch::x86_64::{
+            _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+            _mm256_set1_epi32,
+        };
+        let mut count = 0u32;
+        let (blocks, tail) = active.as_chunks::<8>();
+        // SAFETY: each complete block holds eight u32s; AVX2 is enabled
+        // on this build target. The unaligned load has no alignment premise.
+        unsafe {
+            let needle = _mm256_set1_epi32(ty as i32);
+            for block in blocks {
+                let lanes = _mm256_loadu_si256(block.as_ptr().cast());
+                let equal = _mm256_cmpeq_epi32(lanes, needle);
+                count += (_mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u32).count_ones();
+            }
+        }
+        (count, tail)
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    let (count, rest) = (0u32, active);
+    count + rest.iter().filter(|&&v| v == ty).count() as u32
+}
+
+impl NodeIndex {
+    /// The first untyped extension of an untyped parent lives only on
+    /// that parent. Other edges use the shared index. Both locations
+    /// belong to the same append-only graph and move or reset together.
+    #[inline(always)]
+    fn intern_env(
+        &mut self,
+        envs: &mut Vec<EnvNode>,
+        parent: u32,
+        val: u32,
+        ty: u32,
+        b: &mut Budget,
+        reserved: &mut u64,
+    ) -> R<u32> {
+        if ty == NONE {
+            let edge = envs[parent as usize].annotation;
+            if edge >= EnvNode::UNTYPED {
+                if edge == NONE {
+                    // Children have increasing IDs. Once a child would not
+                    // fit, this parent will always use the ordinary index.
+                    if envs.len() <= (!EnvNode::UNTYPED) as usize {
+                        let id = envs.len() as u32;
+                        room(b, reserved, envs, 1)?;
+                        envs.push(EnvNode {
+                            parent,
+                            val,
+                            annotation: NONE,
+                        });
+                        envs[parent as usize].annotation = !id;
+                        return Ok(id);
+                    }
+                } else {
+                    let id = !edge;
+                    let child = envs[id as usize];
+                    debug_assert_eq!((child.parent, child.ty()), (parent, NONE));
+                    let hit = child.val == val;
+
+                    if hit {
+                        return Ok(id);
+                    }
+                }
+            }
+        } else if ty >= EnvNode::UNTYPED {
+            return Err(ResourceError::Invariant.into());
+        }
+        let hash = NodeIndex::hash_three(parent, val, ty) & 0x3fff_ffff;
+        let at = match self.probe(hash, |id| {
+            let e = envs[id as usize];
+            (e.parent, e.val, e.ty()) == (parent, val, ty)
+        }) {
+            Probe::Found(id) => return Ok(id),
+            Probe::Vacant(at) => at,
+        };
+        let id = u32::try_from(envs.len()).map_err(|_| ResourceError::Storage)?;
+        room(b, reserved, envs, 1)?;
+        self.insert(at, hash, id, b, reserved)?;
+        envs.push(EnvNode {
+            parent,
+            val,
+            annotation: ty,
+        });
+        Ok(id)
+    }
+}
+
+// Walk the range of a full support mask at a time. One page holds
+// 512 exact jump links, independent of graph size and binder depth.
+const HOP: u32 = u64::BITS;
+const LINK_BYTES: usize = 4096;
+const LINKS: usize = LINK_BYTES / size_of::<(u32, u32)>();
+
+fn ancestor(envs: &[EnvNode], cache: &mut [(u32, u32)], mut env: u32, hops: u32) -> u32 {
+    for _ in 0..hops {
+        if env == 0 {
+            break;
+        }
+        let hash = env.wrapping_mul(0x9e37_79b1);
+        let slot = cache.get_mut((hash >> (32 - LINKS.ilog2())) as usize);
+        if let Some(&(from, to)) = slot.as_deref()
+            && from == env
+        {
+            env = to;
+            continue;
+        }
+        let start = env;
+        for _ in 0..HOP {
+            env = envs[env as usize].parent;
+        }
+        if let Some(slot) = slot {
+            *slot = (start, env);
+        }
+    }
+    env
+}
+
 impl<'e, 'w> Kernel<'e, 'w> {
     /// Structural key of a value form; thunks and redirections are not interned.
     fn intern_key(&self, v: &Val) -> Option<ValueKey> {
         Some(match *v {
             Val::Sort(l) => (1, l.slot(), 0, 0, 0),
-            Val::Const { ci, li, spine } => (2, ci, li, spine, 0),
+            Val::Const { ci, li, spine, .. } => (2, ci, li, spine, 0),
             Val::Local { id, spine } => (3, id, spine, 0, 0),
             Val::Proj { x, idx, sci } => (4, x, idx, sci, 0),
 
@@ -30,22 +208,34 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if let Val::Sort(l) = v {
             v = Val::Sort(self.canon_level(l)?);
         }
-        let key = self.intern_key(&v).map(|key| {
-            let hash = Lossy::<(u32, u32, u32, u32, u32), u32>::key_hash(&key);
-            (key, hash)
-        });
-        if let Some((k, hash)) = key
-            && let Some(id) = self.val_index.probe_hashed(&k, hash)
-        {
-            return Ok(id);
-        }
+        let key = if let Some(key) = self.intern_key(&v) {
+            // Fetch the full key only for a matching fingerprint. This also
+            // ignores the cached delta of a constant, just like insertion.
+            let hint = Candidate::value(key);
+            let hash = Lossy::<_, u32>::key_hash(&hint);
+            let found = self
+                .val_index
+                .candidate_hashed(&hint, hash)
+                .copied()
+                .filter(|&id| {
+                    self.vals.get(id as usize).and_then(|v| self.intern_key(v)) == Some(key)
+                });
+            self.val_index.lookups += 1;
+            self.val_index.hits += u64::from(found.is_some());
+
+            if let Some(id) = found {
+                return Ok(id);
+            }
+            Some((hint, hash))
+        } else {
+            None
+        };
         self.push_fresh(v, key)
     }
-    /// The caller has missed or excluded the applicable interner. A supplied
-    /// key/hash is the exact pair already probed for v; None performs no value
-    /// interning. Keep the single ID guard and optional publication before room.
+    /// The caller has excluded interning or verified a miss. Publish the
+    /// same fingerprint and bucket hash that were probed for this value.
     #[inline(always)]
-    pub(super) fn push_fresh(&mut self, v: Val, key: Option<(ValueKey, usize)>) -> R<u32> {
+    pub(super) fn push_fresh(&mut self, v: Val, key: Option<(Candidate<()>, usize)>) -> R<u32> {
         let n = self.vals.len();
         let id = n as u32;
         if id == NONE - 1 {
@@ -72,8 +262,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         self.vals.push(v);
         self.meta.push(Meta {
-            delta: NONE,
-            whnf: NONE,
+            head_or_peer: NONE,
             core: NONE,
         });
         Ok(id)
@@ -82,87 +271,46 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// memoised evaluation shares results across repeated applications.
     #[inline(always)]
     pub(super) fn env_push(&mut self, parent: u32, val: u32, ty: u32) -> R<u32> {
-        let hash = Lossy::<(u32, u32, u32), u32>::key_hash(&(parent, val, ty)) as u32 & 0x3fff_ffff;
-        let at = match self.env_index.probe(hash, |id| {
-            let e = self.envs[id as usize];
-            (e.parent, e.val, e.ty) == (parent, val, ty)
-        }) {
-            Probe::Found(id) => return Ok(id),
-            Probe::Vacant(at) => at,
-        };
-        let id = u32::try_from(self.envs.len()).map_err(|_| ResourceError::Storage)?;
-        room(self.b, &mut self.reserved, &mut self.envs, 1)?;
         self.env_index
-            .insert(at, hash, id, self.b, &mut self.reserved)?;
-        self.envs.push(EnvNode { parent, val, ty });
-        Ok(id)
+            .intern_env(&mut self.envs, parent, val, ty, self.b, &mut self.reserved)
     }
-    // At most 8192 exact graph-local links. An empty parent is absorbing.
-    // No link can outlive its immutable source graph or certify typing.
-    #[inline(never)]
-    pub(super) fn ancestor(&mut self, mut env: u32, mut distance: u32) -> R<u32> {
-        const SLOTS: usize = 8192;
-        // Entries are valid only for this attempt. Intervening probes can
-        // evict a pair but cannot change either endpoint's denotation.
-        if env == 0 {
-            return Ok(0);
-        }
-        let mut cost = 0u64;
-        if distance >= 16 && self.ancestor_links.is_empty() {
-            room(self.b, &mut self.reserved, &mut self.ancestor_links, SLOTS)?;
-            self.ancestor_links.resize(SLOTS, (0, 0));
-        }
-        while distance >= 16 && env != 0 {
-            let slot = env as usize & (SLOTS - 1);
-            let (key, hit) = self.ancestor_links[slot];
-            cost += 1;
-            if key == env {
-                env = hit;
-            } else {
-                let old = env;
-                for _ in 0..16 {
-                    if env == 0 {
-                        break;
-                    }
-                    cost += 1;
-                    env = self.envs[env as usize].parent;
-                }
-                self.ancestor_links[slot] = (old, env);
-            }
-            distance -= 16;
-            if cost >= 1024 {
-                self.steps_by(cost)?;
-                cost = 0;
-            }
-        }
-        for _ in 0..distance {
-            if env == 0 {
-                break;
-            }
-            cost += 1;
-            env = self.envs[env as usize].parent;
-        }
-        self.steps_by(cost)?;
-        Ok(env)
-    }
-    #[inline(always)]
-    pub(super) fn env_at(&mut self, mut env: u32, mut i: u32) -> R<EnvNode> {
-        if i >= 64 && self.steps >= DEEP_READ_START {
-            env = self.ancestor(env, i)?;
-            i = 0;
-        }
-        self.steps_by(u64::from(i) + 1)?;
-        while i > 0 {
-            if env == 0 {
-                return no();
-            }
-            env = self.envs[env as usize].parent;
-            i -= 1;
-        }
+    #[inline]
+    pub(super) fn env_at(&mut self, env: u32, i: u32) -> R<EnvNode> {
+        let env = self.binding_position(env, i)?;
         if env == 0 {
             return no();
         }
         Ok(self.envs[env as usize])
+    }
+
+    // An optional memo projection must not force a missing binding.
+    // Leave the error to the ordinary lookup if the value is demanded.
+    #[inline]
+    pub(super) fn binding_position(&mut self, mut env: u32, mut i: u32) -> R<u32> {
+        self.steps_by(u64::from(i) + 1)?;
+        // Zero is its own parent. Even an invalid index can overrun the
+        // root only by a bounded amount before we test it again.
+        if i >= HOP {
+            env = self.distant_parent(env, i / HOP)?;
+            i %= HOP;
+        }
+        for _ in 0..i {
+            env = self.envs[env as usize].parent;
+        }
+        Ok(env)
+    }
+    #[inline(never)]
+    fn distant_parent(&mut self, env: u32, hops: u32) -> R<u32> {
+        // Only long-running attempts can amortize an extra page. Short
+        // attempts follow the same parents with an empty cache.
+        if self.distant.is_empty()
+            && self.steps > MAX_STEPS
+            && self.b.has_storage_headroom(LINK_BYTES as u64)
+        {
+            room(self.b, &mut self.reserved, &mut self.distant, LINKS)?;
+            self.distant.resize(LINKS, (0, 0));
+        }
+        Ok(ancestor(&self.envs, &mut self.distant, env, hops))
     }
     /// A key for the entries an expression with loose range `r` can read:
     /// the entry values themselves for `r <= 2`, else the environment identity.
@@ -193,137 +341,51 @@ impl<'e, 'w> Kernel<'e, 'w> {
         env: u32,
         range: u32,
     ) -> (u32, u32, u32) {
-        // Closure keys never have a packed triple namespace.
-        let (_, tag, a, b) = self.read_fields(node, env, range, u32::MAX);
-        (tag, a, b)
-    }
-
-    #[inline]
-    pub(super) fn source_memo_key(
-        &self,
-        e: ExprId,
-        node: Expression<'_>,
-        env: u32,
-        range: u32,
-        li: u32,
-    ) -> MemoKey {
-        let (instance, tag, first, second) = self.read_fields(node, env, range, li);
-        (e.slot(), instance, tag, first, second)
-    }
-
-    // Source identity fixes both read positions and their order. Read the
-    // shape once for ordinary evaluation, delayed arguments and closures.
-    #[inline]
-    fn read_fields(
-        &self,
-        node: Expression<'_>,
-        env: u32,
-        range: u32,
-        li: u32,
-    ) -> (u32, u32, u32, u32) {
-        // Both callers pass loose_range() of this very node. In the
-        // mask case the last position therefore exists at range - 1.
-        debug_assert_eq!(range, node.loose_range());
-        if range <= 2 {
-            let (tag, a, b) = self.ekey(env, range);
-            return (li, tag, a, b);
+        if range <= 2 || node.has_free() {
+            return self.ekey(env, range);
         }
-        let raw = (li, 3, env, 0);
         let Some(bits) = node.binding_mask() else {
-            return raw;
+            return (3, env, 0);
         };
-        if node.has_free() {
-            return raw;
+        if bits.count_ones() <= 2 {
+            return self
+                .sparse_read_key(env, u64::from(bits))
+                .unwrap_or((3, env, 0));
         }
-        let n = bits.count_ones();
+        // Every source read is at or above skip. Equal suffix IDs give the
+        // same values at those positions. Mark the key to distinguish the
+        // suffix from an untrimmed or representative environment ID.
         let skip = bits.trailing_zeros();
-        if n <= 2 || (n == 3 && li < 256) {
-            // Only the last position needs a length check because
-            // parent(0) = 0 in every live graph.
-            let first = self.skip_bindings(env, skip);
-            if n == 1 {
-                if first == 0 {
-                    return raw;
-                }
-                return (li, 1, self.envs[first as usize].val, 0);
-            }
-            let second_pos = (bits & (bits - 1)).trailing_zeros();
-            let second = self.skip_bindings(first, second_pos - skip);
-            if n == 2 {
-                if second == 0 {
-                    return raw;
-                }
-                return (
-                    li,
-                    2,
-                    self.envs[first as usize].val,
-                    self.envs[second as usize].val,
-                );
-            }
-            // BoundReads::range places the highest set bit at range - 1.
-            // This mask has three bits, so second_pos is strictly below it.
-            let third = self.skip_bindings(second, range - 1 - second_pos);
-            // The triple namespace packs an eight-bit universe instance
-            // with the third value. Otherwise retain the suffix fallback.
-            if third != 0 && self.envs[third as usize].val < (1 << 24) {
-                return (
-                    (li << 24) | self.envs[third as usize].val,
-                    4,
-                    self.envs[first as usize].val,
-                    self.envs[second as usize].val,
-                );
-            }
-        }
-        // An interior hole needs the existing position-sensitive key.
-        if skip == 0 || n + skip != range {
-            return raw;
+        // An interior hole needs the existing position-sensitive key: two
+        // environments can differ there while agreeing on every source read.
+        if skip == 0 || bits.count_ones() + skip != range {
+            return (3, env, 0);
         }
         let mut suffix = env;
         for _ in 0..skip {
             if suffix == 0 {
-                return raw;
+                return (3, env, 0);
             }
             suffix = self.envs[suffix as usize].parent;
         }
-        (li, 3, suffix, skip)
-    }
-
-    // Kernel initialization installs a self-parented sentinel at row
-    // zero. Its value is never used to form a binding key.
-    #[inline]
-    fn skip_bindings(&self, mut env: u32, count: u32) -> u32 {
-        for _ in 0..count {
-            env = self.envs[env as usize].parent;
-        }
-        env
+        (3, suffix, skip)
     }
 
     // Exact values at source-fixed positions; at most two fit the current key.
-    pub(super) fn sparse_read_key(&self, mut env: u32, mut mask: u64) -> Option<(u32, u32, u32)> {
-        if mask == u64::MAX || mask.count_ones() > 2 {
-            return None;
+    #[inline]
+    pub(super) fn sparse_read_key(&self, env: u32, mask: u64) -> Option<(u32, u32, u32)> {
+        match mask.count_ones() {
+            0 => Some((0, 0, 0)),
+            1 => capture(&self.envs, env, mask).map(|[a]| (1, a, 0)),
+            2 => capture(&self.envs, env, mask).map(|[a, b]| (2, a, b)),
+            _ => None,
         }
-        let mut vals = [0; 2];
-        let mut n = 0;
-        while mask != 0 {
-            if env == 0 {
-                return None;
-            }
-            let e = self.envs[env as usize];
-            if mask & 1 != 0 {
-                vals[n] = e.val;
-                n += 1;
-            }
-            mask >>= 1;
-            env = e.parent;
-        }
-        Some((n as u32, vals[0], vals[1]))
     }
     /// Dependency-sensitive extension of the existing source read key. The returned
     /// environment is a real earlier environment whose values agree at every
     /// position this exact source can read. Its source/universe memo identity
     /// is unchanged. An unavailable/full table supplies no semantic fact.
-    #[inline]
+    #[inline(never)]
     pub(super) fn evaluation_read_key(
         &mut self,
         e: ExprId,
@@ -345,7 +407,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             if !has_free
                 && self.formation.is_none()
                 && self.checked_context.is_none()
-                && self.steps >= 4096
+                && self.steps >= EVAL_READ_MIN_STEPS
             {
                 let reads = mask.count_ones();
                 if mask != u64::MAX && (3..=16).contains(&reads) && mask >> loose == 0 {
@@ -359,7 +421,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             && !has_free
             && self.formation.is_none()
             && self.checked_context.is_none()
-            && self.steps >= 4096
+            && self.steps >= EVAL_READ_MIN_STEPS
         {
             return self.wide_evaluation_read_key(e, env);
         }
@@ -374,12 +436,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
         mask: u64,
         reads: u32,
     ) -> R<(u32, u32, u32)> {
-        // Charge the complete traversal and short key construction once,
-        // before touching the chain, including a miss or abandoned route.
-        self.steps_by(u64::from(64 - mask.leading_zeros() + reads))?;
         if let Some(representative) = self.completed_value_keys.get(env, mask) {
+            self.step()?;
             return Ok((3, representative, 0));
         }
+        self.steps_by(u64::from(64 - mask.leading_zeros() + reads))?;
         let mut values = [0; 16];
         let mut bits = mask;
         let mut walk = env;
@@ -441,16 +502,27 @@ impl<'e, 'w> Kernel<'e, 'w> {
         loose: u32,
         read_key: (u32, u32, u32),
     ) -> R<u32> {
-        let (kt, k1, k2) = read_key;
-        let key = (form * 4 + kt, c.dom.slot(), c.body.slot(), c.li, k1, k2);
-        let hash = Lossy::<(u32, u32, u32, u32, u32, u32), u32>::key_hash(&key);
-        // Unlike env_lossy/val_index/cell_index, clo_index is never reviewed:
-        // its lookup/hit counts are diagnostics, not cache-policy inputs.
-        // Preserve the same full-key/generation read without production counts.
+        let key = Candidate::closure(form, c, read_key);
+        let hash = Lossy::<_, u32>::key_hash(&key);
+        // The index already matched the form and the complete binding
+        // key. Read the other three immutable fields from the graph.
+        let cached = self
+            .clo_index
+            .candidate_hashed(&key, hash)
+            .copied()
+            .filter(|&id| {
+                let old = match self.vals[id as usize] {
+                    Val::Lam(old) | Val::Pi(old) | Val::LamTy(old) => old,
+                    _ => return false,
+                };
+                (old.dom, old.body, old.li) == (c.dom, c.body, c.li)
+            });
+
         #[cfg(feature = "introspection")]
-        let cached = self.clo_index.probe_hashed(&key, hash);
-        #[cfg(not(feature = "introspection"))]
-        let cached = self.clo_index.get_hashed(&key, hash).copied();
+        {
+            self.clo_index.lookups += 1;
+            self.clo_index.hits += u64::from(cached.is_some());
+        }
         if let Some(v) = cached {
             return Ok(v);
         }
@@ -469,156 +541,24 @@ impl<'e, 'w> Kernel<'e, 'w> {
             .insert_hashed(key, v, hash, self.b, &mut self.reserved)?;
         Ok(v)
     }
-    pub(super) fn apply_neutral_slice(
-        &mut self,
-        head: NeutralHead,
-        mut spine: u32,
-        args: &[u32],
-    ) -> R<u32> {
-        let (&last, prefix) = args.split_last().ok_or(ResourceError::Invariant)?;
-        for (i, &item) in prefix.iter().enumerate() {
-            if self.linked_prefix(spine, item) {
-                spine += 1;
-                continue;
-            }
-            let hash = Self::cell_hash(spine, item, 0);
-            match self.find_cell(hash, spine, item, 0) {
-                Probe::Found(id) => spine = id,
-                Probe::Vacant(at) => {
-                    // No existing key can name a fresh predecessor. No
-                    // unrelated construction intervenes through the terminal.
-                    spine = self.publish_cell(at, hash, spine, item, 0)?;
-                    spine = self.append_fresh_suffix(spine, &prefix[i + 1..])?;
-                    return self.link_terminal(head, spine, last);
-                }
-            }
-        }
-        self.extend_neutral(head, spine, last, 0)
-    }
-
-    // Only for apply_neutral_slice after a fresh prefix. Each iteration
-    // creates the only outgoing edge and advances to the new cell.
-    // The compile-time cell bound keeps every admitted ID below Cell::LINK.
-    // Each parent precedes its child, so depth is bounded by the ID and
-    // both the depth and ID increments fit in u32.
-    #[inline]
-    fn append_fresh_suffix(&mut self, mut prev: u32, items: &[u32]) -> R<u32> {
-        if items.is_empty() {
-            return Ok(prev);
-        }
-        let first = self.cells[prev as usize].len + 1;
-        for (len, &item) in (first..).zip(items) {
-            debug_assert_eq!(prev as usize + 1, self.cells.len());
-            room(self.b, &mut self.reserved, &mut self.cells, 1)?;
-            self.env_index.admit_link(self.b, &mut self.reserved)?;
-            self.cells.push(Cell {
-                parent: prev | Cell::LINK,
-                item,
-                payload: 0,
-                len,
-            });
-            prev += 1;
-        }
-        Ok(prev)
-    }
-
-    #[inline(always)]
-    fn linked_prefix(&self, prev: u32, item: u32) -> bool {
-        prev != 0
-            && self
-                .cells
-                .get(prev as usize + 1)
-                .is_some_and(|c| (c.parent, c.item, c.payload) == (prev | Cell::LINK, item, 0))
-    }
-
-    #[inline]
-    fn cell_hash(prev: u32, item: u32, tag: u32) -> u32 {
-        Lossy::<(u32, u32, u32), u32>::key_hash(&(prev, item, tag)) as u32 & 0x3fff_ffff
-            | 0x4000_0000
-    }
-
     /// Standalone cell construction reuses equal triples. A terminal cell
     /// published with its head can have a different ID for the same triple.
-    #[inline]
     pub(super) fn cell(&mut self, prev: u32, item: u32, tag: u32) -> R<u32> {
-        if tag == 0 && self.linked_prefix(prev, item) {
-            return Ok(prev + 1);
-        }
-        let hash = Self::cell_hash(prev, item, tag);
-        match self.find_cell(hash, prev, item, tag) {
-            Probe::Found(id) => Ok(id),
-            Probe::Vacant(at) => self.publish_cell(at, hash, prev, item, tag),
-        }
-    }
-
-    #[inline(always)]
-    fn find_cell(&self, hash: u32, prev: u32, item: u32, tag: u32) -> Probe {
-        self.env_index.probe(hash, |id| {
-            let c = self.cells[id as usize];
-            (c.parent, c.item, c.payload) == (prev, item, tag)
-        })
-    }
-
-    #[inline(always)]
-    fn publish_cell(&mut self, at: usize, hash: u32, prev: u32, item: u32, tag: u32) -> R<u32> {
-        let id = u32::try_from(self.cells.len()).map_err(|_| ResourceError::Storage)?;
-        let len = self.cells[prev as usize].len + 1;
-        room(self.b, &mut self.reserved, &mut self.cells, 1)?;
+        let hash = NodeIndex::hash_three(prev, item, tag) & 0x3fff_ffff | 0x4000_0000;
+        let at = match self.env_index.probe(hash, |id| {
+            let c = self.cells.get(id);
+            (c.prev, c.item, c.tag) == (prev, item, tag)
+        }) {
+            Probe::Found(id) => return Ok(id),
+            Probe::Vacant(at) => at,
+        };
+        let id = self
+            .cells
+            .append(self.b, &mut self.reserved, prev, item, tag)?;
         self.env_index
             .insert(at, hash, id, self.b, &mut self.reserved)?;
-        self.cells.push(Cell {
-            parent: prev,
-            item,
-            payload: tag,
-            len,
-        });
         Ok(id)
     }
-    /// apply_neutral_slice just created prev. Its only possible child
-    /// is the next row. Reserve it in the usual order, but mark it only
-    /// after both the value and the logical index admission succeed.
-    /// If value allocation or index admission fails after the append,
-    /// the error ends this attempt. The unused row remains unmarked and
-    /// unindexed, so neither lookup path can return it.
-    #[inline]
-    fn link_terminal(&mut self, head: NeutralHead, prev: u32, item: u32) -> R<u32> {
-        debug_assert_eq!(prev as usize + 1, self.cells.len());
-        let spine = prev + 1;
-        let len = self.cells[prev as usize].len + 1;
-        room(self.b, &mut self.reserved, &mut self.cells, 1)?;
-        self.cells.push(Cell {
-            parent: prev,
-            item,
-            payload: 0,
-            len,
-        });
-        let value = match head {
-            NeutralHead::Local(id) => Val::Local { id, spine },
-            NeutralHead::Constant(ci, li) => Val::Const { ci, li, spine },
-        };
-        let id = self.push_fresh(value, None)?;
-        // There is at least the argument value in this graph.
-        if id == 0 {
-            return Err(KErr::Resource(ResourceError::Invariant));
-        }
-        self.env_index.admit_link(self.b, &mut self.reserved)?;
-        let row = &mut self.cells[spine as usize];
-        row.payload = id;
-        row.parent = prev | Cell::LINK;
-        Ok(id)
-    }
-
-    #[inline]
-    fn matching_spine(&self, head: NeutralHead, owner: u32) -> Option<u32> {
-        match (head, self.vals[owner as usize]) {
-            (NeutralHead::Local(local), Val::Local { id, spine }) if id == local => Some(spine),
-            (NeutralHead::Constant(c, l), Val::Const { ci, li, spine }) if (ci, li) == (c, l) => {
-                Some(spine)
-            }
-            _ => None,
-        }
-    }
-
     /// The entry owns a complete neutral value, scoped to this graph. Hash
     /// domains separate its ID from cell and environment IDs. Matching both
     /// immutable rows is sufficient for reuse even when arguments are delayed.
@@ -629,48 +569,92 @@ impl<'e, 'w> Kernel<'e, 'w> {
         item: u32,
         tag: u32,
     ) -> R<u32> {
-        if prev != 0
-            && tag == 0
-            && let Some(c) = self.cells.get(prev as usize + 1)
-            && c.parent == prev | Cell::LINK
-            && c.item == item
-            && c.payload != 0
-            && self.matching_spine(head, c.payload) == Some(prev + 1)
-        {
-            return Ok(c.payload);
-        }
         let (domain, name, levels) = match head {
             NeutralHead::Local(id) => (0x8000_0000, id, 0),
             NeutralHead::Constant(ci, li) => (0xc000_0000, ci, li),
         };
         let key = (name, levels, prev, item, tag);
-        let hash = Lossy::<ValueKey, u32>::key_hash(&key) as u32 & 0x3fff_ffff | domain;
+        let hash = NodeIndex::hash_neutral(key) & 0x3fff_ffff | domain;
         let at = match self.env_index.probe(hash, |id| {
-            let Some(spine) = self.matching_spine(head, id) else {
-                return false;
+            let spine = match (head, self.vals[id as usize]) {
+                (NeutralHead::Local(local), Val::Local { id, spine }) if id == local => spine,
+                (NeutralHead::Constant(c, l), Val::Const { ci, li, spine, .. })
+                    if (ci, li) == (c, l) =>
+                {
+                    spine
+                }
+                _ => return false,
             };
-            let cell = self.cells[spine as usize];
-            (cell.parent, cell.item, cell.payload) == (prev, item, tag)
+            let cell = self.cells.get(spine);
+            (cell.prev, cell.item, cell.tag) == (prev, item, tag)
         }) {
             Probe::Found(id) => return Ok(id),
             Probe::Vacant(at) => at,
         };
-        let spine = u32::try_from(self.cells.len()).map_err(|_| ResourceError::Storage)?;
-        let len = self.cells[prev as usize].len + 1;
-        room(self.b, &mut self.reserved, &mut self.cells, 1)?;
-        self.cells.push(Cell {
-            parent: prev,
-            item,
-            payload: tag,
-            len,
-        });
+        let spine = self
+            .cells
+            .append(self.b, &mut self.reserved, prev, item, tag)?;
         let value = match head {
             NeutralHead::Local(id) => Val::Local { id, spine },
-            NeutralHead::Constant(ci, li) => Val::Const { ci, li, spine },
+            NeutralHead::Constant(ci, li) => Val::constant(ci, li, spine),
         };
         let id = self.push_fresh(value, None)?;
         self.env_index
             .insert(at, hash, id, self.b, &mut self.reserved)?;
+        Ok(id)
+    }
+    /// A neutral application denotes its head followed by this ordered
+    /// sequence. A fingerprint locates candidates, never proves an equality.
+    pub(super) fn extend_sequence(
+        &mut self,
+        base: u32,
+        head: NeutralHead,
+        prev: u32,
+        args: &[u32],
+    ) -> R<u32> {
+        let key = SequenceKey::new(base, args);
+        let hash = Lossy::<SequenceKey, u32>::key_hash(&key);
+        // Each suffix is built from existing arguments before its fresh
+        // result ID is allocated. No previous suffix in this graph can
+        // contain the newest value. Still publish the new result below.
+        let found = if args
+            .last()
+            .is_some_and(|&i| i as usize + 1 == self.vals.len())
+        {
+            debug_assert!(
+                self.cell_index
+                    .candidate_hashed(&key, hash)
+                    .is_none_or(|&id| !sequence_matches(
+                        self.vals[id as usize],
+                        &self.cells,
+                        head,
+                        prev,
+                        args
+                    ))
+            );
+            None
+        } else {
+            self.cell_index
+                .candidate_hashed(&key, hash)
+                .copied()
+                .filter(|&id| {
+                    sequence_matches(self.vals[id as usize], &self.cells, head, prev, args)
+                })
+        };
+        self.cell_index.lookups += 1;
+        self.cell_index.hits += u64::from(found.is_some());
+
+        if let Some(id) = found {
+            return Ok(id);
+        }
+        let spine = self.cells.extend(self.b, &mut self.reserved, prev, args)?;
+        let v = match head {
+            NeutralHead::Local(id) => Val::Local { id, spine },
+            NeutralHead::Constant(ci, li) => Val::constant(ci, li, spine),
+        };
+        let id = self.push_fresh(v, None)?;
+        self.cell_index
+            .insert_hashed(key, id, hash, self.b, &mut self.reserved)?;
         Ok(id)
     }
     /// Spine cells from root to tip, in a reusable buffer.
@@ -682,12 +666,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let mut out = self.scratch.pop().unwrap_or_default();
         out.clear();
         // At most the spine's length; the loop then never allocates.
-        if let Err(error) = self.scratch_room(&mut out, self.cells[s as usize].len as usize) {
+        if let Err(error) = self.scratch_room(&mut out, self.cells.get(s).len as usize) {
             return self.scratch_finish(Err(error), [out]);
         }
         while s != base && s != 0 {
             out.push(s);
-            s = self.cells[s as usize].prev();
+            s = self.cells.get(s).prev;
         }
         out.reverse();
         Ok(out)
@@ -704,19 +688,19 @@ impl<'e, 'w> Kernel<'e, 'w> {
     pub(super) fn proj_prefix(&self, mut s: u32) -> Option<u32> {
         let mut found = None;
         while s != 0 {
-            let c = self.cells[s as usize];
-            if c.tag() != 0 {
-                found = Some(c.prev());
+            let c = self.cells.get(s);
+            if c.tag != 0 {
+                found = Some(c.prev);
             }
-            s = c.prev();
+            s = c.prev;
         }
         found
     }
     pub(super) fn spine_args(&mut self, s: u32) -> R<Scratch> {
         let mut out = self.spine_items(s)?;
         for slot in out.iter_mut() {
-            let c = self.cells[*slot as usize];
-            if c.tag() != 0 {
+            let c = self.cells.get(*slot);
+            if c.tag != 0 {
                 self.recycle(std::mem::take(&mut out))?;
                 return no();
             }
@@ -726,8 +710,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     /// The item of an argument cell; `None` for a projection cell.
     pub(super) fn arg_item(&self, s: u32) -> Option<u32> {
-        let c = self.cells[s as usize];
-        (c.tag() == 0).then_some(c.item)
+        let c = self.cells.get(s);
+        (c.tag == 0).then_some(c.item)
     }
     /// Admit a buffer's new logical layout while its old layout remains owned.
     /// Reused physical capacity does not affect charges. A failed allocator
@@ -826,13 +810,23 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         result
     }
-    /// Open a binder: the local for (`ty`, current binder depth), a de Bruijn
-    /// level. Binders open at the same time have distinct depths, so they never
-    /// share a variable; a local's type mentions only shallower locals, so
-    /// equal keys denote the same context position, and every value and cache
-    /// entry built under it is shared by all scopes that reach that position.
+    /// Locals of one exact type are numbered by how many binders of that
+    /// type are already open. Weakening by unrelated types preserves identity.
+    /// Every active local of this type was opened at a strictly smaller count.
+    /// Deep and non-ordinary scopes use a disjoint range of absolute depths.
     pub(super) fn open_local(&mut self, ty: u32) -> R<u32> {
-        let top = self.binders.len() as u32;
+        const DEPTH_KEY: u32 = 1 << 31;
+        let depth = self.binders.len();
+        let top = if depth <= 128 && self.checked_context.is_none() && self.formation.is_none() {
+            self.b.charge_work(depth as u64)?;
+            binder_rank(&self.binder_types[..depth], ty)
+        } else {
+            let level = u32::try_from(depth).map_err(|_| ResourceError::Counter)?;
+            if level & DEPTH_KEY != 0 {
+                return no();
+            }
+            DEPTH_KEY | level
+        };
         let x = match self.local_index.get(&(ty, top)) {
             Some(&x) => x,
             None => {
@@ -850,6 +844,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
         // The binder stack shrinks as binders close, so it is a temporary
         // bounded by the nesting depth limit, not a charged store.
         spare(&mut self.binders, 1)?;
+        // Closing or truncating binders invalidates the same suffix of
+        // binder_types. Reopening writes the slot before it becomes live.
+        if depth < self.binder_types.len() {
+            self.binder_types[depth] = ty;
+        }
         self.binders.push(x);
         Ok(x)
     }
@@ -886,22 +885,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// Operand observations borrow this append-only store. The byte
     /// reservation remains in `self.reserved` until this attempt retires.
     pub(super) fn nat(&mut self, n: NatLit) -> R<u32> {
-        // A small literal's existing interner key uses all its bits and no
-        // row ID. Only a fresh value can make a new literal row reachable.
-        let key = if let NatLit::Small(x) = n {
-            let k: ValueKey = (9, x as u32, (x >> 32) as u32, 0, 0);
-            let hash = Lossy::<ValueKey, u32>::key_hash(&k);
-            if let Some(id) = self.val_index.probe_hashed(&k, hash) {
-                return Ok(id);
-            }
-            Some((k, hash))
-        } else {
-            None
-        };
         let id = self.nats.len() as u32;
         room(self.b, &mut self.reserved, &mut self.nats, 1)?;
         self.nats.push(n);
-        self.push_fresh(Val::Nat(id), key)
+        self.push(Val::Nat(id))
     }
 
     // ---------- levels ----------

@@ -95,13 +95,15 @@ impl Kernel<'_, '_> {
             .map_or(0, |(i, w)| {
                 i as u64 * 64 + 64 - u64::from(w.leading_zeros())
             });
-        // One known-size admission covers parent reads and prefix interning.
-        self.steps_by(highest + u64::from(n))?;
+        // Only a completed token avoids the walk. Charge a hit before
+        // use and all other paths before parent reads or interning.
         let original_env = env;
         let short_mask = highest <= 64;
         if short_mask && let Some(token) = self.completed_type_keys.get(env, mask[0]) {
+            self.step()?;
             return Ok(Some((e.slot(), li, u32::from(checking), token)));
         }
+        self.steps_by(highest + u64::from(n))?;
         let (mut pos, mut token) = (0, 0);
         for (word, mut bits) in mask.into_iter().enumerate() {
             while bits != 0 {
@@ -118,10 +120,10 @@ impl Kernel<'_, '_> {
                     return Ok(None);
                 }
                 let node = self.envs[env as usize];
-                if node.ty == NONE {
+                if node.ty() == NONE {
                     return Ok(None);
                 }
-                let key = (token, node.val, node.ty);
+                let key = (token, node.val, node.ty());
                 token = match self.large_read_nodes.get(&key) {
                     Some(&id) => id,
                     None => {

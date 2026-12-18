@@ -173,6 +173,15 @@ impl Budget {
         }
     }
 
+    pub(crate) fn worker_budget(&self, n: u64) -> Option<Self> {
+        let mut out = Self::new();
+        out.work_limit = self.work_limit.checked_sub(self.snapshot.work_charged)? / n;
+        out.storage_limit = self
+            .storage_limit
+            .checked_sub(self.snapshot.live_capacity_bytes)?
+            / n;
+        Some(out)
+    }
     pub(crate) fn progress(&self) -> Progress {
         self.progress
     }
@@ -330,6 +339,13 @@ impl Budget {
                 rows.discard(&mut self.diagnostics);
                 None
             }
+        }
+    }
+
+    #[cfg(feature = "introspection")]
+    pub(crate) fn discard_detail(&mut self) {
+        if let Some(rows) = &mut self.rows {
+            rows.discard(&mut self.diagnostics);
         }
     }
 

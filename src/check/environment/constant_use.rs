@@ -78,7 +78,7 @@ pub(crate) enum DeltaStep {
     /// Validated quotient eliminator requires its own completed reduction route.
     Quotient(QuotientRole),
 }
-impl Environment {
+impl Environment<'_> {
     /// The evaluator selected this rule from committed, independently checked
     /// nullary metadata. Transport only its original matched RHS; generated
     /// staging roots and signatures without computation authority are excluded.

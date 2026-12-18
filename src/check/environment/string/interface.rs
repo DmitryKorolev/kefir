@@ -16,7 +16,7 @@ fn role(name: NameId, names: &Names, b: &mut Budget) -> Result<Option<usize>, Re
 struct Shape<'a, 'b> {
     e: &'a Expressions,
     l: &'a Levels,
-    n: &'a Names,
+    n: &'a Names<'a>,
     b: &'b mut Budget,
 }
 impl<'a> Shape<'a, '_> {
@@ -194,7 +194,7 @@ fn parameters(names: &[NameId], span: Span) -> Result<&[NameId], ResourceError> 
         .ok_or(ResourceError::Invariant)
 }
 
-impl Environment {
+impl Environment<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_string_interface_definition(
         &self,

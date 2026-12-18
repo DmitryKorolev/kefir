@@ -57,22 +57,25 @@ struct Application {
 
 impl Kernel<'_, '_> {
     fn witness_application(&mut self, v: u32) -> R<Application> {
-        let Val::Const { ci, li, mut spine } = self.vals[v as usize] else {
+        let Val::Const {
+            ci, li, mut spine, ..
+        } = self.vals[v as usize]
+        else {
             return no();
         };
-        let len = self.cells[spine as usize].len as usize;
+        let len = self.cells.get(spine).len as usize;
         let mut args = [0; 8];
         if len > args.len() {
             return no();
         }
         self.steps_by(1 + len as u64)?;
         for slot in args[..len].iter_mut().rev() {
-            let c = self.cells[spine as usize];
-            if c.tag() != 0 {
+            let c = self.cells.get(spine);
+            if c.tag != 0 {
                 return no();
             }
             *slot = c.item;
-            spine = c.prev();
+            spine = c.prev;
         }
         Ok(Application { ci, li, len, args })
     }
@@ -369,6 +372,7 @@ impl Kernel<'_, '_> {
                     ci: succ,
                     li: 0,
                     spine: 0,
+                    delta: NONE,
                 })?;
                 return self.apply(f, local);
             }
@@ -410,6 +414,7 @@ impl Kernel<'_, '_> {
             ci,
             li: 0,
             spine: 0,
+            delta: NONE,
         })
     }
 
@@ -473,6 +478,7 @@ pub(in crate::check::environment) fn different(
     levels: &mut Levels,
     budget: &mut Budget,
     bound_naturals: bool,
+    prefer_ordinary: bool,
     lane: &mut super::Lane,
 ) -> Result<Witness, super::super::normalization::HeadError> {
     if request.kind != Kind::Theorem || !request.parameters.is_empty() || !eligible(request, scope)
@@ -512,6 +518,18 @@ pub(in crate::check::environment) fn different(
         if matches!(witness, Witness::Different | Witness::RenovationDifferent) {
             return Ok(witness);
         }
+    }
+    // Keep the earlier symbolic Bool attempt. Concrete substitution
+    // could force the very operand ordinary comparison leaves neutral.
+    // The hint does not authorize a verdict, even for the same pair.
+    if prefer_ordinary
+        && bound_naturals
+        && matches!(
+            levels.profile(),
+            crate::check::rules::RuleProfile::LeanExport310
+        )
+    {
+        return Ok(Witness::Deferred);
     }
     attempt(
         environment,

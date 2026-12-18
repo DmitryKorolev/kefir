@@ -312,6 +312,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             cur = inst.next;
         }
+
         let id = self.linsts.len() as u32;
         let start = self.linst_levels.len() as u32;
         room(

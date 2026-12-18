@@ -12,7 +12,7 @@ mod matching;
 mod runtime;
 mod schema;
 pub(crate) use runtime::{Referent, Request as FiniteRequest};
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct Certificate {
     masks: [[u32; manifest::MASK_WORDS]; 2],
     slots: [u32; 5],
@@ -152,7 +152,7 @@ fn names(
     Ok(true)
 }
 
-impl Environment {
+impl Environment<'_> {
     /// Called only for an original declaration after successful ordinary
     /// validation and session cleanup. The returned copy remains private until
     /// the same declaration is installed; theorem-copy never calls this path.

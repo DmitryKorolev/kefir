@@ -3,6 +3,31 @@
 //! validated body once; it cannot assert inequality or re-arm this same attempt.
 use super::*;
 
+/// Applying a variable cannot produce a numeral. A local definition
+/// can, so inspect the head's declaration and leave its arguments alone.
+pub(super) fn local_head(
+    mut e: ExprId,
+    expressions: &Expressions,
+    levels: &Levels,
+    locals: &LocalContext,
+    b: &mut Budget,
+) -> Result<bool, ResourceError> {
+    loop {
+        let node = expressions.get(e, b)?;
+        if !node.has_free() {
+            return Ok(false);
+        }
+        match node.kind(expressions, levels, b)? {
+            ExprKind::Free(id) => return Ok(locals.get(id, b)?.value().is_none()),
+            ExprKind::App(f, _) => {
+                b.charge_work(1)?;
+                e = f;
+            }
+            _ => return Ok(false),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume(
     frame: Iota,

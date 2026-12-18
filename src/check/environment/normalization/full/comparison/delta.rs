@@ -1,6 +1,6 @@
 //! Paired delta selection. A classification never computes a body.
 use super::*;
-use crate::check::environment::constant_use::{ConstantUse, DeltaStep};
+use crate::check::environment::constant_use::{ConstantUse, DeltaStep, UseError};
 use crate::syntax::levels::LevelNames;
 
 fn site<'a>(
@@ -73,9 +73,7 @@ fn inspect(
                 let candidate = environment
                     .delta_candidate(site(name, arguments, scope), levels, names, budget)
                     .map_err(|error| match error {
-                        crate::check::environment::constant_use::UseError::Unavailable => {
-                            HeadError::Unsupported
-                        }
+                        UseError::Unavailable => HeadError::Unsupported,
                         other => other.into(),
                     })?;
                 let priority = candidate.map(|candidate| candidate.priority);
@@ -114,6 +112,11 @@ fn inspect(
         }
     }
 }
+
+// Same-definition admission still bars the quotient shortcut, even
+// when delta is a better schedule than speculative argument comparison.
+// Consumed immediately by the outer owner, before any arity flag is set.
+pub(super) const FORWARDING: u8 = 3 | 64 | 128;
 
 /// Bits zero/one select left/right delta; bits two/three first demand Hfull
 /// on the left/right projection. Unimplemented primitive guards decline before
@@ -267,7 +270,7 @@ fn select_inner(
                 // hints: an eligible lambda-prefix body, no bounded-recursor
                 // conflict, and first arguments that do not already differ.
                 // Reaching this point the canonical names are already equal.
-                let existing_shortcut = eligible_body
+                let existing_shortcut = eligible_body.is_some()
                     && !prefer_unfolding(
                         left,
                         right,
@@ -312,6 +315,23 @@ fn select_inner(
                     )?)
                     || route_a
                 {
+                    if !source_delta
+                        && left_arity == right_arity
+                        && let Some(residual) = eligible_body
+                        && scope.formation.is_none()
+                        && forwards_arguments(
+                            residual,
+                            left_arity,
+                            scope,
+                            environment,
+                            expressions,
+                            levels,
+                            names,
+                            budget,
+                        )?
+                    {
+                        return Ok(FORWARDING);
+                    }
                     67
                 } else {
                     3
@@ -406,7 +426,7 @@ fn eligible_prefix(
     expressions: &Expressions,
     levels: &Levels,
     budget: &mut Budget,
-) -> Result<bool, HeadError> {
+) -> Result<Option<ExprId>, HeadError> {
     for index in 0..arity {
         budget.charge_work(1)?;
         let ExprKind::Lambda(_, _, residual, _) =
@@ -414,14 +434,76 @@ fn eligible_prefix(
                 .get(body, budget)?
                 .kind(expressions, levels, budget)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if index == 0 && expressions.get(residual, budget)?.loose_range() == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         body = residual;
     }
-    Ok(true)
+    Ok(Some(body))
+}
+
+/// A saturated eta wrapper forwards the same arguments in the same
+/// order to a constant. Unfold first and let that head choose its own
+/// comparison route. A failed speculative argument test here would
+/// duplicate this work at every nested wrapper. No injectivity assumption.
+#[allow(clippy::too_many_arguments)]
+fn forwards_arguments(
+    mut body: ExprId,
+    arity: usize,
+    scope: &Scope<'_>,
+    environment: &Environment,
+    expressions: &Expressions,
+    levels: &Levels,
+    names: &Names,
+    budget: &mut Budget,
+) -> Result<bool, HeadError> {
+    for index in 0..arity {
+        budget.charge_work(1)?;
+        let Some((function, argument)) =
+            expressions.get(body, budget)?.application_operands(budget)
+        else {
+            return Ok(false);
+        };
+        if expressions
+            .get(argument, budget)?
+            .bound_index()
+            .map(|i| i as usize)
+            != Some(index)
+        {
+            return Ok(false);
+        }
+        body = function;
+    }
+    // Seek the same argument obligation either at a stuck value or at
+    // a regular definition with its own eligible lambda prefix. Leave
+    // primitives, recursors, staging and universe instantiation alone.
+    let ExprKind::Constant(name, []) =
+        expressions
+            .get(body, budget)?
+            .kind(expressions, levels, budget)?
+    else {
+        return Ok(false);
+    };
+    if spine::intrinsic_kind(name, names, budget)? != 0 {
+        return Ok(false);
+    }
+    // The target is only a scheduling hint. In particular its regular
+    // height may exceed u32 even though the wrapper's own height fits.
+    match environment.stuck_value_use(site(name, &[], scope), levels, names, budget) {
+        Ok(true) => return Ok(true),
+        Ok(false) => {}
+        Err(UseError::Unavailable | UseError::UnsafeUse) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    let next = match environment.delta_candidate(site(name, &[], scope), levels, names, budget) {
+        Ok(Some(next)) => next,
+        Ok(None) | Err(UseError::Unavailable | UseError::UnsafeUse) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(next.priority.0 == 1
+        && eligible_prefix(next.body, arity, expressions, levels, budget)?.is_some())
 }
 
 /// A bounded scheduling hint, never a comparison or reduction certificate.

@@ -285,8 +285,15 @@ impl State {
         }
         let seen = NonZeroU8::new(old.map_or(0, |p| p.seen.get()) | request.role.mask())
             .ok_or_else(|| ResourceError::Invariant.failure_report())?;
+        let mut descriptors = old.map_or([0; 4], |p| p.descriptors);
+        descriptors[request.role.index()] = request.ty.slot();
+        let confirmed = Package {
+            names,
+            seen,
+            descriptors,
+        };
         if old.is_none() {
-            self.environment.quotient = Some(Package { names, seen });
+            self.environment.quotient = Some(confirmed);
             let (_, levels, expressions) = decoder.syntax();
             let (expression_end, level_end) = (expressions.len(), levels.len());
             let mut phase = self
@@ -315,7 +322,7 @@ impl State {
             budget.observe(Event::DeclarationsInstalled, 4);
         } else {
             // Confirmation installs nothing and changes no stored signature.
-            self.environment.quotient = Some(Package { names, seen });
+            self.environment.quotient = Some(confirmed);
         }
         self.checked = next;
         budget.checked_declarations(next);

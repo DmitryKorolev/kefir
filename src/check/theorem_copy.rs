@@ -183,7 +183,7 @@ struct Frame {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Frame>() == 12);
 struct Stores<'a> {
-    names: &'a mut Names,
+    names: &'a mut Names<'static>,
     levels: &'a mut Levels,
     expressions: &'a mut Expressions,
 }
@@ -199,7 +199,7 @@ struct Copier<'a> {
 /// Caller owns all three same-origin tables and one ledger. Panic unwinds the
 /// entire run; partial copies never escape as a pair or as unchanged originals.
 pub(crate) fn copy(
-    names: &mut Names,
+    names: &mut Names<'static>,
     levels: &mut Levels,
     expressions: &mut Expressions,
     value: ExprId,
@@ -209,7 +209,7 @@ pub(crate) fn copy(
     copy_inner(names, levels, expressions, value, ty, b)
 }
 fn copy_inner(
-    names: &mut Names,
+    names: &mut Names<'static>,
     levels: &mut Levels,
     expressions: &mut Expressions,
     value: ExprId,

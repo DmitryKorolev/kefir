@@ -100,7 +100,7 @@ impl Rejection {
 }
 // Includes the exact Nat.div/Nat.mod frontiers.
 #[cfg(target_pointer_width = "64")]
-const _: [(); 1432 + std::mem::size_of::<super::theorem_judgments::RootCaches>()] =
+const _: [(); 1448 + std::mem::size_of::<super::theorem_judgments::RootCaches>()] =
     [(); std::mem::size_of::<Complete>()];
 impl Complete<State> {}
 impl<C: Consumer> Complete<C> {
@@ -189,6 +189,7 @@ pub(crate) fn check_with_axiom_policy<R: Read>(
     decoder: &mut Decoder,
     budget: &mut Budget,
     axiom_policy: crate::AxiomPolicy,
+    proof_threads: usize,
 ) -> Result<Complete, Stopped> {
     let state = match State::new(budget) {
         Ok(state) => state,
@@ -202,7 +203,7 @@ pub(crate) fn check_with_axiom_policy<R: Read>(
             return Err(Stopped::new(Mapped::Consumer(error.failure_report())));
         }
     };
-    check_with_consumer(reader, decoder, budget, axiom_policy, state)
+    check_with_consumer(reader, decoder, budget, axiom_policy, state, proof_threads)
 }
 
 /// Stream every record to `state`, the declaration consumer,
@@ -213,6 +214,7 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     budget: &mut Budget,
     axiom_policy: crate::AxiomPolicy,
     mut state: C,
+    proof_threads: usize,
 ) -> Result<Complete<C>, Stopped> {
     let mut stream = match Stream::<_, FailureReport>::new(reader, decoder, budget) {
         Ok(stream) => stream,
@@ -245,6 +247,9 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
             return Err(stopped);
         }
     };
+    // Only this invocation can see provisional entries. Its caller publishes a
+    // result after the pending jobs succeed, or rechecks the file serially.
+    let mut pending = (proof_threads > 1).then(super::super::frozen::Pending::default);
     let mut attempted = 0u64;
     let mut rejection = None;
     let mut kind;
@@ -270,9 +275,14 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
                     .ok_or_else(|| ResourceError::Counter.failure_report())?;
                 kind = Some(declaration_kind);
                 let admission = match item {
-                    Item::Declaration(request) => {
-                        state.ordinary(&request, attempted, decoder, budget, axiom_policy)?
-                    }
+                    Item::Declaration(request) => state.ordinary(
+                        &request,
+                        attempted,
+                        decoder,
+                        budget,
+                        axiom_policy,
+                        pending.as_mut(),
+                    )?,
                     Item::Inductive(request) => {
                         state.inductive(&request, attempted, decoder, budget)?
                     }
@@ -308,7 +318,22 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     let retained_cleanup = state.retire_retention(budget);
     let stream_cleanup = stream.retire(budget);
     let cleanup = super::super::kernel::select_cleanup([retained_cleanup, stream_cleanup]).err();
-    let result_cause = result.err();
+    let result_cause = result.err().or_else(|| {
+        if cleanup.is_none()
+            && rejection.is_none()
+            && let Some(jobs) = pending
+            && !jobs.verify(
+                state.proof_environment(),
+                decoder,
+                axiom_policy,
+                proof_threads,
+                budget,
+            )
+        {
+            return Some(Mapped::Consumer(super::unsupported()));
+        }
+        None
+    });
     #[cfg(feature = "introspection")]
     let cleanup_supplies_selected = stream_cleanup_selected(result_cause.as_ref(), cleanup);
     let cause = result_cause

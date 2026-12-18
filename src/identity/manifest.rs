@@ -56,7 +56,9 @@ fn validate(domain: Domain, entry: &Entry<'_>) -> Result<(), Error> {
     let key = entry.key;
     if key.is_empty()
         || key.contains('\0')
-        || std::path::Path::new(key).is_absolute()
+        // Manifest names are relative. Windows considers "/file" rooted
+        // on the current drive even though it has no drive prefix.
+        || std::path::Path::new(key).has_root()
         || key.split('/').any(|part| part == "." || part == "..")
     {
         return Err(Error::Key);

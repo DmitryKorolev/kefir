@@ -3,19 +3,6 @@
 use super::*;
 
 impl<'e, 'w> Kernel<'e, 'w> {
-    /// Bounds have been restored. A positive comparison can cross the
-    /// attempt cap between block flushes. Check before using its result,
-    /// preserving mandatory failures and any enclosing abort.
-    #[inline]
-    pub(super) fn check_argument_cap(&self, result: &R<bool>) -> R<()> {
-        match result {
-            Err(KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit) => Ok(()),
-            Err(KErr::Abort) if self.steps > self.limit => Ok(()),
-            _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
-            _ => Ok(()),
-        }
-    }
-
     /// Only a full probe with room in its enclosing bounds can start backoff.
     /// Return its private deadline so nested or short overruns cannot renew it.
     pub(super) fn begin_argument_congruence(&mut self) -> Option<u64> {
@@ -65,19 +52,18 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// ordinary typed-spine premise; recursor metadata chooses order only.
     /// No failed comparison is remembered or used as a negative verdict.
     pub(in super::super) fn try_recursor_congruence(&mut self, a: u32, c: u32) -> R<bool> {
-        if self.markers != 0 {
-            return Ok(false);
-        }
         let (
             Val::Const {
                 ci: ca,
                 li: la,
                 spine: sa,
+                ..
             },
             Val::Const {
                 ci: cc,
                 li: lc,
                 spine: sc,
+                ..
             },
         ) = (self.vals[a as usize], self.vals[c as usize])
         else {
@@ -85,7 +71,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         };
         if ca != cc
             || self.const_view(ca)?.rec.is_none()
-            || self.cells[sa as usize].len != self.cells[sc as usize].len
+            || self.cells.get(sa).len != self.cells.get(sc).len
             // Identity already runs before this optional route. A shared
             // nonempty spine could contain projection tags; skip rather than
             // scan/charge a spine the original trial treats as constant work.
@@ -105,7 +91,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 return Ok(false);
             }
             if sa != sc {
-                let n = u64::from(self.cells[sa as usize].len);
+                let n = u64::from(self.cells.get(sa).len);
                 if n > self.limit.saturating_sub(self.steps) {
                     return Ok(false);
                 }
@@ -115,12 +101,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 self.precharge_congruence_spine(n)?;
                 let (mut p, mut q) = (sa, sc);
                 for _ in 0..n {
-                    let (x, y) = (self.cells[p as usize], self.cells[q as usize]);
-                    if x.tag() != 0 || y.tag() != 0 {
+                    let (x, y) = (self.cells.get(p), self.cells.get(q));
+                    if x.tag != 0 || y.tag != 0 {
                         return Ok(false);
                     }
-                    p = x.prev();
-                    q = y.prev();
+                    p = x.prev;
+                    q = y.prev;
                 }
             }
             Ok(self.spines(a, c, 0)? == Some(true))
@@ -130,7 +116,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let result = match result {
             Err(e @ (KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit)) => Err(e),
             Err(KErr::Abort) if self.steps > self.limit => Err(KErr::Abort),
-            _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
+            _ if self.exhausted()? => step_limit(),
             Err(KErr::Unsupported | KErr::Abort) | Ok(false) => Ok(false),
             result => result,
         };
@@ -150,11 +136,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 ci: ca,
                 li: la,
                 spine: sa,
+                ..
             },
             Val::Const {
                 ci: cc,
                 li: lc,
                 spine: sc,
+                ..
             },
         ) = (self.vals[a as usize], self.vals[c as usize])
         else {
@@ -173,8 +161,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
             if !self.same_levels(la, lc)? {
                 return Ok(false);
             }
-            let n = u64::from(self.cells[sa as usize].len);
-            if n != u64::from(self.cells[sc as usize].len) {
+            let n = u64::from(self.cells.get(sa).len);
+            if n != u64::from(self.cells.get(sc).len) {
                 return Ok(false);
             }
             if sa != sc {
@@ -189,14 +177,25 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 // the helper's fixed linear passes; charging flushes coarsely.
                 self.precharge_congruence_spine(n)?;
             }
-            if self.abbrev_selects_field(ca, n)? {
+            // Only an exactly saturated selector gets to expose its field first.
+            // Extra applications may have a cheap congruence proof, even if the
+            // selected function would force a costly argument.
+            if matches!(self.selector(ca, self.cells.get(sa).len)?, Selector::Projection { arity, .. } if u64::from(arity) == n)
+            {
                 return Ok(false);
             }
             Ok(self.spines(a, c, 0)? == Some(true))
         })();
         self.restore_bounds(saved);
         self.binders.truncate(depth);
-        self.check_argument_cap(&result)?;
+        // Preserve the exact exhaustion signal before the existing post-probe
+        // boundary check. Mandatory failures keep their existing precedence.
+        match &result {
+            Err(KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit) => {}
+            Err(KErr::Abort) if self.steps > self.limit => {}
+            _ if self.exhausted()? => return step_limit(),
+            _ => {}
+        }
         match result {
             Ok(true) => {
                 self.argument_congruence_succeeded();
@@ -208,9 +207,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             // Respect the whole attempt's guard even if reached inside this
             // optional route. It abandons the value kernel, not the declaration.
-            Err(KErr::Unsupported)
-                if !over_step_cap(self.steps, self.natural_store.completions) =>
-            {
+            Err(KErr::Unsupported) if !self.exhausted()? => {
                 // Skip only this optional route for these two values in this
                 // attempt. Ordinary delta still has to establish conversion.
                 self.remember_failed_argument_probe(a, c)?;
@@ -222,29 +219,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             Err(error) => Err(error),
         }
-    }
-
-    /// Scheduling-only recognition of an exactly applied raw field selector.
-    /// Extra applications demand the selected function's arguments and do not
-    /// match. This scan is bounded by cached arity and its caller's allowance;
-    /// ordinary unfolding still validates and performs all projection work.
-    pub(in super::super) fn abbrev_selects_field(&mut self, ci: u32, arguments: u64) -> R<bool> {
-        let Some(mut body) = self.const_view(ci)?.value else {
-            return Ok(false);
-        };
-        for arity in 0..=arguments {
-            self.step()?;
-            match self
-                .exprs
-                .get(body, self.b)?
-                .kind(self.exprs, self.levels, self.b)?
-            {
-                ExprKind::Lambda(_, _, next, _) if arity < arguments => body = next,
-                ExprKind::Projection(..) if arity == arguments => return Ok(true),
-                _ => return Ok(false),
-            }
-        }
-        Ok(false)
     }
 
     /// The bounded late retry. The early helper already saw `offered`;
@@ -289,7 +263,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 Err(error)
             }
             Err(KErr::Abort) if self.steps > self.limit => Err(KErr::Abort),
-            _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
+            _ if self.exhausted()? => step_limit(),
             Err(KErr::Abort) => Ok(false),
             result => result,
         }
@@ -322,7 +296,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if xa == xc {
             return Ok(true);
         }
-        let (xa, xc) = match self.lazy_delta(xa, xc, false)? {
+        let (xa, xc) = match self.lazy_delta(xa, xc, false, false)? {
             Lazy::Decided(true) => return Ok(true),
             Lazy::Decided(false) => return Ok(false),
             Lazy::Stuck(xa, xc) => (xa, xc),

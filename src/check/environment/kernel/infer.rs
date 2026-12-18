@@ -28,7 +28,61 @@ fn original_body_matches(
 }
 
 impl<'e, 'w> Kernel<'e, 'w> {
+    /// Form the advertised Pi and check the lambda under the same fresh local.
+    /// Both binders must name the very same original domain in this context.
+    pub(super) fn joint_telescope(
+        &mut self,
+        ty: ExprId,
+        term: ExprId,
+        env: u32,
+        depth: u8,
+    ) -> R<Option<LevelId>> {
+        if depth == 16 {
+            return Ok(None);
+        }
+        let t = self.exprs.get(ty, self.b)?;
+        let q = self.exprs.get(term, self.b)?;
+        let Some((domain, cod)) = t.pi_operands(self.exprs, self.b)? else {
+            return Ok(None);
+        };
+        let Some((other, body)) = q.lambda_operands(self.exprs, self.b)? else {
+            return Ok(None);
+        };
+        if domain != other {
+            return Ok(None);
+        }
+        self.enter()?;
+        let result = (|| {
+            let dt = self.infer(domain, env, 0, true)?;
+            let u = self.sort_of(dt)?;
+            let dv = self.eval(domain, env, 0)?;
+            let x = self.open_local(dv)?;
+            let child = (|| {
+                let inner = self.env_push(env, x, dv)?;
+                let scope = self.enter_lexical(env, inner, domain, None, (term, q), true);
+                let pair: R<LevelId> = (|| {
+                    if let Some(v) = self.joint_telescope(cod, body, inner, depth + 1)? {
+                        return Ok(v);
+                    }
+                    let st = self.infer(cod, inner, 0, true)?;
+                    let v = self.sort_of(st)?;
+                    let expected = self.eval(cod, inner, 0)?;
+                    self.check_expr(body, expected, inner)?;
+                    Ok(v)
+                })();
+                self.lexical.cursor = scope;
+                pair
+            })();
+            self.close_local();
+            self.imax(u, child?).map(Some)
+        })();
+        self.leave();
+        result
+    }
     pub(super) fn sort_of(&mut self, ty: u32) -> R<LevelId> {
+        if let Val::Sort(l) = self.vals[ty as usize] {
+            return Ok(l);
+        }
         let w = self.whnf(ty)?;
         match self.vals[w as usize] {
             Val::Sort(l) => Ok(l),
@@ -36,6 +90,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
     }
     pub(super) fn pi_like(&mut self, ty: u32) -> R<u32> {
+        if matches!(
+            self.vals[ty as usize],
+            Val::Pi(_) | Val::LamTy(_) | Val::Arrow { .. }
+        ) {
+            return Ok(ty);
+        }
         let w = self.whnf(ty)?;
         match self.vals[w as usize] {
             Val::Pi(_) | Val::LamTy(_) | Val::Arrow { .. } => Ok(w),
@@ -44,7 +104,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     // The caller restores the cursor before inspecting the body result. A
     // failed extension hides its entire subtree, including nested substitutions.
-    fn enter_lexical(
+    pub(super) fn enter_lexical(
         &mut self,
         parent: u32,
         env: u32,
@@ -55,7 +115,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
     ) -> source_judgments::Cursor {
         let saved = self.lexical.cursor;
         if checked
-            && self.markers == 0
             && self
                 .lexical
                 .can_extend(parent, self.binders.len(), value.is_none())
@@ -79,18 +138,58 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.lexical.disable();
         saved
     }
+    // A cache key only. A skipped binding still occupies its original
+    // position in the context used to interpret all syntax.
+    #[inline(always)]
+    pub(super) fn inference_scope(&mut self, node: Expression<'w>, env: u32) -> R<u32> {
+        let env_key = if node.loose_range() == 0 {
+            0
+        } else if node.is_application()
+            && let Some(mask) = node.plain_binding_mask()
+            && mask & 1 == 0
+            && mask != 0
+        {
+            // For this fixed source expression, all reads skip the same
+            // innermost bindings. The retained suffix fixes both values and
+            // type annotations at every remaining position.
+            let skip = mask.trailing_zeros().min(8);
+            self.steps_by(u64::from(skip))?;
+            let mut suffix = env;
+            for _ in 0..skip {
+                if suffix == 0 {
+                    return no();
+                }
+                suffix = self.envs[suffix as usize].parent;
+            }
+            if suffix == 0 {
+                return no();
+            }
+            suffix
+        } else {
+            env
+        };
+        Ok(env_key)
+    }
+
     // With check=false, callers supply a well-typed-input/substitution premise;
     // this computes an intrinsic type and grants no checked-entry receipt.
     #[inline(always)]
     pub(super) fn infer(&mut self, e: ExprId, env: u32, li: u32, check: bool) -> R<u32> {
         let node = self.exprs.get(e, self.b)?;
-        let env_key = if node.loose_range() == 0 { 0 } else { env };
+        self.infer_node(node, env, li, check)
+    }
+
+    #[inline(always)]
+    fn infer_node(&mut self, node: Expression<'w>, env: u32, li: u32, check: bool) -> R<u32> {
+        let e = node.id();
+        let env_key = self.inference_scope(node, env)?;
         let key = (e.slot(), env_key, li);
-        if let Some(&(t, checked)) = self.infer_cache.get(&key)
-            && (checked || !check)
+        if let Some(t) = self.infer_cache.get(&key)
+            && (t.checked() || !check)
         {
-            return Ok(t);
+            return Ok(t.id());
         }
+
         self.infer_miss(e, env, li, check, node, key)
     }
     // Construction contract: node is the unchanged source e read by infer,
@@ -118,15 +217,16 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let scope_ok = || {
                 !node.has_free()
                     && (e.slot() as usize) < self.expression_end
-                    && self.markers == 0
                     && node.loose_range() as usize <= frames.len()
             };
-            if let Some(rows) = self.source_judgments.as_ref()
-                && rows.open.might_match(e.slot())
-                && scope_ok()
-                && rows.open.contains(e.slot(), frames, self.params, self.b)?
-            {
-                return self.infer(e, env, 0, false);
+            if let Some(rows) = self.source_judgments.as_ref() {
+                let hit = rows.open.might_match(e.slot())
+                    && scope_ok()
+                    && rows.open.contains(e.slot(), frames, self.params, self.b)?;
+
+                if hit {
+                    return self.infer(e, env, 0, false);
+                }
             }
             if let Some((root, target)) = self.equation_body
                 && target == e
@@ -170,7 +270,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     .is_some_and(|rows| rows.open.needs_body_probe(work))
                 && !node.has_free()
                 && (e.slot() as usize) < self.expression_end
-                && self.markers == 0
+                && self.source_judgments.is_some()
                 && let Some(frames) = self.lexical.active(env, self.binders.len())
                 && node.loose_range() as usize <= frames.len()
             {
@@ -182,7 +282,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
             if work >= source_judgments::OPEN_MIN_WORK
                 && !node.has_free()
                 && (e.slot() as usize) < self.expression_end
-                && self.markers == 0
                 && node.loose_range() as usize <= depth
                 && let Some(frames) = self.lexical.active(env, self.binders.len())
                 && self.source_judgments.is_some()
@@ -319,7 +418,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         &mut self.reserved,
                         &mut self.infer_cache,
                         key,
-                        (v, true),
+                        Inferred::new(v, true),
                     )?;
                     return Ok(v);
                 }
@@ -327,6 +426,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 Err(e) => return Err(e),
             }
         }
+
         self.enter()?;
         // Introspection event only; a no-op in production builds.
         self.b.observe(crate::resource::Event::Inferences, 1);
@@ -350,10 +450,214 @@ impl<'e, 'w> Kernel<'e, 'w> {
             &mut self.reserved,
             &mut self.infer_cache,
             key,
-            (t, check),
+            Inferred::new(t, check),
         )?;
         Ok(t)
     }
+    #[inline]
+    fn inference_operand(
+        &mut self,
+        head: ExprId,
+        split_closed: bool,
+        head_env: &mut u32,
+    ) -> R<Option<(ExprId, ExprId, bool)>> {
+        let node = self.exprs.get(head, self.b)?;
+        let Some(pair) = node.application_operands(self.b) else {
+            return Ok(None);
+        };
+        if split_closed && node.loose_range() == 0 && !node.has_free() {
+            *head_env = 0;
+            return Ok(None);
+        }
+        Ok(Some((pair.0, pair.1, node.sole_operator())))
+    }
+
+    /// Gather original argument slots from the outside in. A closed prefix can
+    /// be inferred at the empty environment under the existing judgment rules.
+    fn infer_application(
+        &mut self,
+        (mut head, first_argument): (ExprId, ExprId),
+        env: u32,
+        li: u32,
+        check: bool,
+        split_closed: bool,
+        owner: Option<u32>,
+    ) -> R<u32> {
+        let mut inline = [0; 8];
+        inline[0] = first_argument.slot();
+        let mut len = 1;
+        let mut head_env = env;
+        // Flattening a prefix distributes its arguments to every user.
+        // Stop the private region at the first independently shared prefix.
+        let mut private_through = usize::from(owner.is_some());
+        while let Some((function, argument, sole)) =
+            self.inference_operand(head, split_closed, &mut head_env)?
+        {
+            // Leave the prefix at its original source ID, including its
+            // checking mode and instance. Later uses can start there.
+            if len == inline.len() {
+                break;
+            }
+            inline[len] = argument.slot();
+            if sole && private_through == len {
+                private_through += 1;
+            }
+            len += 1;
+            head = function;
+        }
+        let fty = self.infer(head, head_env, li, check)?;
+        self.infer_arguments(
+            fty,
+            &inline[..len],
+            env,
+            li,
+            check,
+            (owner, private_through),
+        )
+    }
+
+    fn infer_arguments(
+        &mut self,
+        mut fty: u32,
+        args: &[u32],
+        env: u32,
+        li: u32,
+        check: bool,
+        (owner, private_through): (Option<u32>, usize),
+    ) -> R<u32> {
+        // Syntactic Pi telescope. `pending` is a Pi whose
+        // closure was never built: it denotes exactly the Pi value
+        // `instantiate` would return (evaluating a syntactic Pi
+        // gives that closure, and a Pi closure is its own weak head
+        // normal form). Private loop state, never published.
+        let mut pending: Option<Clo> = None;
+        for i in (0..args.len()).rev() {
+            let a = ExprId::from_stored_original(args[i]);
+            let pi = match pending.take() {
+                Some(c) => c,
+                None => {
+                    let w = self.pi_like(fty)?;
+                    match self.vals[w as usize] {
+                        Val::Pi(c) => c,
+                        Val::Arrow { dom, cod } => {
+                            if check {
+                                self.check_expr(a, dom, env)?;
+                            }
+                            fty = cod;
+                            continue;
+                        }
+                        _ => {
+                            if check {
+                                let dom = self.binder_dom(w)?;
+                                self.check_expr(a, dom, env)?;
+                            }
+                            let av = self.thunk(a, env, li)?;
+                            fty = self.instantiate(w, av)?;
+                            continue;
+                        }
+                    }
+                }
+            };
+            let checked_value = if check {
+                self.check_applied_argument(
+                    a,
+                    env,
+                    pi,
+                    if i < private_through { owner } else { None },
+                )?
+            } else {
+                None
+            };
+            let body_node = self.exprs.get(pi.body, self.b)?;
+            // A final outer Bound reads the original environment at
+            // index j-1. No substitution is captured on this path.
+            if i == 0
+                && let Some(j) = body_node.bound_index()
+                && j > 0
+            {
+                let value = self.env_at(pi.env, j - 1)?.val;
+                return self.force(value);
+            }
+            let bound = match body_node.plain_binding_mask() {
+                Some(0) => 0,
+                _ => {
+                    let av = match checked_value {
+                        Some(value) => value,
+                        None => self.thunk(a, env, li)?,
+                    };
+                    self.env_push(pi.env, av, NONE)?
+                }
+            };
+            if i != 0
+                && let Some((dom, body)) = body_node.pi_operands(self.exprs, self.b)?
+            {
+                pending = Some(Clo {
+                    dom,
+                    body,
+                    env: bound,
+                    li: pi.li,
+                });
+            } else {
+                fty = self.eval_node(pi.body, bound, pi.li, body_node)?;
+            }
+        }
+        // The last argument always evaluates its codomain.
+        debug_assert!(pending.is_none());
+        Ok(fty)
+    }
+
+    // Both evaluators check the same occurrence before choosing whether to
+    // suspend its type. A cached constant slot alone never proves visibility.
+    #[inline]
+    pub(super) fn inference_instance(
+        &mut self,
+        n: NameId,
+        ls: &[LevelId],
+        li: u32,
+        check: bool,
+    ) -> R<(u32, u32)> {
+        let ci = self.const_info(n)?;
+        if check {
+            let env = self.env;
+            env.check_use(
+                &ConstantUse {
+                    name: n,
+                    arguments: ls,
+                    parameters: self.params,
+                    before: self.before,
+                    formation: self.formation,
+                    mode: self.mode,
+                    expression_end: self.expression_end,
+                    level_end: self.level_end,
+                },
+                self.levels,
+                self.names,
+                self.b,
+            )
+            .or_else(|e| match e {
+                UseError::Resource(e) => Err(e.into()),
+                _ => no(),
+            })?;
+        }
+        // Common universe lists stay on the stack. Rare longer lists
+        // use a charged temporary buffer without a fixed arity cap.
+        if ls.len() != self.const_view(ci)?.params.len() {
+            return no();
+        }
+        if ls.len() > LEVEL_ARGS {
+            let cli = self.wide_instance(ci, ls, li)?;
+            return Ok((ci, cli));
+        }
+        let mut buf = [LevelId::ZERO; LEVEL_ARGS];
+        for (slot, &l) in buf.iter_mut().zip(ls) {
+            let l = self.subst_level(l, li)?;
+            *slot = self.canon_level(l)?;
+        }
+        let levels = &buf[..ls.len()];
+        let cli = self.intern_li(ci, levels)?;
+        Ok((ci, cli))
+    }
+
     fn infer_inner(
         &mut self,
         e: ExprId,
@@ -375,8 +679,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             ExprKind::Bound(i) => {
                 let n = self.env_at(env, i)?;
-                if n.ty != NONE {
-                    Ok(n.ty)
+                if n.ty() != NONE {
+                    Ok(n.ty())
                 } else {
                     self.infer_value(n.val)?.map_or_else(no, Ok)
                 }
@@ -387,149 +691,34 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 self.push(Val::Sort(s))
             }
             ExprKind::Constant(n, ls) => {
-                let ci = self.const_info(n)?;
-                if check {
-                    let env = self.env;
-                    env.check_use(
-                        &ConstantUse {
-                            name: n,
-                            arguments: ls,
-                            parameters: self.params,
-                            before: self.before,
-                            formation: self.formation,
-                            mode: self.mode,
-                            expression_end: self.expression_end,
-                            level_end: self.level_end,
-                        },
-                        self.levels,
-                        self.names,
-                        self.b,
-                    )
-                    .or_else(|e| match e {
-                        UseError::Resource(e) => Err(e.into()),
-                        _ => no(),
-                    })?;
-                }
-                // Common universe lists stay on the stack. Rare longer lists
-                // use a charged temporary buffer without a fixed arity cap.
-                if ls.len() != self.const_view(ci)?.params.len() {
-                    return no();
-                }
-                if ls.len() > LEVEL_ARGS {
-                    let cli = self.wide_instance(ci, ls, li)?;
-                    return self.const_type(ci, cli);
-                }
-                let mut buf = [LevelId::ZERO; LEVEL_ARGS];
-                for (slot, &l) in buf.iter_mut().zip(ls) {
-                    let l = self.subst_level(l, li)?;
-                    *slot = self.canon_level(l)?;
-                }
-                let levels = &buf[..ls.len()];
-                let cli = self.intern_li(ci, levels)?;
+                let (ci, cli) = self.inference_instance(n, ls, li, check)?;
                 self.const_type(ci, cli)
             }
-            ExprKind::App(..) => {
-                let mut args = self.scratch.pop().unwrap_or_default();
-                args.clear();
-                let res = (|| {
-                    let mut head = e;
-                    let split_closed = node.loose_range() != 0 && self.source_judgments.is_some();
-                    let mut head_env = env;
-                    loop {
-                        let part = self.exprs.get(head, self.b)?;
-                        let ExprKind::App(f, a) = part.kind(self.exprs, self.levels, self.b)?
-                        else {
-                            break;
-                        };
-                        if split_closed && part.loose_range() == 0 && !part.has_free() {
-                            // This proper prefix reads no binding in the current context.
-                            // Its ordinary checkedness and universe premises still apply.
-                            head_env = 0;
-                            break;
-                        }
-                        self.scratch_room(&mut args, 1)?;
-                        args.push(a.slot());
-                        head = f;
-                    }
-                    let mut fty = self.infer(head, head_env, li, check)?;
-                    // Syntactic Pi telescope. `pending` is a Pi whose
-                    // closure was never built: it denotes exactly the Pi value
-                    // `instantiate` would return (evaluating a syntactic Pi
-                    // gives that closure, and a Pi closure is its own weak head
-                    // normal form). Private loop state, never published.
-                    let mut pending: Option<Clo> = None;
-                    for i in (0..args.len()).rev() {
-                        let a = ExprId::from_stored_original(args[i]);
-                        let pi = match pending.take() {
-                            Some(c) => c,
-                            None => {
-                                let w = self.pi_like(fty)?;
-                                match self.vals[w as usize] {
-                                    Val::Pi(c) => c,
-                                    // Lambda types and arrows: the ordinary rule.
-                                    _ => {
-                                        if check {
-                                            let dom = self.binder_dom(w)?;
-                                            self.check_expr(a, dom, env)?;
-                                        }
-                                        let av = self.thunk(a, env, li)?;
-                                        fty = self.instantiate(w, av)?;
-                                        continue;
-                                    }
-                                }
-                            }
-                        };
-                        let supplied = if check {
-                            let dom = self.eval(pi.dom, pi.env, pi.li)?;
-                            self.check_operand(a, dom, env, li == 0)?
-                        } else {
-                            None
-                        };
-                        // All required domain checks precede either shortcut.
-                        // In infer-only mode the caller already owns a typed
-                        // substitution. No judgment is made from an unused value.
-                        if i == 0 {
-                            let body = self.exprs.get(pi.body, self.b)?;
-                            if body.loose_range() == 0 {
-                                // No term binding is read. Preserve the universe
-                                // instance and the current checked free context.
-                                return self.eval(pi.body, 0, pi.li);
-                            }
-                            if let Some(j) = body.bound_index()
-                                && j > 0
-                            {
-                                // Lookup j after extending by av is lookup j-1
-                                // before it. As in eval_node, force the result.
-                                let value = self.env_at(pi.env, j - 1)?.val;
-                                return self.force(value);
-                            }
-                        }
-                        let av = match supplied {
-                            Some(value) => value,
-                            None => self.thunk(a, env, li)?,
-                        };
-                        let bound = self.env_push(pi.env, av, NONE)?;
-                        if i != 0
-                            && let ExprKind::Pi(_, dom, body, _) = self
-                                .exprs
-                                .get(pi.body, self.b)?
-                                .kind(self.exprs, self.levels, self.b)?
-                        {
-                            pending = Some(Clo {
-                                dom,
-                                body,
-                                env: bound,
-                                li: pi.li,
-                            });
-                        } else {
-                            fty = self.eval(pi.body, bound, pi.li)?;
-                        }
-                    }
-                    // The last argument always evaluates its codomain.
-                    debug_assert!(pending.is_none());
-                    Ok(fty)
-                })();
-                self.scratch_finish(res, [args])
+            ExprKind::App(first_function, first_argument) => {
+                let split_closed = node.loose_range() != 0 && self.source_judgments.is_some();
+                // The outer checked inference will cache its own result. Even a
+                // shared root can own a private child. Carry the scope cut
+                // through private calls until we meet a join in the source.
+                let owner = if split_closed
+                    && check
+                    && li == 0
+                    && !matches!(self.body_probe, OriginalBodyProbe::Seeking { .. })
+                {
+                    Some(
+                        node.plain_binding_mask()
+                            .map_or(0, |mask| mask.trailing_zeros().min(8)),
+                    )
+                } else {
+                    None
+                };
+                self.infer_application(
+                    (first_function, first_argument),
+                    env,
+                    li,
+                    check,
+                    split_closed,
+                    owner,
+                )
             }
             ExprKind::Lambda(_, d, body, _) => {
                 if check {
@@ -549,7 +738,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         return self.push(Val::Arrow { dom: dv, cod: bt });
                     }
                 }
-                let loose = self.exprs.get(e, self.b)?.loose_range();
+                let loose = node.loose_range();
                 let c = Clo {
                     dom: d,
                     body,
@@ -601,18 +790,106 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             ExprKind::Natural(_) => self.nat_type(),
             ExprKind::String(_) => self.str_type(),
-            ExprKind::ByteArray(_) => {
-                let [family, ..] = self.byte_symbols()?;
-                let ci = self.const_info(family)?;
-                self.push(Val::Const {
-                    ci,
-                    li: 0,
-                    spine: 0,
-                })
-            }
             _ => no(),
         }
     }
+    /// A typed source variable already has its intrinsic type. A bound Pi
+    /// domain already has its substitution. Exact value identity settles a
+    /// common dependent application without evaluating either source again.
+    #[inline(always)]
+    fn check_applied_argument(
+        &mut self,
+        arg: ExprId,
+        env: u32,
+        pi: Clo,
+        owner: Option<u32>,
+    ) -> R<Option<u32>> {
+        let row = self.exprs.get(pi.dom, self.b)?;
+        let expected = if let Some(index) = row.bound_index() {
+            self.env_at(pi.env, index)?.val
+        } else {
+            self.eval_node(pi.dom, pi.env, pi.li, row)?
+        };
+        let subject = self.exprs.get(arg, self.b)?;
+        if let Some(index) = subject.bound_index() {
+            let entry = self.env_at(env, index)?;
+            if entry.ty() != NONE {
+                if entry.ty() == expected || self.defeq_types(entry.ty(), expected)? {
+                    // This is the very binding thunk would read for the codomain.
+                    return Ok(Some(entry.val));
+                }
+                return no();
+            }
+        }
+        // Preserve the original definition's probe and its cursor updates.
+        if matches!(self.body_probe, OriginalBodyProbe::Seeking { .. }) {
+            self.check_expr(arg, expected, env)?;
+            return Ok(None);
+        }
+
+        // A child that drops more bindings than the parent can recur
+        // in different parent scopes. Keep its own memo entry. A stale
+        // edge hint can only cause extra checking. Every call still
+        // discharges all premises and converts against the actual domain.
+        if let Some(parent_skip) = owner
+            && let Some(skip) = subject.private_scope_skip()
+            && skip <= parent_skip
+        {
+            self.enter()?;
+            let checked = self.check_private(subject, expected, env, skip);
+            self.leave();
+            return checked.map(|()| None);
+        }
+
+        // check_expr checks the source at instance zero. The evaluated
+        // expected type already includes the Pi's universe substitution.
+        // This attempt fixes the frontier, parameters, formation and free
+        // context. An open term still needs the whole typed environment,
+        // including annotations, even when its evaluated value is shared.
+        let scope = if subject.loose_range() == 0 { 0 } else { env };
+        let key = (arg, scope, expected);
+        let at = (arg.slot().wrapping_mul(0x9e37_79b9)
+            >> (u32::BITS - self.checked_arguments.len().ilog2())) as usize;
+        let hit = self.checked_arguments[at] == Some(key);
+
+        // Keep the outer check's stack guard and charge even on a hit.
+        self.enter()?;
+        if hit {
+            self.leave();
+            return Ok(None);
+        }
+        let checked = self.check_inner(subject, expected, env);
+        self.leave();
+        checked?;
+        // Publish after success. A recursive check can replace this slot.
+        // Never use the expected type as the argument's value or intrinsic type.
+
+        self.checked_arguments[at] = Some(key);
+        Ok(None)
+    }
+
+    // Fuse the application arm of check_inner with a checked inference
+    // miss. Keep the stack guards, typed environment and evaluation caches.
+    #[inline(never)]
+    fn check_private(&mut self, node: Expression<'w>, expected: u32, env: u32, skip: u32) -> R<()> {
+        if skip != 0 {
+            self.inference_scope(node, env)?;
+        }
+        self.enter()?;
+        self.b.observe(crate::resource::Event::Inferences, 1);
+        let inferred = match node.application_operands(self.b) {
+            Some((f, a)) => self.infer_application((f, a), env, 0, true, true, Some(skip)),
+            None => Err(KErr::Resource(ResourceError::Invariant)),
+        };
+        self.leave();
+        let t = inferred?;
+        if t == expected || self.defeq_types(t, expected)? {
+            Ok(())
+        } else {
+            no()
+        }
+    }
+
     /// A checked constructor domain headed by a fully applied inductive with
     /// literal result sort Prop is a proposition for every term and universe
     /// substitution. The one positive entry lives only for this telescope walk.
@@ -726,7 +1003,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         check: bool,
     ) -> R<u32> {
         let w = self.whnf(xt)?;
-        let Val::Const { ci, li, spine } = self.vals[w as usize] else {
+        let Val::Const { ci, li, spine, .. } = self.vals[w as usize] else {
             return no();
         };
         if ci != sci {
@@ -778,7 +1055,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 }
                 // The constructor telescope takes the preceding field itself.
                 // Its type may never demand the field's normal form.
-                let f = if self.meta[xv as usize].whnf != NONE
+                let f = if self.meta[xv as usize].head() != NONE
                     || matches!(self.vals[xv as usize], Val::Local { .. })
                 {
                     self.proj(xv, j, sci)?
@@ -797,45 +1074,45 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.scratch_finish(res, [params])
     }
     pub(super) fn check_expr(&mut self, e: ExprId, ty: u32, env: u32) -> R<()> {
-        self.check_operand(e, ty, env, false).map(|_| ())
-    }
-
-    // Both successful results certify this check only. Some
-    // additionally returns the unforced argument ID for immediate use in
-    // this telescope, only at the identity argument universe instance.
-    // Only checking under lexical binders and checked lets enables supply.
-    // A type on an arbitrary evaluator substitution confers no such authority.
-    fn check_operand(&mut self, e: ExprId, ty: u32, env: u32, supply: bool) -> R<Option<u32>> {
         self.enter()?;
-        let r = (|| {
-            let node = self.exprs.get(e, self.b)?;
-            if supply && let Some(i) = node.bound_index() {
-                let binding = self.env_at(env, i)?;
-                // The same immutable entry supplies infer_inner's Bound
-                // premise and thunk's value. Evaluation-only entries with
-                // no type still need the ordinary inference route.
-                if binding.ty != NONE {
-                    if !self.defeq(binding.ty, ty)? {
-                        return no();
-                    }
-                    return Ok(Some(binding.val));
-                }
-            }
-            self.check_inner(e, ty, env, node)?;
-            Ok(None)
-        })();
+        let r = self
+            .exprs
+            .get(e, self.b)
+            .map_err(KErr::from)
+            .and_then(|node| self.check_inner(node, ty, env));
         self.leave();
         r
     }
-    fn check_inner(&mut self, e: ExprId, ty: u32, env: u32, node: Expression<'w>) -> R<()> {
+    // Applications, sorts and constants always synthesize their type. Send
+    // the borrowed row directly to checked inference. The cache requires
+    // a checked entry and conversion still uses the actual inferred type.
+    #[inline(always)]
+    fn check_inner(&mut self, node: Expression<'w>, ty: u32, env: u32) -> R<()> {
+        if node.is_application() || node.leaf_lookups().is_some() {
+            return self.synthesize_for_check(node, ty, env);
+        }
+        self.check_other(node, ty, env)
+    }
+    fn check_other(&mut self, node: Expression<'w>, ty: u32, env: u32) -> R<()> {
+        let e = node.id();
+        if let Some(index) = node.bound_index() {
+            let actual = self.env_at(env, index)?.ty();
+            if actual != NONE {
+                if actual == ty || self.defeq_types(actual, ty)? {
+                    return Ok(());
+                }
+                return no();
+            }
+        }
         let kind = node.kind(self.exprs, self.levels, self.b)?;
         match kind {
             ExprKind::Lambda(_, d, body, _) => {
-                let loose = self.exprs.get(e, self.b)?.loose_range();
+                let loose = node.loose_range();
                 let key = (e.slot(), if loose == 0 { 0 } else { env }, 0);
                 // A lambda already checked in this environment (DAG sharing)
                 // only needs its recorded type compared with this one.
-                let seen = matches!(self.infer_cache.get(&key), Some(&(_, true)));
+                let seen = self.infer_cache.get(&key).is_some_and(|t| t.checked());
+
                 let w = self.whnf(ty)?;
                 if !seen
                     && matches!(
@@ -847,7 +1124,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     self.sort_of(dt)?;
                     let dv = self.eval(d, env, 0)?;
                     let pd = self.binder_dom(w)?;
-                    if !self.defeq(dv, pd)? {
+                    if !self.defeq_types(dv, pd)? {
                         return no();
                     }
                     let x = self.open_local(dv)?;
@@ -878,7 +1155,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         &mut self.reserved,
                         &mut self.infer_cache,
                         key,
-                        (lt, true),
+                        Inferred::new(lt, true),
                     )?;
                     return Ok(());
                 }
@@ -906,11 +1183,24 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             _ => {}
         }
-        let t = self.infer(e, env, 0, true)?;
-        if self.defeq(t, ty)? { Ok(()) } else { no() }
+        self.synthesize_for_check(node, ty, env)
+    }
+
+    #[inline(always)]
+    fn synthesize_for_check(&mut self, node: Expression<'w>, ty: u32, env: u32) -> R<()> {
+        let t = self.infer_node(node, env, 0, true)?;
+        if t == ty || self.defeq_types(t, ty)? {
+            Ok(())
+        } else {
+            no()
+        }
     }
     #[inline]
     pub(super) fn cached_type(&self, v: u32) -> u32 {
+        self.cached_type_slot(v)
+    }
+    #[inline]
+    fn cached_type_slot(&self, v: u32) -> u32 {
         let Some(&page) = self.type_cache.directory.get((v >> 8) as usize) else {
             return NONE;
         };
@@ -1014,9 +1304,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     None => return Ok(None),
                 }
             }
-            Val::Const { ci, li, spine } => {
+            Val::Const { ci, li, spine, .. } => {
                 let t = self.const_type(ci, li)?;
-                match self.spine_type(t, spine, |s, sp| s.push(Val::Const { ci, li, spine: sp }))? {
+                match self.spine_type(t, spine, |s, sp| s.push(Val::constant(ci, li, sp)))? {
                     Some(t) => t,
                     None => return Ok(None),
                 }
@@ -1046,13 +1336,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let mut t = head_ty;
         let mut res = Ok(Some(()));
         for &s in &items {
-            let c = self.cells[s as usize];
-            let step = if c.tag() == 0 {
+            let c = self.cells.get(s);
+            let step = if c.tag == 0 {
                 self.pi_like(t).and_then(|w| self.instantiate(w, c.item))
             } else {
-                let prefix = c.prev();
-                rebuild(self, prefix)
-                    .and_then(|sv| self.proj_type(sv, t, c.tag() - 1, c.item, false))
+                let prefix = c.prev;
+                rebuild(self, prefix).and_then(|sv| self.proj_type(sv, t, c.tag - 1, c.item, false))
             };
             match step {
                 Ok(n) => t = n,
@@ -1082,7 +1371,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     /// Conservative: false only if value `v` provably does not depend on the
     /// local value `x`. Values created before `x` cannot depend on it.
-    fn mentions(&mut self, v: u32, x: u32) -> R<bool> {
+    pub(super) fn mentions(&mut self, v: u32, x: u32) -> R<bool> {
         let Val::Local { id: xid, .. } = self.vals[x as usize] else {
             return Ok(true);
         };
@@ -1152,19 +1441,19 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     // A lambda type reads an entry's declared type as well.
                     self.scratch_room(&mut stack, 2)?;
                     stack.push(n.val);
-                    if n.ty != NONE {
-                        stack.push(n.ty);
+                    if n.ty() != NONE {
+                        stack.push(n.ty());
                     }
                     env = n.parent;
                 }
                 let mut s = spine;
                 while s != 0 {
-                    let c = self.cells[s as usize];
-                    if c.tag() == 0 {
+                    let c = self.cells.get(s);
+                    if c.tag == 0 {
                         self.scratch_room(&mut stack, 1)?;
                         stack.push(c.item);
                     }
-                    s = c.prev();
+                    s = c.prev;
                 }
             }
             stack.clear();
@@ -1172,24 +1461,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
         })();
         self.scratch_finish(res, [stack])
     }
-    // Only ordinary application spines preserve the original Pi telescope.
-    // A projection can select an unrelated field even at identical arity.
-    fn result_key(&self, v: u32) -> Option<(u32, u32, u32)> {
-        let Val::Const { ci, li, mut spine } = self.vals[v as usize] else {
-            return None;
-        };
-        let len = self.cells[spine as usize].len;
-        if !(1..=8).contains(&len) {
-            return None;
-        }
-        for _ in 0..len {
-            let cell = self.cells[spine as usize];
-            if cell.tag() != 0 {
-                return None;
-            }
-            spine = cell.prev();
-        }
-        Some((ci, li, len))
+    fn is_prop_type(&mut self, ty: u32) -> R<bool> {
+        Ok(self.prop_status(ty)? == Some(true))
     }
     pub(super) fn is_proof(&mut self, v: u32) -> R<Option<u32>> {
         if matches!(
@@ -1203,39 +1476,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
         ) {
             return Ok(None);
         }
-        // Skipping inference inside a bounded probe can let much more
-        // expensive speculation fit before the probe aborts.
-        let key = if self.limit == u64::MAX {
-            self.result_key(v)
-        } else {
-            None
-        };
-        if let Some((ci, li, n)) = key
-            && let Some(&(_, cached)) = self.const_type.get(&(ci, li))
-            && n == cached
-        {
-            return Ok(None);
-        }
         let Some(t) = self.infer_value(v)? else {
             return Ok(None);
         };
-        let status = self.prop_status(t)?;
-        // Only admit applications whose actual type is already a Sort.
-        // This leaves inference for data-producing heads unchanged.
-        if status == Some(false)
-            && matches!(self.vals[t as usize], Val::Sort(_))
-            && let Some((ci, li, n)) = key
-            && let Some(&(ty, _)) = self.const_type.get(&(ci, li))
-            && self.explicit_proof_prefix(ty, (n - 1) as usize)?
-        {
-            // Substitution into the same explicit telescope preserves the
-            // result sort. No evidence of inequality or checking is inferred.
-            self.const_type
-                .get_mut(&(ci, li))
-                .ok_or(ResourceError::Invariant)?
-                .1 = n;
-        }
-        Ok((status == Some(true)).then_some(t))
+        Ok(self.is_prop_type(t)?.then_some(t))
     }
 
     // ---------- definitional equality (positive) ----------

@@ -47,7 +47,7 @@ impl<'r, 'd, R: Read, E: Copy> Stream<'r, 'd, R, E> {
     pub(crate) fn diagnostic_syntax(
         &self,
     ) -> (
-        &crate::syntax::names::Names,
+        &crate::syntax::names::Names<'static>,
         &crate::syntax::levels::Levels,
         &crate::syntax::expressions::Expressions,
     ) {

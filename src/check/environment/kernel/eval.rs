@@ -3,59 +3,110 @@
 use super::values::NeutralHead;
 use super::*;
 
-impl<'e, 'w> Kernel<'e, 'w> {
+// Only delay_probed publishes a suspension. It may later redirect to
+// its result, so keep the tag through both states. All other entries are
+// finished values and stay that way. The strict bound keeps even a tagged
+// ID below the vacant sentinel NONE. With larger IDs, zero disables the
+// shortcut and preserves every bit of the ID.
+pub(super) const RECIPE: u32 = if EnvNode::UNTYPED < 1 << 31 {
+    1 << 31
+} else {
+    0
+};
+
+// Keep the prefix already read for placement, nearest binder first.
+// Parent and value IDs are immutable for the lifetime of this graph.
+// A direct child stored in the annotation cannot change either field.
+// Only the first count slots belong to owner. Further reads resume at rest.
+pub(super) struct Bindings<const N: usize = { u32::BITS as usize }> {
+    owner: u32,
+    count: u32,
+    rest: u32,
+    values: [u32; N],
+}
+
+impl<const N: usize> Default for Bindings<N> {
+    fn default() -> Self {
+        Self {
+            owner: 0,
+            count: 0,
+            rest: 0,
+            values: [0; N],
+        }
+    }
+}
+
+impl<const N: usize> Bindings<N> {
     #[inline(always)]
+    pub(super) fn read(&mut self, envs: &[EnvNode], env: u32, end: u32) -> &[u32; N] {
+        let same = self.owner == env;
+
+        if !same {
+            self.owner = env;
+            self.rest = env;
+            self.count = 0;
+        }
+        if self.count < end {
+            let mut cursor = self.rest;
+            for value in &mut self.values[self.count as usize..end as usize] {
+                let node = envs[cursor as usize];
+                debug_assert_eq!(cursor == 0, node.val == NONE);
+                *value = node.val;
+                cursor = node.parent;
+            }
+            self.rest = cursor;
+            self.count = end;
+        }
+        &self.values
+    }
+}
+
+impl Bindings {
+    #[inline(always)]
+    fn project(&mut self, envs: &[EnvNode], env: u32, mut mask: u32) -> u32 {
+        self.read(envs, env, u32::BITS - mask.leading_zeros());
+        // Use the same order and mixing function as the parent walk.
+        // A digest only picks a bucket. same_bindings verifies every hit.
+        let mut digest = 0u32;
+        while mask != 0 {
+            digest = digest.wrapping_mul(0x9e37_79b1) ^ self.values[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
+        }
+        digest
+    }
+}
+
+impl<'e, 'w> Kernel<'e, 'w> {
+    #[inline(never)]
+    fn force_recipe(&mut self, v: u32) -> R<u32> {
+        let (e, env, li) = match self.vals[v as usize] {
+            Val::Delayed { e, env, li } => (e, env, li),
+            _ => return Err(ResourceError::Invariant.into()),
+        };
+        // Creating this suspension has already fixed the source, the normalized
+        // universe instance and every binding it reads. The memo points to this
+        // value whenever the key is representable. Following that same key here
+        // would return the very recipe we are forcing.
+        let node = self.exprs.get(e, self.b)?;
+        let kind = node.kind(self.exprs, self.levels, self.b)?;
+        self.enter()?;
+        let result = self.eval_inner(e, env, li, kind);
+        self.leave();
+        let result = result?;
+        self.vals[v as usize] = Val::Ind(result);
+        Ok(result)
+    }
+
+    #[inline]
     pub(super) fn force(&mut self, mut v: u32) -> R<u32> {
         loop {
             match self.vals[v as usize] {
                 Val::Ind(t) => v = t,
-                Val::Delayed {
-                    e,
-                    env,
-                    li,
-                    primary,
-                } => {
-                    let r = self.resume_primary(e, env, li, primary)?;
-                    self.vals[v as usize] = Val::Ind(r);
-                    v = r;
-                }
+                // Keep both unevaluated forms on the same out-of-line path.
+                Val::Delayed { .. } => v = self.force_recipe(v)?,
                 _ => return Ok(v),
             }
         }
-    }
-    // The marked row is still the primary lookup result. Binding IDs
-    // and source flags are immutable in the owning graph. A pending hit
-    // earns no completed-hit credit. Preserve get, operand observation,
-    // frame admission and the full application, redirecting only on success.
-    #[inline(never)]
-    fn resume_primary(&mut self, e: ExprId, env: u32, li: u32, primary: bool) -> R<u32> {
-        if !primary {
-            return self.eval(e, env, li);
-        }
-        let node = self.exprs.get(e, self.b)?;
-        let (f, a) = node
-            .application_operands(self.b)
-            .ok_or(ResourceError::Invariant)?;
-        self.enter()?;
-        let r = self.small_application(f, a, env, li);
-        self.leave();
-        r
-    }
-    // An enclosing miss can finish after a nested evaluation created a
-    // pending row for the very same key. That row must now consult the
-    // replacement, including any completed-hit accounting. All production
-    // insertions that may have nested work finish through this method.
-    #[inline]
-    pub(super) fn publish_evaluation(&mut self, value: u32, vacancy: Option<MemoVacancy>) -> R<()> {
-        let old = self
-            .memo
-            .insert_probed(value, vacancy, self.b, &mut self.reserved)?;
-        if old != NONE
-            && let Val::Delayed { primary, .. } = &mut self.vals[old as usize]
-        {
-            *primary = false;
-        }
-        Ok(())
     }
     /// PARAM covers every level in every descendant, including constant
     /// arguments and binder domains. If it is clear, substituting the
@@ -76,178 +127,366 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
     }
 
+    // Like source_eval_key, this walks at most 32 links per environment.
+    // The source fixes the positions. After matching universe instances,
+    // raw value IDs suffice for evaluation. Inference still needs types.
+    #[inline]
+    fn same_bindings(&self, node: Expression<'w>, mut a: u32, mut b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        let Some(mut mask) = node.plain_binding_mask() else {
+            return false;
+        };
+        while mask != 0 {
+            if a == 0 || b == 0 {
+                return false;
+            }
+            let left = self.envs[a as usize];
+            let right = self.envs[b as usize];
+            if mask & 1 != 0 && left.val != right.val {
+                return false;
+            }
+            a = left.parent;
+            b = right.parent;
+            if a == b {
+                break;
+            }
+            mask >>= 1;
+        }
+        true
+    }
+
+    #[inline]
+    fn nearby(&self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> Result<u32, usize> {
+        let at = (e.slot().wrapping_mul(0x9e37_79b9)
+            >> (u32::BITS - self.nearby_thunks.len().ilog2())) as usize;
+        let [old, scope, instance, value] = self.nearby_thunks[at];
+        let hit = old == e.slot()
+            && instance == li
+            && value != NONE
+            && self.same_bindings(node, scope, env);
+
+        if hit { Ok(value) } else { Err(at) }
+    }
+
+    #[inline]
+    fn remember_nearby(&mut self, at: usize, e: ExprId, env: u32, li: u32, value: u32) {
+        self.nearby_thunks[at] = [e.slot(), env, li, value];
+    }
+
+    #[inline(always)]
+    fn bound_value(&mut self, env: u32, index: u32) -> R<u32> {
+        let hit = self.bindings.owner == env && index < self.bindings.count;
+
+        if hit {
+            // This is the same short walk charged by env_at. The empty
+            // environment links to itself with a missing value.
+            self.steps_by(u64::from(index) + 1)?;
+            let value = self.bindings.values[index as usize];
+            if value == NONE {
+                return no();
+            }
+            return Ok(value);
+        }
+        Ok(self.env_at(env, index)?.val)
+    }
+
     /// A lazily evaluated argument; cheap forms are evaluated directly.
     #[inline(always)]
     pub(super) fn thunk(&mut self, e: ExprId, env: u32, li: u32) -> R<u32> {
         let node = self.exprs.get(e, self.b)?;
-        let bound = node.bound_index();
-        if let Some(index) = bound {
+        if let Some(index) = node.bound_index() {
             // kind() would observe exactly this read; preserve diagnostics too.
             self.b.observe(crate::resource::Event::TableLookups, 1);
-            return Ok(self.env_at(env, index)?.val);
+            return self.bound_value(env, index);
+        }
+        if let Some(lookups) = node.leaf_lookups() {
+            let li = self.evaluation_instance(node, li);
+            return self.eval_leaf(e, li, node, lookups);
+        }
+        if node.is_application() {
+            self.b.observe(crate::resource::Event::TableLookups, 1);
+            return self.source_value(e, env, li, node, false);
         }
         self.thunk_general(e, env, li, node)
     }
-    /// Same source/node identity as the caller. No fresh get or cache scope.
+
+    // Both demand modes use the same source, bindings and universe key.
+    // A strict hit must still follow the stored recipe to its result.
+    #[inline(always)]
+    fn source_value(
+        &mut self,
+        e: ExprId,
+        env: u32,
+        li: u32,
+        node: Expression<'w>,
+        strict: bool,
+    ) -> R<u32> {
+        debug_assert!(!strict || node.is_application());
+        let li = self.evaluation_instance(node, li);
+        let env = if node.loose_range() == 0 { 0 } else { env };
+        let at = match self.nearby(e, env, li, node) {
+            Ok(v) if strict => {
+                self.b.observe(crate::resource::Event::TableLookups, 1);
+                return self.force(v);
+            }
+            Ok(v) => return Ok(v),
+            Err(at) => at,
+        };
+        let value = self.source_miss(e, env, li, node, strict)?;
+        self.remember_nearby(at, e, env, li, value);
+        Ok(value)
+    }
+
+    // Only strict requests and bounded neutral trees can evaluate now.
+    // Check readiness and charge the binding walk before refining a key.
+    // Other requests may reuse a value or create a suspension.
+    #[inline(never)]
+    fn source_miss(
+        &mut self,
+        e: ExprId,
+        env: u32,
+        li: u32,
+        node: Expression<'w>,
+        strict: bool,
+    ) -> R<u32> {
+        // Only a bounded open constant spine can take the early
+        // construction route. Never force a closed proof or let this way.
+        let ready = strict
+            || (node.loose_range() != 0
+                && node.bounded_constant_application()
+                && self.has_reuse_headroom())
+            || match node.neutral_application_reads() {
+                Some(reads) => self.ready_function_bindings(env, reads)?,
+                None => false,
+            };
+        let operands = if ready {
+            Some(
+                node.application_operands(self.b)
+                    .ok_or(ResourceError::Invariant)?,
+            )
+        } else {
+            None
+        };
+        let probe = self.probe_source(e, env, li, node, node.loose_range())?;
+        match operands {
+            Some((f, a)) => self.eval_probed(e, env, li, ExprKind::App(f, a), probe),
+            None => self.delay_probed(e, env, li, probe),
+        }
+    }
+
     #[inline(never)]
     fn thunk_general(&mut self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> R<u32> {
-        // Return an existing value directly for constants and sorts.
-        // Other forms still use their ordinary delay or evaluation rule.
-        if node.is_constant() || node.is_sort() {
-            return self.eval_atom(e, li, node);
-        }
-        if node.is_application() {
-            // Delaying an application does not use its operands. Keep the
-            // lookup observation made by kind() and decode them on demand.
-            self.b.observe(crate::resource::Event::TableLookups, 1);
-        } else {
-            let kind = node.kind(self.exprs, self.levels, self.b)?;
-            match kind {
-                ExprKind::Bound(i) => return Ok(self.env_at(env, i)?.val),
-                ExprKind::Sort(_)
-                | ExprKind::Constant(..)
-                | ExprKind::Lambda(..)
-                | ExprKind::Pi(..)
-                | ExprKind::Natural(_)
-                | ExprKind::String(_) => return self.eval_decoded(e, env, li, node, kind),
-                _ => {}
+        let kind = node.kind(self.exprs, self.levels, self.b)?;
+        match kind {
+            ExprKind::Lambda(..)
+            | ExprKind::Pi(..)
+            | ExprKind::Natural(_)
+            | ExprKind::String(_) => {
+                let li = self.evaluation_instance(node, li);
+                self.eval_memoized(e, env, li, node, kind)
             }
+            _ => self.source_value(e, env, li, node, false),
         }
-        let li = self.evaluation_instance(node, li);
-        let loose = node.loose_range();
-        let exact = self.source_memo_key(e, node, env, loose, li);
-        let (_, _, kt, k1, k2) = exact;
-        let (cached, mut vacancy) = self.memo.probe(&exact);
-        if let Some(v) = cached {
-            return Ok(v);
+    }
+    fn ready_function_bindings(&mut self, env: u32, mut reads: u32) -> R<bool> {
+        if reads == 0 {
+            return Ok(true);
         }
-        let mut direct = vacancy.is_some();
-        // Only eligible ranges can produce a second key. The selected key
-        // owns the recipe without a raw-environment alias.
-        if kt == 3 && k2 == 0 && (3..=MAX_EVAL_READ_RANGE).contains(&loose) {
-            let refined = self.evaluation_read_key(e, env, loose, node.has_free(), (kt, k1, k2))?;
-            if refined != (kt, k1, k2) {
-                let mkey = (e.slot(), li, refined.0, refined.1, refined.2);
-                let (cached, slot) = self.memo.probe(&mkey);
-                if let Some(v) = cached {
-                    return Ok(v);
+        // Charge the original walk, including gaps. The following
+        // memo probe can reuse this immutable prefix.
+        let end = u32::BITS - reads.leading_zeros();
+        self.steps_by(u64::from(end))?;
+        let bindings = self.bindings.read(&self.envs, env, end);
+        while reads != 0 {
+            let id = bindings[reads.trailing_zeros() as usize];
+            if id == NONE
+                || !matches!(
+                    self.vals[id as usize],
+                    Val::Const { .. } | Val::Local { .. }
+                )
+            {
+                return Ok(false);
+            }
+            reads &= reads - 1;
+        }
+        Ok(true)
+    }
+    // Direct evaluation and suspension must select the same key. The
+    // refined read set, when different, owns the result without a second
+    // entry for the full environment.
+    #[inline(always)]
+    pub(super) fn probe_source(
+        &mut self,
+        e: ExprId,
+        env: u32,
+        li: u32,
+        node: Expression<'w>,
+        loose: u32,
+    ) -> R<MemoProbe> {
+        // Zero, one and two contiguous reads already fit in a memo key.
+        // For wider scopes the source fixes the selected positions.
+        // If the first and last selected positions cover every read,
+        // the two value IDs are an exact key, even with gaps. A single
+        // read supplies both words. NONE denotes a missing binder and
+        // must stay on the path that verifies the original environment.
+        if loose <= 2 {
+            let (tag, v0, v1) = self.ekey(env, loose);
+            return Ok(self.memo.probe(&(e.slot(), li, tag, v0, v1)));
+        }
+        if let Some(bits) = node.plain_binding_mask() {
+            if bits.count_ones() <= 2 {
+                let values = self.bindings.read(&self.envs, env, loose);
+                let first = values[bits.trailing_zeros() as usize];
+                let last = values[(loose - 1) as usize];
+                if last != NONE {
+                    return Ok(self.memo.probe(&(e.slot(), li, 2, first, last)));
                 }
-                vacancy = slot;
-                direct = false;
+            }
+            let digest = self.bindings.project(&self.envs, env, bits);
+            return Ok(self.memo.source_recipe(e.slot(), li, env, digest, |old| {
+                self.same_bindings(node, old, env)
+            }));
+        }
+        // The short exact masks were handled above. For wide, free or
+        // metadata-bearing input start with the entire environment.
+        let fallback = (3, env, 0);
+        let first = self.memo.probe(&(e.slot(), li, 3, env, 0));
+        if loose > MAX_EVAL_READ_RANGE
+            && matches!(first, MemoProbe::Miss(Some(_)))
+            && node.is_application()
+            && !node.has_free()
+        {
+            return self.distant_probe(e, env, li, first);
+        }
+        if matches!(first, MemoProbe::Miss(_)) && loose <= MAX_EVAL_READ_RANGE {
+            let refined = self.evaluation_read_key(e, env, loose, node.has_free(), fallback)?;
+            if refined != fallback {
+                return Ok(self
+                    .memo
+                    .probe(&(e.slot(), li, refined.0, refined.1, refined.2)));
             }
         }
-        let env = if loose == 0 { 0 } else { env };
+        Ok(first)
+    }
+    #[inline(always)]
+    fn delay_probed(&mut self, e: ExprId, env: u32, li: u32, probe: MemoProbe) -> R<u32> {
+        let vacancy = match probe {
+            MemoProbe::Hit(v) => {
+                self.restored_hits = self
+                    .restored_hits
+                    .saturating_add(u64::from(((v & !RECIPE) as usize) < self.restored_end));
+                return Ok(v & !RECIPE);
+            }
+            MemoProbe::Miss(place) => place,
+        };
         // Delayed values have no structural interner key.
-        // A refined lookup may charge work. A context-dependent instance
-        // may normalize differently. Both need the original evaluator.
-        // The new ID cannot escape until the insertion below succeeds.
-        let primary =
-            direct && node.is_application() && (li == 0 || node.has_param() || node.has_free());
-        let v = self.push_fresh(
-            Val::Delayed {
-                e,
-                env,
-                li,
-                primary,
-            },
-            None,
-        )?;
-        self.publish_evaluation(v, vacancy)?;
+        let v = self.push_fresh(Val::Delayed { e, env, li }, None)?;
+        self.memo
+            .insert_probed(v | RECIPE, vacancy, self.b, &mut self.reserved)?;
         Ok(v)
     }
-    #[inline(never)]
     pub(super) fn eval(&mut self, e: ExprId, env: u32, li: u32) -> R<u32> {
         let node = self.exprs.get(e, self.b)?;
-        if let Some((f, a)) = node.application_operands(self.b) {
-            return self.eval_memoized(
-                e,
-                env,
-                self.evaluation_instance(node, li),
-                node,
-                |k, env, li| k.small_application(f, a, env, li),
-            );
-        }
         self.eval_node(e, env, li, node)
     }
+
+    /// The borrowed row must describe e in this immutable expression store.
     #[inline(always)]
-    fn eval_node(&mut self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> R<u32> {
-        if node.is_constant() || node.is_sort() {
-            return self.eval_atom(e, li, node);
+    pub(super) fn eval_node(
+        &mut self,
+        e: ExprId,
+        env: u32,
+        li: u32,
+        node: Expression<'w>,
+    ) -> R<u32> {
+        if node.is_application() {
+            return self.source_value(e, env, li, node, true);
         }
-        if let Some(index) = node.bound_index() {
-            // Same inline operand and observation as kind(). Unlike a
-            // bound argument in thunk(), evaluating the head forces it.
+        self.eval_head(e, env, li, node)
+    }
+    #[inline(always)]
+    fn eval_head(&mut self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> R<u32> {
+        if let Some(lookups) = node.leaf_lookups() {
+            let instance = self.evaluation_instance(node, li);
+            self.eval_leaf(e, instance, node, lookups)
+        } else if let Some(index) = node.bound_index() {
             self.b.observe(crate::resource::Event::TableLookups, 1);
-            let v = self.env_at(env, index)?.val;
-            return self.force(v);
+            let v = self.bound_value(env, index)?;
+            self.force(v)
+        } else {
+            self.eval_other_head(e, env, li, node)
         }
-        self.eval_general(e, env, li, node)
     }
 
-    #[inline(never)]
-    fn eval_general(&mut self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> R<u32> {
-        let kind = node.kind(self.exprs, self.levels, self.b)?;
-        self.eval_decoded(e, env, li, node, kind)
-    }
-
-    // Uses the original memo ID before any redirect is followed.
-    // Only completed evaluation hits can influence the capture allowance.
-    #[inline]
-    fn record_completed_hit(&mut self, v: u32) {
-        self.restored_hits = self
-            .restored_hits
-            .saturating_add(u64::from((v as usize) < self.restored_end));
-    }
-
-    // Same graph, source slot and evaluation instance as eval_decoded.
-    // Sorts and constants have no term bindings and never own a delayed
-    // row. Only a successful kind() and eval_inner can publish this
-    // source/instance. Resolved levels and their owners cannot change
-    // while this graph remains live.
+    // Sorts and constants are closed and always evaluated directly.
+    // Neither cache can contain a suspension for them. A hit identifies
+    // the same successfully decoded row and normalized universe instance.
     #[inline(always)]
-    fn eval_atom(&mut self, e: ExprId, li: u32, node: Expression<'w>) -> R<u32> {
-        let li = self.evaluation_instance(node, li);
-        let key = (e.slot(), li, 0, 0, 0);
+    fn eval_leaf(&mut self, e: ExprId, li: u32, node: Expression<'w>, lookups: u64) -> R<u32> {
         debug_assert_eq!(node.loose_range(), 0);
-        let (cached, vacancy) = self.memo.probe(&key);
-        if let Some(v) = cached {
-            // kind() always observes one read, plus resolve_slot for a Sort.
-            self.b.observe(
-                crate::resource::Event::TableLookups,
-                1 + u64::from(node.is_sort()),
-            );
-            debug_assert!(matches!(
-                (node.is_sort(), self.vals[v as usize]),
-                (true, Val::Sort(_)) | (false, Val::Const { spine: 0, .. })
-            ));
-            self.record_completed_hit(v);
-            return Ok(v);
-        }
-        self.eval_atom_miss(e, li, node, vacancy)
-    }
+        let at = (e.slot().wrapping_add(li.wrapping_mul(0x9e37_79b9)) as usize) & 127;
+        let (source, instance, value) = self.leaf_results[at];
+        let hit = source == e.slot() && instance == li && value != NONE;
 
+        if hit {
+            self.b
+                .observe(crate::resource::Event::TableLookups, lookups);
+            self.restored_hits = self
+                .restored_hits
+                .saturating_add(u64::from((value as usize) < self.restored_end));
+            return Ok(value);
+        }
+        self.eval_leaf_miss(e, li, node, lookups, at)
+    }
+    // Keep decoding and publication out of the inlined leaf hit path.
     #[inline(never)]
-    fn eval_atom_miss(
+    fn eval_leaf_miss(
         &mut self,
         e: ExprId,
         li: u32,
         node: Expression<'w>,
-        vacancy: Option<MemoVacancy>,
+        lookups: u64,
+        at: usize,
     ) -> R<u32> {
-        let kind = node.kind(self.exprs, self.levels, self.b)?;
-        self.enter()?;
-        let result = self.eval_inner(e, 0, li, kind);
-        self.leave();
-        let v = result?;
-        self.publish_evaluation(v, vacancy)?;
-        Ok(v)
+        let key = (e.slot(), li);
+        let (place, found) = self.memo.leaves.probe(key);
+        let cached = (found != NONE).then_some(found);
+
+        let value = match cached {
+            Some(v) => {
+                self.b
+                    .observe(crate::resource::Event::TableLookups, lookups);
+                self.restored_hits = self
+                    .restored_hits
+                    .saturating_add(u64::from((v as usize) < self.restored_end));
+                debug_assert!(matches!(
+                    self.vals[v as usize],
+                    Val::Sort(_) | Val::Const { spine: 0, .. }
+                ));
+                v
+            }
+            None => {
+                let kind = node.kind(self.exprs, self.levels, self.b)?;
+                self.enter()?;
+                let result = self.eval_inner(e, 0, li, kind);
+                self.leave();
+                let v = result?;
+                if e.slot() < 1 << 31 && li < MEMO_LEVEL_INSTANCES {
+                    self.memo
+                        .leaves
+                        .insert(place, key, v, self.b, &mut self.reserved)?;
+                }
+                v
+            }
+        };
+
+        self.leaf_results[at] = (e.slot(), li, value);
+        Ok(value)
     }
-    /// The decoded view borrows only the immutable expression store. It is
-    /// consumed in this call, never retained in a value or across retirement.
-    /// Construction contract: e, node and kind describe the same source slot
-    /// in self.exprs; lifetimes alone do not prove their identity correspondence.
     #[inline(always)]
-    fn eval_decoded(
+    fn eval_memoized(
         &mut self,
         e: ExprId,
         env: u32,
@@ -255,7 +494,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
         node: Expression<'w>,
         kind: ExprKind<'w>,
     ) -> R<u32> {
-        let li = self.evaluation_instance(node, li);
         let loose = node.loose_range();
         // Variables and closures need neither the memo nor a decode later.
         match kind {
@@ -283,58 +521,59 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             _ => {}
         }
-        self.eval_memoized(e, env, li, node, |k, env, li| {
-            k.eval_inner(e, env, li, kind)
-        })
+        let probe = self.probe_source(e, env, li, node, loose)?;
+        let env = if loose == 0 { 0 } else { env };
+        self.eval_probed(e, env, li, kind, probe)
     }
-
-    // Applications have no fallible side data. Both entries use the
-    // same source slot, expression view and normalized instance. A hit
-    // skips the continuation unless it owns a pending computation.
     #[inline(always)]
-    fn eval_memoized(
+    fn eval_probed(
         &mut self,
         e: ExprId,
         env: u32,
         li: u32,
-        node: Expression<'w>,
-        evaluate: impl FnOnce(&mut Self, u32, u32) -> R<u32>,
+        kind: ExprKind<'w>,
+        probe: MemoProbe,
     ) -> R<u32> {
-        let loose = node.loose_range();
-        let exact = self.source_memo_key(e, node, env, loose, li);
-        let (_, _, kt, k1, k2) = exact;
-        let (mut cached, mut vacancy) = self.memo.probe(&exact);
-        if cached.is_none() && kt == 3 && k2 == 0 && (3..=MAX_EVAL_READ_RANGE).contains(&loose) {
-            let (kt, k1, k2) =
-                self.evaluation_read_key(e, env, loose, node.has_free(), (kt, k1, k2))?;
-            let mkey = (e.slot(), li, kt, k1, k2);
-            if mkey != exact {
-                (cached, vacancy) = self.memo.probe(&mkey);
+        let env = if let MemoProbe::Hit(entry) = probe {
+            self.restored_hits = self
+                .restored_hits
+                .saturating_add(u64::from(((entry & !RECIPE) as usize) < self.restored_end));
+            if entry < RECIPE {
+                debug_assert!(!matches!(
+                    self.vals[entry as usize],
+                    Val::Delayed { .. } | Val::Ind(_)
+                ));
+                return Ok(entry);
             }
-        }
-        let env = if loose == 0 { 0 } else { env };
-        let mut pending = NONE;
-        if let Some(v) = cached {
+            let v = entry & !RECIPE;
+            // A matching scope can hold this very recipe in a binding
+            // that the expression ignores. Redirect only to the result
+            // evaluated in the original capture, as in force_recipe.
             match self.vals[v as usize] {
-                // The cached thunk is this very evaluation: run it once and
-                // redirect the thunk to the result.
-                Val::Delayed { .. } => pending = v,
-                _ => {
-                    self.record_completed_hit(v);
-                    return self.force(v);
-                }
+                Val::Delayed { env, .. } => env,
+                _ => return self.force(v),
             }
-        }
+        } else {
+            env
+        };
         self.enter()?;
-        let r = evaluate(self, env, li);
+        let r = match kind {
+            ExprKind::App(f, a) => self.small_application(f, a, env, li),
+            _ => self.eval_inner(e, env, li, kind),
+        };
         self.leave();
         let r = r?;
-        if pending != NONE {
-            // The memo already maps this key to the thunk, now redirected to
-            // its value: no second write is needed.
-            self.vals[pending as usize] = Val::Ind(r);
-        } else {
-            self.publish_evaluation(r, vacancy)?;
+        debug_assert!(!matches!(
+            self.vals[r as usize],
+            Val::Delayed { .. } | Val::Ind(_)
+        ));
+        match probe {
+            // A cached suspension already owns this key.
+            MemoProbe::Hit(v) => self.vals[(v & !RECIPE) as usize] = Val::Ind(r),
+            MemoProbe::Miss(slot) => {
+                self.memo
+                    .insert_probed(r, slot, self.b, &mut self.reserved)?
+            }
         }
         Ok(r)
     }
@@ -364,7 +603,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 }
                 if ls.len() > LEVEL_ARGS {
                     let li = self.wide_instance(ci, ls, li)?;
-                    return self.push(Val::Const { ci, li, spine: 0 });
+                    return self.push(Val::constant(ci, li, 0));
                 }
                 let mut buf = [LevelId::ZERO; LEVEL_ARGS];
                 for (slot, &l) in buf.iter_mut().zip(ls) {
@@ -373,7 +612,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 }
                 let levels = &buf[..ls.len()];
                 let li = self.intern_li(ci, levels)?;
-                self.push(Val::Const { ci, li, spine: 0 })
+                self.push(Val::constant(ci, li, 0))
             }
             ExprKind::App(first_f, first_a) => self.small_application(first_f, first_a, env, li),
             ExprKind::Lambda(_, d, body, _) => self.push(Val::Lam(Clo {
@@ -403,143 +642,56 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 self.nat(lit)
             }
             ExprKind::String(_) => self.push(Val::Str(e)),
-            ExprKind::ByteArray(bytes) => self.expand_bytes(bytes),
             _ => no(),
         }
     }
-    // Same source argument order, decoded head and original thunk identities.
-    // Stack-only until the ninth argument; spill owns/recycles its charged buffer.
+    // Each suffix fits one neutral sequence. A longer prefix is itself an
+    // application in the same source environment. Evaluate it through the
+    // ordinary exact memo before preparing the suffix, in argument order.
     fn small_application(&mut self, first_f: ExprId, first_a: ExprId, env: u32, li: u32) -> R<u32> {
         let mut slots = [0u32; 8];
         let mut start = slots.len() - 1;
         slots[start] = first_a.slot();
         let mut head = first_f;
-        loop {
+        let f = loop {
             let node = self.exprs.get(head, self.b)?;
-            if let Some((function, argument)) = node.application_operands(self.b) {
-                if start == 0 {
-                    // The spilled path gathers outermost arguments first.
-                    slots.reverse();
-                    return self.spilled_application(&slots, function, argument, env, li);
-                }
-                start -= 1;
-                slots[start] = argument.slot();
-                head = function;
-            } else {
-                let f = self.eval_node(head, env, li, node)?;
-                let args = &mut slots[start..];
-                for slot in args.iter_mut() {
-                    *slot = self.thunk(ExprId::from_stored_original(*slot), env, li)?;
-                }
-                return self.apply_many(f, args);
+            if start == 0 {
+                break self.eval_node(head, env, li, node)?;
             }
-        }
-    }
-    fn spilled_application(
-        &mut self,
-        prefix: &[u32],
-        first_f: ExprId,
-        first_a: ExprId,
-        env: u32,
-        li: u32,
-    ) -> R<u32> {
-        let mut args = self.scratch.pop().unwrap_or_default();
-        args.clear();
-        let res = (|| {
-            self.scratch_room(&mut args, prefix.len() + 1)?;
-            args.values.extend_from_slice(prefix);
-            args.push(first_a.slot());
-            let mut head = first_f;
-            let node = loop {
-                let node = self.exprs.get(head, self.b)?;
-                if let Some((function, argument)) = node.application_operands(self.b) {
-                    self.scratch_room(&mut args, 1)?;
-                    args.push(argument.slot());
-                    head = function;
-                } else {
-                    break node;
-                }
+            let Some((function, argument)) = node.application_operands(self.b) else {
+                break self.eval_head(head, env, li, node)?;
             };
-            let f = self.eval_node(head, env, li, node)?;
-            args.reverse();
-            for slot in args.iter_mut() {
-                *slot = self.thunk(ExprId::from_stored_original(*slot), env, li)?;
-            }
-            self.apply_many(f, &args)
-        })();
-        self.scratch_finish(res, [args])
-    }
-    pub(super) fn byte_symbols(&mut self) -> R<[NameId; 7]> {
-        self.env
-            .byte_symbols(self.before, self.formation, self.names, self.b)?
-            .ok_or(KErr::Abort)
-    }
+            start -= 1;
+            slots[start] = argument.slot();
+            head = function;
+        };
+        let args = &mut slots[start..];
 
-    /// The exact checked closure fixes every constructor, its
-    /// universe arguments, and UInt8.ofNat : Nat → UInt8. No observer
-    /// result is assumed. Evaluation is delayed by thunk_general and
-    /// memoized by the ordinary source memo. Only this expansion shares
-    /// element applications, keyed exactly by their closed byte value.
-    #[inline(never)]
-    fn expand_bytes(&mut self, bytes: &[u8]) -> R<u32> {
-        let [_, uint, convert, nil, cons, array, wrap] = self.byte_symbols()?;
-        let ty_ci = self.const_info(uint)?;
-        let of_nat = self.const_info(convert)?;
-        let nil = self.const_info(nil)?;
-        let cons = self.const_info(cons)?;
-        let array = self.const_info(array)?;
-        let wrap = self.const_info(wrap)?;
-        self.b.charge_work(256 + bytes.len() as u64)?;
-        let zero = self.canon_level(LevelId::ZERO)?;
-        let nil_li = self.intern_li(nil, &[zero])?;
-        let cons_li = self.intern_li(cons, &[zero])?;
-        let array_li = self.intern_li(array, &[zero])?;
-        let ty = self.push(Val::Const {
-            ci: ty_ci,
-            li: 0,
-            spine: 0,
-        })?;
-        let type_arg = self.cell(0, ty, 0)?;
-        let mut tail = self.push(Val::Const {
-            ci: nil,
-            li: nil_li,
-            spine: type_arg,
-        })?;
-        let mut elements = [NONE; 256];
-        for &byte in bytes.iter().rev() {
-            self.step()?;
-            let element = &mut elements[usize::from(byte)];
-            if *element == NONE {
-                let lit = self.nat(NatLit::Small(u64::from(byte)))?;
-                let spine = self.cell(0, lit, 0)?;
-                *element = self.push(Val::Const {
-                    ci: of_nat,
-                    li: 0,
-                    spine,
-                })?;
-            }
-            let head = self.cell(type_arg, *element, 0)?;
-            let spine = self.cell(head, tail, 0)?;
-            tail = self.push(Val::Const {
-                ci: cons,
-                li: cons_li,
-                spine,
-            })?;
+        for slot in args.iter_mut() {
+            *slot = self.thunk(ExprId::from_stored_original(*slot), env, li)?;
         }
-        let spine = self.cell(type_arg, tail, 0)?;
-        let field = self.push(Val::Const {
-            ci: array,
-            li: array_li,
-            spine,
-        })?;
-        let spine = self.cell(0, field, 0)?;
-        self.push(Val::Const {
-            ci: wrap,
-            li: 0,
-            spine,
-        })
+        // Evaluation has already forced f. A neutral value cannot
+        // change while its arguments are built. Apply the whole
+        // short spine in one operation, with the same span charge
+        // and ordered result identities as apply_many.
+        self.application_span(args.len() as u64 + 1)?;
+        let (head, prev) = match self.vals[f as usize] {
+            Val::Const { ci, li, spine, .. } => (NeutralHead::Constant(ci, li), spine),
+            Val::Local { id, spine } => (NeutralHead::Local(id), spine),
+            _ => return self.apply_admitted(f, args),
+        };
+        self.append_neutral(f, head, prev, args)
     }
 
+    #[inline(never)]
+    fn eval_other_head(&mut self, e: ExprId, env: u32, li: u32, node: Expression<'w>) -> R<u32> {
+        debug_assert!(
+            !node.is_application() && node.bound_index().is_none() && node.leaf_lookups().is_none()
+        );
+        let li = self.evaluation_instance(node, li);
+        let kind = node.kind(self.exprs, self.levels, self.b)?;
+        self.eval_memoized(e, env, li, node, kind)
+    }
     /// Expand a string literal to `String.ofList [Char.ofNat c₁, …]` under the
     /// committed String certificate, as the existing route does.
     pub(super) fn expand_str(&mut self, e: ExprId) -> R<u32> {
@@ -580,41 +732,21 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let zero = self.canon_level(LevelId::ZERO)?;
         let list_li_nil = self.intern_li(nil_ci, &[zero])?;
         let list_li_cons = self.intern_li(cons_ci, &[zero])?;
-        let char_ty = self.push(Val::Const {
-            ci: char_ci,
-            li: 0,
-            spine: 0,
-        })?;
+        let char_ty = self.push(Val::constant(char_ci, 0, 0))?;
         let nil_spine = self.cell(0, char_ty, 0)?;
-        let mut tail = self.push(Val::Const {
-            ci: nil_ci,
-            li: list_li_nil,
-            spine: nil_spine,
-        })?;
+        let mut tail = self.push(Val::constant(nil_ci, list_li_nil, nil_spine))?;
         for c in text.chars().rev().map(u32::from) {
             self.step()?;
             let lit = self.nat(NatLit::Small(u64::from(c)))?;
             let ch_spine = self.cell(0, lit, 0)?;
-            let ch = self.push(Val::Const {
-                ci: of_nat_ci,
-                li: 0,
-                spine: ch_spine,
-            })?;
+            let ch = self.push(Val::constant(of_nat_ci, 0, ch_spine))?;
             let s1 = self.cell(0, char_ty, 0)?;
             let s2 = self.cell(s1, ch, 0)?;
             let s3 = self.cell(s2, tail, 0)?;
-            tail = self.push(Val::Const {
-                ci: cons_ci,
-                li: list_li_cons,
-                spine: s3,
-            })?;
+            tail = self.push(Val::constant(cons_ci, list_li_cons, s3))?;
         }
         let sp = self.cell(0, tail, 0)?;
-        let v = self.push(Val::Const {
-            ci: of_list_ci,
-            li: 0,
-            spine: sp,
-        })?;
+        let v = self.push(Val::constant(of_list_ci, 0, sp))?;
         map_put(
             self.b,
             &mut self.reserved,
@@ -641,7 +773,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     /// Apply `f` to several arguments, peeling consecutive lambdas into one
     /// environment extension instead of building a closure per beta step.
-    pub(super) fn apply_many(&mut self, mut f: u32, args: &[u32]) -> R<u32> {
+    pub(super) fn apply_many(&mut self, f: u32, args: &[u32]) -> R<u32> {
         // Admit the known span once, before forcing or mutation.
         // The monotone index covers lambda peeling and remaining-spine loops;
         // nested reductions retain their own independent charges.
@@ -650,6 +782,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
             .checked_add(1)
             .ok_or(ResourceError::Counter)?;
         self.application_span(work)?;
+        self.apply_admitted(f, args)
+    }
+
+    /// The caller has charged the entire application, including this
+    /// suffix, before evaluating the body of any consumed lambdas.
+    pub(super) fn apply_admitted(&mut self, mut f: u32, args: &[u32]) -> R<u32> {
         let mut i = 0;
         while i < args.len() {
             f = self.force(f)?;
@@ -662,9 +800,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         match self
                             .exprs
                             .get(body, self.b)?
-                            .kind(self.exprs, self.levels, self.b)?
+                            .lambda_operands(self.exprs, self.b)?
                         {
-                            ExprKind::Lambda(_, _, inner, _) => {
+                            Some((_, inner)) => {
                                 env = self.env_push(env, args[i], NONE)?;
                                 i += 1;
                                 body = inner;
@@ -675,10 +813,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     f = self.eval(body, env, c.li)?;
                 }
                 Val::Local { id, spine } => {
-                    return self.apply_neutral_slice(NeutralHead::Local(id), spine, &args[i..]);
+                    return self.append_neutral(f, NeutralHead::Local(id), spine, &args[i..]);
                 }
-                Val::Const { ci, li, spine } => {
-                    return self.apply_neutral_slice(
+                Val::Const { ci, li, spine, .. } => {
+                    return self.append_neutral(
+                        f,
                         NeutralHead::Constant(ci, li),
                         spine,
                         &args[i..],
@@ -701,6 +840,27 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         Ok(f)
     }
+    // f is the forced head with this existing spine. Keep the complete
+    // suffix together for sequence interning, even after peeling lambdas.
+    #[inline]
+    fn append_neutral(
+        &mut self,
+        f: u32,
+        head: NeutralHead,
+        mut spine: u32,
+        args: &[u32],
+    ) -> R<u32> {
+        // Index retirement stops insertion. The suffix still forms one run.
+        if (2..=8).contains(&args.len()) {
+            return self.extend_sequence(f, head, spine, args);
+        }
+        let (&last, prefix) = args.split_last().ok_or(ResourceError::Invariant)?;
+        for &a in prefix {
+            spine = self.cell(spine, a, 0)?;
+        }
+        self.extend_neutral(head, spine, last, 0)
+    }
+
     pub(super) fn apply(&mut self, mut f: u32, a: u32) -> R<u32> {
         f = self.force(f)?;
         loop {
@@ -712,7 +872,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 Val::Local { id, spine } => {
                     return self.extend_neutral(NeutralHead::Local(id), spine, a, 0);
                 }
-                Val::Const { ci, li, spine } => {
+                Val::Const { ci, li, spine, .. } => {
                     return self.extend_neutral(NeutralHead::Constant(ci, li), spine, a, 0);
                 }
                 Val::Proj { x, idx, sci } => {
@@ -760,16 +920,16 @@ impl<'e, 'w> Kernel<'e, 'w> {
             && let Some(ind) = self.const_view(sci)?.ind
         {
             let at = ind.nparams + idx;
-            let len = self.cells[spine as usize].len;
+            let len = self.cells.get(spine).len;
             if at >= len {
                 return Ok(None);
             }
             let mut s = spine;
             for _ in 0..(len - 1 - at) {
-                s = self.cells[s as usize].prev();
+                s = self.cells.get(s).prev;
             }
-            let c = self.cells[s as usize];
-            return Ok((c.tag() == 0).then_some(c.item));
+            let c = self.cells.get(s);
+            return Ok((c.tag == 0).then_some(c.item));
         }
         Ok(None)
     }
@@ -788,30 +948,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             };
             // Preserve the full projection-free-spine check. Admit its known
             // passes even when source normalization and scratch capacity are warm.
-            self.steps_by(u64::from(self.cells[spine as usize].len) + 1)?;
-            let len = self.cells[spine as usize].len;
-            // A warm top buffer would be popped, cleared, admitted without
-            // growth and returned to the same available pool slot. Its prior
-            // contents never survive reuse. All cold/error paths stay intact.
-            if self.scratch.last().is_some_and(|b| b.slots >= len as usize)
-                && let Some(at) = ind.nparams.checked_add(idx)
-            {
-                let mut cursor = spine;
-                let mut field = None;
-                // Each parent has length one less. Validate every tag, even
-                // before and after the selected argument, before returning.
-                while cursor != 0 {
-                    let cell = self.cells[cursor as usize];
-                    if cell.tag() != 0 {
-                        return no();
-                    }
-                    if cell.len - 1 == at {
-                        field = Some(cell.item);
-                    }
-                    cursor = cell.prev();
-                }
-                return field.map_or_else(no, Ok);
-            }
+            self.steps_by(u64::from(self.cells.get(spine).len) + 1)?;
             let args = self.spine_args(spine)?;
             let field = args.get((ind.nparams + idx) as usize).copied();
             self.recycle(args)?;
@@ -821,7 +958,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             Val::Local { id, spine } => {
                 self.extend_neutral(NeutralHead::Local(id), spine, sci, idx + 1)
             }
-            Val::Const { ci, li, spine } => {
+            Val::Const { ci, li, spine, .. } => {
                 self.extend_neutral(NeutralHead::Constant(ci, li), spine, sci, idx + 1)
             }
             _ => no(),
@@ -833,38 +970,40 @@ impl<'e, 'w> Kernel<'e, 'w> {
     pub(super) fn whnf_core(&mut self, v: u32) -> R<u32> {
         let v = self.force(v)?;
         let cached = self.meta[v as usize].core;
+
         if cached != NONE {
             return Ok(cached);
         }
         self.enter()?;
         let mut cur = v;
         let r = (|| loop {
-            let value = self.vals[cur as usize];
-            match value {
-                Val::Const { ci, li, spine } => {
+            let next = match self.vals[cur as usize] {
+                Val::Const { ci, li, spine, .. } => {
                     let info = self.const_view(ci)?;
-                    let next = if info.rec.is_some() {
+                    if info.rec.is_some() {
                         self.iota(ci, li, spine)?
                     } else if info.quot.is_some() {
                         self.quot_reduce(ci, spine)?
                     } else {
                         None
-                    };
-                    let Some(next) = next else { break Ok(cur) };
-                    cur = self.force(next)?;
+                    }
                 }
-                Val::Proj { x, idx, sci } => match self.whnf_core(x) {
-                    Ok(xs) => match self.ctor_field(xs, idx, sci) {
-                        Ok(Some(f)) => match self.force(f) {
-                            Ok(n) => cur = n,
-                            Err(e) => break Err(e),
-                        },
-                        Ok(None) => break Ok(cur),
-                        Err(e) => break Err(e),
-                    },
-                    Err(e) => break Err(e),
-                },
-                _ => break Ok(cur),
+                Val::Proj { x, idx, sci } => {
+                    let xs = self.whnf_core(x)?;
+                    self.ctor_field(xs, idx, sci)?
+                }
+                _ => None,
+            };
+            let Some(next) = next else {
+                break Ok::<u32, KErr>(cur);
+            };
+            cur = self.force(next)?;
+            // Continue a chain at a completed core head. Only the
+            // original caller publishes a new result after success.
+            let cached = self.meta[cur as usize].core;
+
+            if cached != NONE {
+                break Ok(cached);
             }
         })();
         self.leave();
@@ -872,145 +1011,159 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.meta[v as usize].core = r;
         Ok(r)
     }
-    /// Introspection builds record the value under evaluation for the
-    /// depth-guard probe; production calls the body directly.
-    #[inline(always)]
     pub(super) fn whnf(&mut self, v: u32) -> R<u32> {
-        #[cfg(feature = "introspection")]
-        super::probe::whnf_enter(v);
-        let r = self.whnf_body(v);
-        #[cfg(feature = "introspection")]
-        super::probe::whnf_leave();
-        r
-    }
-    fn whnf_body(&mut self, v: u32) -> R<u32> {
         let v = self.force(v)?;
-        let cached = self.meta[v as usize].whnf;
+        let cached = self.meta[v as usize].head();
+
         if cached != NONE {
             return Ok(cached);
         }
-        // No core, primitive, projection or delta step can fire for
-        // these heads. Keep the full and nested core admissions, including
-        // balanced failure and the same order of completed cache writes.
-        if matches!(
-            self.vals[v as usize],
-            Val::Pi(_)
-                | Val::Lam(_)
-                | Val::LamTy(_)
-                | Val::Arrow { .. }
-                | Val::Sort(_)
-                | Val::Local { .. }
-                | Val::Nat(_)
-                | Val::Str(_)
-        ) {
-            self.enter()?;
-            if self.meta[v as usize].core == NONE {
-                let admission = self.enter();
-                self.leave();
-                admission?;
-                self.meta[v as usize].core = v;
-            }
-            self.leave();
-            debug_assert_eq!(self.meta[v as usize].core, v);
-            self.meta[v as usize].whnf = v;
-            return Ok(v);
-        }
         self.enter()?;
-        let r = self.reduce_whnf(v);
+        #[cfg(feature = "introspection")]
+        super::probe::whnf_enter(v);
+        let r = (|| -> R<u32> {
+            let mut cur = self.whnf_core(v)?;
+            let mut first = cur;
+            let mut links = 0u64;
+            let result = loop {
+                cur = if let Some(next) = self.nat_reduce(cur)? {
+                    first = self.whnf_core(next)?;
+                    links = 0;
+                    first
+                } else {
+                    let value = self.vals[cur as usize];
+                    match value {
+                        Val::Const { ci, .. } if self.const_view(ci)?.delta.is_some() => {
+                            links += 1;
+                            self.unfold_value(cur)?
+                        }
+                        Val::Proj { x, idx, sci } => {
+                            let next = self.proj(x, idx, sci)?;
+                            first = self.whnf_core(next)?;
+                            links = 0;
+                            first
+                        }
+                        _ => break cur,
+                    }
+                };
+                let cached = self.meta[cur as usize].head();
+
+                if cached != NONE {
+                    break cached;
+                }
+            };
+            // Each successful unfold records its exact, metered successor.
+            // Replay only the final uninterrupted run after success. Numeric
+            // and projection reductions take other edges and reset the run.
+            for _ in 1..links {
+                let Val::Const { delta, .. } = self.vals[first as usize] else {
+                    return Err(ResourceError::Invariant.into());
+                };
+                first = delta;
+                self.meta[first as usize].publish_head(result);
+            }
+            Ok(result)
+        })();
+        #[cfg(feature = "introspection")]
+        super::probe::whnf_leave();
         self.leave();
         let r = r?;
-        self.meta[v as usize].whnf = r;
+        self.meta[v as usize].publish_head(r);
         Ok(r)
     }
-
-    // Keep the recursive reduction loop in the caller's frame. A separate
-    // closure here adds a live frame per nested observation on deep terms.
-    // The caller owns enter/leave and publishes only a completed result.
-    #[inline(always)]
-    fn reduce_whnf(&mut self, v: u32) -> R<u32> {
-        let mut cur = self.whnf_core(v)?;
-        loop {
-            if let Some(next) = self.nat_reduce(cur)? {
-                cur = self.whnf_core(next)?;
-                continue;
-            }
-            let value = self.vals[cur as usize];
-            match value {
-                Val::Const { ci, .. } if self.const_view(ci)?.delta.is_some() => {
-                    // Reuse only a completed reduct of this exact value.
-                    // Retains its denotation, explicit levels and
-                    // typed bindings; no incomplete exposure is published.
-                    cur = self.unfold_value(cur)?;
-                }
-                Val::Proj { x, idx, sci } => {
-                    let next = self.proj(x, idx, sci)?;
-                    cur = self.whnf_core(next)?;
-                }
-                _ => return Ok(cur),
-            }
+    /// Applying a projection of a bound variable substitutes exactly one
+    /// argument. Leave the subject suspended and replay the suffix in order.
+    fn select_field(&mut self, pattern: Selector, spine: u32) -> R<Option<u32>> {
+        let len = self.cells.get(spine).len;
+        let Selector::Projection { arity, body } = pattern else {
+            return Ok(None);
+        };
+        if len < arity {
+            return Ok(None);
         }
+        let ExprKind::Projection(name, idx, subject) =
+            self.exprs
+                .get(body, self.b)?
+                .kind(self.exprs, self.levels, self.b)?
+        else {
+            return Err(ResourceError::Invariant.into());
+        };
+        let Some(index) = self
+            .exprs
+            .get(subject, self.b)?
+            .bound_index()
+            .filter(|&i| i < arity)
+        else {
+            return Ok(None);
+        };
+
+        // Cells run backwards. Split off the prefix consumed by the lambdas,
+        // checking that none of its eliminators is itself a projection.
+        self.steps_by(u64::from(len))?;
+        let mut split = spine;
+        for _ in arity..len {
+            split = self.cells.get(split).prev;
+        }
+        let mut cursor = split;
+        let mut x = NONE;
+        for i in 0..arity {
+            let cell = self.cells.get(cursor);
+            if cell.tag != 0 {
+                return Ok(None);
+            }
+            if i == index {
+                x = cell.item;
+            }
+            cursor = cell.prev;
+        }
+        debug_assert_ne!(x, NONE);
+        self.application_span(u64::from(arity) + u64::from(len == arity))?;
+        let sci = self.const_info(name)?;
+        let field = self.push(Val::Proj { x, idx, sci })?;
+        if len == arity {
+            return Ok(Some(field));
+        }
+        self.replay_from(field, spine, split).map(Some)
     }
 
     pub(super) fn unfold(&mut self, ci: u32, li: u32, spine: u32) -> R<u32> {
+        let len = self.cells.get(spine).len;
+        let shape = self.selector(ci, len)?;
+        if let Some(value) = self.select_field(shape, spine)? {
+            return Ok(value);
+        }
         let body = self.const_body(ci, li)?;
         self.replay(body, spine)
     }
-    pub(super) fn replay(&mut self, acc: u32, spine: u32) -> R<u32> {
-        // Keep the identical scratch owner, admission and cleanup across
-        // nested application. Accumulate raw value IDs only for a pure
-        // argument spine. No forcing or mutation happens during this walk.
-        let mut items = self.scratch.pop().unwrap_or_default();
-        items.clear();
-        if let Err(error) = self.scratch_room(&mut items, self.cells[spine as usize].len as usize) {
-            return self.scratch_finish(Err(error), [items]);
-        }
-        let mut cursor = spine;
-        while cursor != 0 {
-            let cell = self.cells[cursor as usize];
-            if cell.tag() != 0 {
-                // The suffix already contains raw arguments. The remaining
-                // prefix has exactly cell.len cells and ends in this projection.
-                // After reversal no argument run crosses the boundary.
-                let prefix = cell.len as usize;
-                while cursor != 0 {
-                    items.push(cursor);
-                    cursor = self.cells[cursor as usize].prev();
-                }
-                items.reverse();
-                return self.replay_mixed(acc, prefix, items);
-            }
-            items.push(cell.item);
-            cursor = cell.prev();
-        }
-        items.reverse();
-        let result = if items.is_empty() {
-            Ok(acc)
-        } else {
-            self.apply_many(acc, &items)
-        };
-        items.clear();
-        self.scratch_finish(result, [items])
+    fn replay(&mut self, acc: u32, spine: u32) -> R<u32> {
+        self.replay_from(acc, spine, 0)
     }
     /// Replay the cells strictly after `base` (up to the tip) onto `acc`.
-    pub(super) fn replay_from(&mut self, acc: u32, spine: u32, base: u32) -> R<u32> {
-        let items = self.spine_items_from(spine, base)?;
-        self.replay_mixed(acc, items.len(), items)
-    }
-
-    fn replay_mixed(&mut self, mut acc: u32, prefix: usize, mut items: Scratch) -> R<u32> {
+    pub(super) fn replay_from(&mut self, mut acc: u32, spine: u32, base: u32) -> R<u32> {
+        // Inspect the entire suffix before acting on it. A projection or
+        // overflow needs the original sequence of applications and selections.
+        let mut slots = [0; SMALL_SPINE];
+        if let Some(args) = self.cells.short_arguments(spine, base, &mut slots) {
+            return if args.is_empty() {
+                Ok(acc)
+            } else {
+                self.apply_many(acc, args)
+            };
+        }
+        let mut items = self.spine_items_from(spine, base)?;
         let result = (|| {
             let mut start = 0;
-            for at in 0..prefix {
-                // Only at..prefix holds unvisited cell IDs. Both start..at
-                // and prefix.. contain raw argument values in source order.
+            for at in 0..items.len() {
+                // Invariant: unvisited entries are cell IDs; the completed
+                // range start..at holds the original raw argument value IDs.
                 // Nested application owns no borrow of the scratch pool.
-                let c = self.cells[items[at] as usize];
-                if c.tag() == 0 {
+                let c = self.cells.get(items[at]);
+                if c.tag == 0 {
                     items[at] = c.item;
                     continue;
                 }
                 acc = self.apply_many(acc, &items[start..at])?;
-                acc = self.proj(acc, c.tag() - 1, c.item)?;
+                acc = self.proj(acc, c.tag - 1, c.item)?;
                 start = at + 1;
             }
             if start < items.len() {

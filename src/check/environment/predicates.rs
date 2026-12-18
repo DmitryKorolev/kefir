@@ -34,7 +34,7 @@ const _: () = assert!(size_of::<LetPayload>() == 20);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Name>() == 24);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct Certificate([u32; 10]);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Certificate>() == 40);
@@ -107,7 +107,7 @@ pub(super) fn matches_pprod_320(
     matching::expression(manifest::PPROD_320, family.ty, e, l, n, b)
 }
 
-impl Environment {
+impl Environment<'_> {
     pub(super) fn checked_le_name(&self) -> Option<NameId> {
         let slot = self.predicates.0[2].checked_sub(1)?;
         self.entries.get(slot as usize).map(|entry| entry.name)
@@ -365,7 +365,7 @@ impl Environment {
     }
 }
 
-impl Environment {
+impl Environment<'_> {
     /// Identify a certified operation before deciding how to expose operands.
     /// The result belongs to this exact committed environment and use scope;
     /// it is not a transferable certificate or permission to skip operand typing.

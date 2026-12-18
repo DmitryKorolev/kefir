@@ -9,7 +9,7 @@ use crate::syntax::names::Names;
 struct Builder<'a> {
     expressions: &'a mut Expressions,
     levels: &'a Levels,
-    names: &'a Names,
+    names: &'a Names<'a>,
     budget: &'a mut Budget,
 }
 impl Builder<'_> {

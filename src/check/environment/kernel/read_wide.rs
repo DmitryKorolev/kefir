@@ -7,6 +7,220 @@ const _: () = assert!(size_of::<Map<RepresentativeKey, u32>>() <= 64);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<(RepresentativeKey, u32)>() <= 104);
 
+impl eval::Bindings<{ 4 * u64::BITS as usize }> {
+    fn gather(
+        &mut self,
+        envs: &[EnvNode],
+        env: u32,
+        mask: [u64; 4],
+        highest: u32,
+    ) -> Option<[u32; 16]> {
+        let prefix = self.read(envs, env, highest);
+        // Only the root has a missing value and it is its own parent.
+        // The highest requested position therefore checks the whole walk.
+        if prefix[highest as usize - 1] == NONE {
+            return None;
+        }
+        let mut values = [0; 16];
+        let mut used = 0;
+        for (i, mut word) in mask.into_iter().enumerate() {
+            while word != 0 {
+                let position = i * u64::BITS as usize + word.trailing_zeros() as usize;
+                values[used] = prefix[position];
+                used += 1;
+                word &= word - 1;
+            }
+        }
+        Some(values)
+    }
+}
+
+// A superset of the positions an immutable expression reads. Nonempty
+// bounds include both endpoints. When interior is false there is no
+// third position. An imprecise range may lose sharing but cannot omit
+// any required binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadBounds {
+    low: u32,
+    high: u32,
+    interior: bool,
+}
+impl ReadBounds {
+    const EMPTY: Self = Self {
+        low: u32::MAX,
+        high: 0,
+        interior: false,
+    };
+
+    fn union(self, other: Self) -> Self {
+        if self.low == u32::MAX {
+            return other;
+        }
+        if other.low == u32::MAX {
+            return self;
+        }
+        let low = self.low.min(other.low);
+        let high = self.high.max(other.high);
+        let between = |i| low < i && i < high;
+        let interior = self.interior
+            || other.interior
+            || between(self.low.max(other.low))
+            || between(self.high.min(other.high));
+        Self {
+            low,
+            high,
+            interior,
+        }
+    }
+}
+
+impl Kernel<'_, '_> {
+    // Every descent here is through application operands. The highest
+    // possible read only decreases. A binder is an opaque interval.
+    fn lookup_bounds(&mut self, e: ExprId) -> R<Option<ReadBounds>> {
+        let row = self.exprs.get(e, self.b)?;
+        let Some(high) = row.loose_range().checked_sub(1) else {
+            return Ok(Some(ReadBounds::EMPTY));
+        };
+        if let Some(bits) = row.binding_mask() {
+            return Ok(Some(ReadBounds {
+                low: bits.trailing_zeros(),
+                high,
+                interior: bits.count_ones() > 2,
+            }));
+        }
+        if row.bound_index().is_some() {
+            return Ok(Some(ReadBounds {
+                low: high,
+                high,
+                interior: false,
+            }));
+        }
+        if !row.is_application() {
+            return Ok(Some(ReadBounds {
+                low: 0,
+                high,
+                interior: high > 1,
+            }));
+        }
+        // The row already carries high. Tag the low position to record
+        // whether other positions between the endpoints are possible.
+        Ok(self.read_bounds.get(&e.slot()).map(|&bits| ReadBounds {
+            low: bits as u32,
+            high,
+            interior: bits >> 32 != 0,
+        }))
+    }
+
+    #[inline(never)]
+    fn distant_reads(&mut self, e: ExprId) -> R<Option<ReadBounds>> {
+        if let Some(p) = self.lookup_bounds(e)? {
+            return Ok(Some(p));
+        }
+        let mut parents = self.scratch.pop().unwrap_or_default();
+        parents.clear();
+        let mut current = e;
+        let result = (|| loop {
+            self.step()?;
+            let row = self.exprs.get(current, self.b)?;
+            let (f, a) = row
+                .application_operands(self.b)
+                .ok_or(ResourceError::Invariant)?;
+            let left = self.lookup_bounds(f)?;
+            let right = if left.is_some() {
+                self.lookup_bounds(a)?
+            } else {
+                None
+            };
+            if let (Some(x), Some(y)) = (left, right) {
+                let p = x.union(y);
+                debug_assert_eq!(p.high + 1, row.loose_range());
+                let bits = u64::from(p.low) | (u64::from(p.interior) << 32);
+                map_put(
+                    self.b,
+                    &mut self.reserved,
+                    &mut self.read_bounds,
+                    current.slot(),
+                    bits,
+                )?;
+                if let Some(slot) = parents.pop() {
+                    current = ExprId::from_stored_original(slot);
+                } else {
+                    return Ok(Some(p));
+                }
+            } else {
+                self.scratch_room(&mut parents, 1)?;
+                parents.push(current.slot());
+                current = if left.is_none() { f } else { a };
+            }
+        })();
+        self.scratch_finish(result, [parents])
+    }
+
+    // Only an application at a fixed source and universe can enter here.
+    // Both suspension and strict evaluation use the same probe. This
+    // key never attests that an operand has been type checked.
+    #[inline(never)]
+    pub(super) fn distant_probe(
+        &mut self,
+        e: ExprId,
+        env: u32,
+        li: u32,
+        first: MemoProbe,
+    ) -> R<MemoProbe> {
+        if self.steps < EVAL_READ_MIN_STEPS
+            || self.formation.is_some()
+            || self.checked_context.is_some()
+        {
+            return Ok(first);
+        }
+        let Some(ReadBounds {
+            low,
+            high,
+            interior,
+        }) = self.distant_reads(e)?
+        else {
+            return Ok(first);
+        };
+        if high >= env || low == NONE || high > u16::MAX as u32 {
+            return Ok(first);
+        }
+        let (tag, a, b) = if interior {
+            // All reads agree when the entire tail starting at low
+            // agrees. A positive skip distinguishes it from the raw
+            // environment. The high bit belongs to source recipes.
+            if low == 0 {
+                return Ok(first);
+            }
+            let suffix = self.binding_position(env, low)?;
+            if suffix == 0 {
+                return Ok(first);
+            }
+            (3, suffix, low)
+        } else {
+            // At most two positions. Resume the second read from the
+            // first and charge each visited binding exactly once.
+            let pos = self.binding_position(env, low)?;
+            if pos == 0 {
+                return Ok(first);
+            }
+            let left = self.envs[pos as usize];
+            if low == high {
+                (1, left.val, 0)
+            } else {
+                let last = self.binding_position(left.parent, high - low - 1)?;
+                if last == 0 {
+                    return Ok(first);
+                }
+                (2, left.val, self.envs[last as usize].val)
+            }
+        };
+        let result = self.memo.probe(&(e.slot(), li, tag, a, b));
+
+        Ok(result)
+    }
+}
+
 impl Kernel<'_, '_> {
     /// Called after an exact miss, for ordinary sources with loose range 64–256,
     /// no Free variables/checked context, and the existing activation work.
@@ -53,44 +267,13 @@ impl Kernel<'_, '_> {
             .rev()
             .find(|(_, word)| **word != 0)
             .map_or(0, |(i, word)| i as u32 * 64 + 64 - word.leading_zeros());
-        // The selected indices increase in both paths. Only the parent
-        // traversal between successive reads changes on deep attempts.
-        let mut values = [0; 16];
-        if self.steps >= DEEP_READ_START {
-            self.steps_by(2 * u64::from(reads))?;
-            let (mut walk, mut pos, mut used) = (env, 0, 0);
-            for (word, mut bits) in mask.into_iter().enumerate() {
-                while bits != 0 {
-                    let index = word as u32 * 64 + bits.trailing_zeros();
-                    bits &= bits - 1;
-                    walk = self.ancestor(walk, index - pos)?;
-                    if walk == 0 {
-                        return Ok(original);
-                    }
-                    let n = self.envs[walk as usize];
-                    values[used] = n.val;
-                    used += 1;
-                    walk = n.parent;
-                    pos = index + 1;
-                }
-            }
-        } else {
-            self.steps_by(u64::from(highest + reads))?;
-            let mut walk = env;
-
-            let mut used = 0;
-            for position in 0..highest {
-                if walk == 0 {
-                    return Ok(original);
-                }
-                let node = self.envs[walk as usize];
-                if mask[(position / 64) as usize] & (1u64 << (position % 64)) != 0 {
-                    values[used] = node.val;
-                    used += 1;
-                }
-                walk = node.parent;
-            }
-        }
+        // One upfront charge covers a single streaming parent walk and value
+        // collection, even on a miss or failed capture. No per-hop Budget calls.
+        self.steps_by(u64::from(highest + reads))?;
+        let bindings = self.wide_bindings.get_or_insert_default();
+        let Some(values) = bindings.gather(&self.envs, env, mask, highest) else {
+            return Ok(original);
+        };
         // Full memo-key equality checks both values, exact source and universes;
         // a hash collision never supplies an equality or checkedness fact.
         if reads <= 2 {

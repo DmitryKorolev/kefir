@@ -3,13 +3,31 @@ use super::*;
 use std::num::NonZeroU8;
 pub(super) mod schema;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Package {
     pub names: [NameId; 7],
     pub seen: NonZeroU8,
+    // The seen bit for a role is set only after exact structural comparison
+    // with its independently derived schema. Each slot is original input.
+    pub descriptors: [u32; 4],
 }
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Option<Package>>() == 32);
+const _: () = assert!(size_of::<Option<Package>>() == 48);
+
+impl Package {
+    /// The worker's package is the snapshot taken at this declaration.
+    /// A confirmed role can refer only to an original row below its frontier.
+    pub(super) fn original_type(
+        &self,
+        role: QuotientRole,
+        expression_end: usize,
+    ) -> Option<ExprId> {
+        let slot = self.descriptors[role.index()];
+        (self.seen.get() & role.mask() != 0 && (slot as usize) < expression_end)
+            .then(|| ExprId::from_stored_original(slot))
+    }
+}
+
 impl QuotientRole {
     pub(super) const fn index(self) -> usize {
         match self {
@@ -26,7 +44,7 @@ impl QuotientRole {
         if matches!(self, Self::Lift) { 2 } else { 1 }
     }
 }
-impl Environment {
+impl<'source> Environment<'source> {
     /// Caller has completely checked this derived schema in the supplied private
     /// phase. Its root is session scratch and intentionally is not an argument.
     /// Only the role and persistent names survive; no reduction authority does.
@@ -67,7 +85,7 @@ impl Environment {
         &mut self,
         phase: Formation,
         budget: &mut Budget,
-    ) -> Result<PreparedCommit<'_>, ResourceError> {
+    ) -> Result<PreparedCommit<'_, 'source>, ResourceError> {
         self.check_visibility(phase.before(), Some(phase))?;
         self.require_public_stage()?;
         budget.charge_work(5)?;

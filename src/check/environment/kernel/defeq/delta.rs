@@ -10,27 +10,30 @@ impl<'e, 'w> Kernel<'e, 'w> {
         mut a: u32,
         mut c: u32,
         arguments: bool,
+        types: bool,
     ) -> R<Lazy> {
         loop {
-            if self.compare_before_natural_reduction(a, c)? {
-                return Ok(Lazy::Decided(true));
-            }
-            let mut reduced = false;
-            if let Some(n) = self.nat_reduce_in(a, true)? {
-                a = self.whnf_core(n)?;
-                reduced = true;
-            }
-            if let Some(n) = self.nat_reduce_in(c, true)? {
-                c = self.whnf_core(n)?;
-                reduced = true;
-            }
-            // A literal reduction can settle the comparison by itself.
-            if reduced {
-                if a == c {
-                    return Ok(Lazy::Decided(true));
+            if !types {
+                if let Some(equal) = self.compare_before_natural_reduction(a, c)? {
+                    return Ok(Lazy::Decided(equal));
                 }
-                if let Some(r) = self.quick(a, c)? {
-                    return Ok(Lazy::Decided(r));
+                let mut reduced = false;
+                if let Some(n) = self.nat_reduce_in(a, true)? {
+                    a = self.whnf_core(n)?;
+                    reduced = true;
+                }
+                if let Some(n) = self.nat_reduce_in(c, true)? {
+                    c = self.whnf_core(n)?;
+                    reduced = true;
+                }
+                // A literal reduction can settle the comparison by itself.
+                if reduced {
+                    if a == c {
+                        return Ok(Lazy::Decided(true));
+                    }
+                    if let Some(r) = self.quick(a, c)? {
+                        return Ok(Lazy::Decided(r));
+                    }
                 }
             }
             let pa = self.delta_of(a)?;
@@ -69,11 +72,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
                             ci: ca,
                             li: la,
                             spine: sa,
+                            ..
                         },
                         Val::Const {
                             ci: cc,
                             li: lc,
                             spine: sc,
+                            ..
                         },
                     ) = (self.vals[a as usize], self.vals[c as usize])
                         && ca == cc
@@ -89,8 +94,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         // duplicates the remaining comparison. Enclosing limits hold.
                         let deadline = if self.bounds.arguments == u64::MAX
                             && self.argument_steps() >= self.full_argument_probe_after
-                            && self.cells[sa as usize].prev() != 0
-                            && self.cells[sa as usize].prev() == self.cells[sc as usize].prev()
+                            && self.cells.get(sa).prev != 0
+                            && self.cells.get(sa).prev == self.cells.get(sc).prev
                         {
                             let end = self.argument_steps().saturating_add(
                                 self.full_argument_allowance(ARGS_BUDGET + SYN_BUDGET),
@@ -109,7 +114,15 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         });
                         self.restore_bounds(saved);
                         self.binders.truncate(depth);
-                        self.check_argument_cap(&r)?;
+                        // A successful probe can cross the global cap before a block flush.
+                        if !matches!(
+                            r,
+                            Err(KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit)
+                        ) && !(matches!(r, Err(KErr::Abort)) && self.steps > self.limit)
+                            && self.exhausted()?
+                        {
+                            return step_limit();
+                        }
                         match r {
                             Ok(true) => {
                                 self.argument_congruence_succeeded();
@@ -121,6 +134,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
                             // Our own allowance ran out: unfold instead, which is
                             // the complete route. An outer allowance propagates.
                             Err(KErr::Abort) if self.steps <= self.limit => {
+                                if self.exhausted()? {
+                                    return step_limit();
+                                }
                                 self.argument_congruence_overran(deadline);
                             }
                             Err(e) => return Err(e),
@@ -179,10 +195,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
         else {
             return Ok(false);
         };
-        if self.cells[arg as usize].len != 1
-            || self.cells[arg as usize].tag() != 0
-            || self.cells[args as usize].len < 2
-            || self.meta[first as usize].delta != NONE
+        if self.cells.get(arg).len != 1
+            || self.cells.get(arg).tag != 0
+            || self.cells.get(args).len < 2
+            || matches!(self.vals[first as usize], Val::Const{delta,..} if delta!=NONE)
         {
             return Ok(false);
         }
@@ -254,7 +270,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         Ok(false)
     }
-
     /// A visible argument is only a scheduling hint. Keep the opposite head
     /// intact through a short chain of reductions, then resume ordinary
     /// comparison, including its universe checks, on the actual reduct.
@@ -279,9 +294,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
             (s, 0) if s != 0 => (true, a, s, cc),
             _ => return Ok(None),
         };
-        let last = self.cells[spine as usize];
-        if ca == cc || ![last, self.cells[last.prev() as usize]].iter().any(|cell|
-            cell.len != 0 && cell.tag() == 0 &&
+        let last = self.cells.get(spine);
+        if ca == cc || ![last, self.cells.get(last.prev)].iter().any(|cell|
+            cell.len != 0 && cell.tag == 0 &&
             matches!(self.vals[cell.item as usize], Val::Const { ci, spine: 0, .. } if ci == target)
         ) {
             return Ok(None);
@@ -297,7 +312,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 if spine == 0 || self.const_view(ci)?.delta.is_none() {
                     break;
                 }
-                self.steps_by(1 + u64::from(self.cells[spine as usize].len))?;
+                self.steps_by(1 + u64::from(self.cells.get(spine).len))?;
                 exposed = self.unfold_value(exposed)?;
                 if matches!(self.vals[exposed as usize], Val::Const { ci, spine: 0, .. } if ci == target)
                 {
@@ -311,7 +326,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         match result {
             Err(e @ (KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit)) => Err(e),
             Err(KErr::Abort) if self.steps > self.limit => Err(KErr::Abort),
-            _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
+            _ if self.exhausted()? => step_limit(),
             Err(KErr::Unsupported | KErr::Abort) => Ok(None),
             r => r,
         }
@@ -367,7 +382,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 let Val::Const { spine, .. } = self.vals[selected as usize] else {
                     return Ok(false);
                 };
-                let n = u64::from(self.cells[spine as usize].len);
+                let n = u64::from(self.cells.get(spine).len);
                 if n > self.limit.saturating_sub(self.steps) {
                     return Ok(false);
                 }
@@ -400,7 +415,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     if ci != selected_ci {
                         break;
                     }
-                    let n = u64::from(self.cells[spine as usize].len);
+                    let n = u64::from(self.cells.get(spine).len);
                     if n > self.limit.saturating_sub(self.steps) {
                         return Ok(false);
                     }
@@ -426,9 +441,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             match &result {
                 Err(KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit) => {}
                 Err(KErr::Abort) if self.steps > self.limit => {}
-                _ if over_step_cap(self.steps, self.natural_store.completions) => {
-                    return step_limit();
-                }
+                _ if self.exhausted()? => return step_limit(),
                 _ => {}
             }
             match result {
@@ -450,16 +463,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
             _ => None,
         })
     }
-    // Invariant: synthetic markers belong only to syn_eq environments and
-    // are never evaluated here. Cached reductions carry no checkedness.
-    // Out of line: its frame would otherwise join whnf's, which recursion
-    // through literal arithmetic re-enters once per level.
-    #[inline(never)]
+    // Cached reductions carry no checkedness.
     pub(in super::super) fn unfold_value(&mut self, v: u32) -> R<u32> {
-        let Val::Const { ci, li, spine } = self.vals[v as usize] else {
+        let Val::Const {
+            ci,
+            li,
+            spine,
+            delta: cached,
+        } = self.vals[v as usize]
+        else {
             return no();
         };
-        let cached = self.meta[v as usize].delta;
         if cached != NONE {
             // Meter a chain of cached reductions; flushes use existing blocks.
             self.step()?;
@@ -475,7 +489,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let n = self.unfold(ci, li, spine)?;
             self.whnf_core(n)?
         };
-        self.meta[v as usize].delta = reduced;
+        // Reduction may grow the graph. Reacquire this exact row by ID.
+        let Val::Const { delta, .. } = &mut self.vals[v as usize] else {
+            return Err(ResourceError::Invariant.into());
+        };
+        *delta = reduced;
         Ok(reduced)
     }
 }

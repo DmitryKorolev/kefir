@@ -7,6 +7,7 @@ impl Kernel<'_, '_> {
             ci,
             li: 0,
             spine: 0,
+            ..
         } = self.vals[ty as usize]
         else {
             return Ok(false);
@@ -67,7 +68,7 @@ impl Kernel<'_, '_> {
         let Val::Local { id, mut spine } = self.vals[value as usize] else {
             return Ok(None);
         };
-        let len = self.cells[spine as usize].len;
+        let len = self.cells.get(spine).len;
         if len > 8 {
             return Ok(None);
         }
@@ -78,11 +79,11 @@ impl Kernel<'_, '_> {
             return Ok(None);
         }
         while spine != 0 {
-            let cell = self.cells[spine as usize];
-            if cell.tag() != 0 {
+            let cell = self.cells.get(spine);
+            if cell.tag != 0 {
                 return Ok(None);
             }
-            spine = cell.prev();
+            spine = cell.prev;
         }
         Ok(Some(id))
     }
@@ -99,6 +100,7 @@ impl Kernel<'_, '_> {
             ci,
             li: 0,
             spine: 0,
+            delta: NONE,
         } = self.vals[ty as usize]
         {
             self.nat_ctors()?.is_some_and(|(nat, _, _)| nat == ci)
@@ -237,7 +239,7 @@ impl Kernel<'_, '_> {
         else {
             return Err(ResourceError::Invariant.into());
         };
-        if self.cells[left as usize].len != self.cells[right as usize].len {
+        if self.cells.get(left).len != self.cells.get(right).len {
             return Ok(false);
         }
         let left_args = self.spine_args(left)?;
@@ -405,8 +407,8 @@ impl Kernel<'_, '_> {
     ) -> R<Option<u32>> {
         if let Val::Local { id, spine } = self.vals[value as usize]
             && source_head == Some(id)
-            && self.cells[spine as usize].item == family
-            && self.cells[spine as usize].tag() == field + 1
+            && self.cells.get(spine).item == family
+            && self.cells.get(spine).tag == field + 1
         {
             return Ok(source_head);
         }

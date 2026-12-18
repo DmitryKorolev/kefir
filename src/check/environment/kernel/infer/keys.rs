@@ -60,7 +60,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 ExprKind::Sort(_)
                 | ExprKind::Constant(..)
                 | ExprKind::Natural(_)
-                | ExprKind::ByteArray(_)
                 | ExprKind::String(_) => 0,
                 ExprKind::App(f, a) => self.source_support(f)? | self.source_support(a)?,
                 ExprKind::Lambda(_, d, b, _) | ExprKind::Pi(_, d, b, _) => {
@@ -122,10 +121,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(None);
         }
         let highest = self.envs[top as usize];
-        if !matches!(self.vals[highest.val as usize], Val::Local { id, spine: 0 } if id < MARKER_BASE)
-            || highest.ty == NONE
+        if !matches!(self.vals[highest.val as usize], Val::Local { spine: 0, .. })
+            || highest.ty() == NONE
             || !matches!(
-                self.vals[highest.ty as usize],
+                self.vals[highest.ty() as usize],
                 Val::Sort(_) | Val::Const { spine: 0, .. }
             )
         {
@@ -153,16 +152,16 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let Val::Local { id, spine: 0 } = self.vals[n.val as usize] else {
                 return Ok(None);
             };
-            if id >= MARKER_BASE || n.ty == NONE || self.locals[id as usize] != n.ty {
+            if n.ty() == NONE || self.locals[id as usize] != n.ty() {
                 return Ok(None);
             }
             if !matches!(
-                self.vals[n.ty as usize],
+                self.vals[n.ty() as usize],
                 Val::Sort(_) | Val::Const { spine: 0, .. }
             ) {
                 return Ok(None);
             }
-            ts[i] = n.ty;
+            ts[i] = n.ty();
             ids[i] = id;
             aliases[i] = (0..i).find(|&j| ids[j] == id).unwrap_or(i) as u32;
             i += 1;
@@ -192,13 +191,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let n = self.envs[env as usize];
             let parent = self.rename_env(n.parent, mask >> 1, rn, old, new, len)?;
             let (v, t) = if mask & 1 == 0 {
-                (n.val, n.ty)
+                (n.val, n.ty())
             } else {
                 let v = self.rename_value(n.val, rn, old, new, len)?;
-                let t = if n.ty == NONE {
+                let t = if n.ty() == NONE {
                     NONE
                 } else {
-                    self.rename_value(n.ty, rn, old, new, len)?
+                    self.rename_value(n.ty(), rn, old, new, len)?
                 };
                 (v, t)
             };
@@ -231,14 +230,14 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         self.enter()?;
         let r = (|| {
-            let c = self.cells[sp as usize];
-            let p = self.rename_spine(c.prev(), rn, old, new, len)?;
-            let v = if c.tag() == 0 {
+            let c = self.cells.get(sp);
+            let p = self.rename_spine(c.prev, rn, old, new, len)?;
+            let v = if c.tag == 0 {
                 self.rename_value(c.item, rn, old, new, len)?
             } else {
                 c.item
             };
-            self.cell(p, v, c.tag())
+            self.cell(p, v, c.tag)
         })();
         self.leave();
         let v = r?;
@@ -267,7 +266,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let v = match self.vals[t as usize] {
                 Val::Sort(_) | Val::Nat(_) | Val::Str(_) => return Ok(t),
                 Val::Ind(v) => return self.rename_value(v, rn, old, new, len),
-                Val::Delayed { e, env, li, .. } => {
+                Val::Delayed { e, env, li } => {
                     let m = self.source_support(e)?;
                     let env = self.rename_env(env, m, rn, old, new, len)?;
                     return self.thunk(e, env, li);
@@ -300,11 +299,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         spine: self.rename_spine(spine, rn, old, new, len)?,
                     }
                 }
-                Val::Const { ci, li, spine } => Val::Const {
-                    ci,
-                    li,
-                    spine: self.rename_spine(spine, rn, old, new, len)?,
-                },
+                Val::Const { ci, li, spine, .. } => {
+                    Val::constant(ci, li, self.rename_spine(spine, rn, old, new, len)?)
+                }
                 Val::Proj { x, idx, sci } => Val::Proj {
                     x: self.rename_value(x, rn, old, new, len)?,
                     idx,

@@ -190,7 +190,7 @@ impl Kernel<'_, '_> {
         {
             return Ok(None);
         }
-        let len = self.cells[spine as usize].len;
+        let len = self.cells.get(spine).len;
         self.steps_by(3 * u64::from(len) + 1)?;
         if self.proj_prefix(spine).is_some() {
             return Ok(None);

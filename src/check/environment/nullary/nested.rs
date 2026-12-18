@@ -14,7 +14,7 @@ pub(in super::super) struct RestoredMetadata<'a> {
     pub rules: &'a [NullaryRule],
 }
 
-impl Environment {
+impl<'source> Environment<'source> {
     pub(in super::super) fn prepare_nested_commit(
         &mut self,
         phase: Formation,
@@ -22,7 +22,7 @@ impl Environment {
         metadata: &[RestoredMetadata<'_>],
         names: &Names,
         b: &mut Budget,
-    ) -> Result<PreparedCommit<'_>, ResourceError> {
+    ) -> Result<PreparedCommit<'_, 'source>, ResourceError> {
         self.check_visibility(phase.before(), Some(phase))?;
         self.require_public_stage()?;
         let old = self.stage.ok_or(ResourceError::Invariant)?;
@@ -205,10 +205,10 @@ impl Environment {
         span(self.rules.len(), count)?;
         u32::try_from(self.entries.len()).map_err(|_| ResourceError::Counter)?;
         u32::try_from(recursor_end).map_err(|_| ResourceError::Counter)?;
-        b.grow_vec(&mut self.constructors, constructor_end)?;
-        b.grow_vec(&mut self.families, family_end)?;
-        b.grow_vec(&mut self.recursors, recursor_end)?;
-        b.grow_vec(&mut self.rules, rule_end)?;
+        b.grow_vec(self.constructors.owned()?, constructor_end)?;
+        b.grow_vec(self.families.owned()?, family_end)?;
+        b.grow_vec(self.recursors.owned()?, recursor_end)?;
+        b.grow_vec(self.rules.owned()?, rule_end)?;
         // All fallible work precedes these invisible logical appends. Only the
         // returned linear PreparedCommit can make the complete suffix visible.
         constructor_offset = 0;
@@ -216,13 +216,13 @@ impl Environment {
             let primary = self.recursors.len() as u32;
             if member < originals {
                 for index in 0..m.rules.len() {
-                    self.constructors.push(ConstructorRecord {
+                    self.constructors.owned()?.push(ConstructorRecord {
                         slot: (constructor_start + constructor_offset + index) as u32,
                         family: m.family,
                         index: index as u32,
                     });
                 }
-                self.families.push(FamilyRecord {
+                self.families.owned()?.push(FamilyRecord {
                     slot: (family_start + member) as u32,
                     primary,
                 });
@@ -232,8 +232,8 @@ impl Environment {
                 offset: self.rules.len() as u32,
                 len: m.rules.len() as u32,
             };
-            self.rules.extend_from_slice(m.rules);
-            self.recursors.push(RecursorRecord {
+            self.rules.owned()?.extend_from_slice(m.rules);
+            self.recursors.owned()?.push(RecursorRecord {
                 slot: (recursor_start + member) as u32,
                 family: m.family,
                 rules,

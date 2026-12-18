@@ -3,42 +3,166 @@
 use super::*;
 
 #[inline]
-fn mix2(h: u64, x: u32) -> u64 {
-    (h ^ u64::from(x))
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        .rotate_left(29)
+fn hash_words<const N: usize>(words: [u32; N]) -> u64 {
+    {
+        words.into_iter().fold(0x243f_6a88u64, |h, x| {
+            (h ^ u64::from(x))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(29)
+        })
+    }
+}
+/// Stored keys include a nonzero epoch. Before an epoch repeats the
+/// entire allocation is cleared, including any retained high buckets.
+pub(super) trait Stamp<K>: Copy + Eq {
+    const MAX_EPOCH: u32;
+    fn pack(epoch: NonZeroU32, key: K) -> Self;
+    fn epoch(self) -> u32;
+    fn key(self) -> K;
+}
+impl<K: Copy + Eq> Stamp<K> for (NonZeroU32, K) {
+    const MAX_EPOCH: u32 = u32::MAX;
+    fn pack(epoch: NonZeroU32, key: K) -> Self {
+        (epoch, key)
+    }
+    fn epoch(self) -> u32 {
+        self.0.get()
+    }
+    fn key(self) -> K {
+        self.1
+    }
+}
+// Keep every hash bit used to choose a bucket, even after the last
+// doubling. A value ID identifies the original operands. Only a closure
+// additionally needs its two binding words, since a projection of the
+// captured environment need not be recoverable from the closure alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Candidate<T>(u32, T);
+
+const HASH_BITS: u32 = u32::BITS - u8::BITS;
+const CLOSURE_BITS: u32 = HASH_BITS - 4;
+const _: () = assert!(LOSSY_CAP <= 1 << CLOSURE_BITS);
+
+impl Candidate<()> {
+    #[inline]
+    pub(super) fn value(k: ValueKey) -> Self {
+        let h = Lossy::<ValueKey, u32>::key_hash(&k);
+        Self(h as u32 & ((1 << HASH_BITS) - 1), ())
+    }
 }
 
-impl LossyKey for EnvKey {
+impl Candidate<[u32; 2]> {
+    #[inline]
+    pub(super) fn closure(form: u32, c: Clo, (kind, x, y): (u32, u32, u32)) -> Self {
+        // Both the constructor and the binding-key kind are exact.
+        // They are independent of the shortened bucket fingerprint.
+        debug_assert!(kind < 4 && form < 3);
+        let tag = 4 * form + kind;
+        let full = (tag, c.dom.slot(), c.body.slot(), c.li, x, y);
+        let h = Lossy::<_, u32>::key_hash(&full) as u32;
+        Self(
+            (h & ((1 << CLOSURE_BITS) - 1)) | (tag << CLOSURE_BITS),
+            [x, y],
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CandidateStamp<T>(NonZeroU32, T);
+
+impl<T: Copy + Eq> Stamp<Candidate<T>> for CandidateStamp<T> {
+    const MAX_EPOCH: u32 = u8::MAX as u32;
+    #[inline]
+    fn pack(epoch: NonZeroU32, k: Candidate<T>) -> Self {
+        debug_assert!(epoch.get() <= Self::MAX_EPOCH && k.0 < (1 << HASH_BITS));
+        Self(
+            NonZeroU32::new(epoch.get().rotate_left(HASH_BITS) | k.0)
+                .expect("a rotated nonzero epoch is nonzero"),
+            k.1,
+        )
+    }
+    #[inline]
+    fn key(self) -> Candidate<T> {
+        Candidate(self.0.get() & ((1 << HASH_BITS) - 1), self.1)
+    }
+    #[inline]
+    fn epoch(self) -> u32 {
+        self.0.get() >> HASH_BITS
+    }
+}
+
+impl<T: Copy + Eq> LossyKey for Candidate<T> {
+    type Stamp = CandidateStamp<T>;
+
     #[inline]
     fn mix(&self) -> u64 {
-        (self.parent, self.val, NONE).mix()
+        self.0.into()
+    }
+}
+// The argument sequence is rechecked in the cell arena. Its lookup
+// fingerprint leaves room for an eight-bit epoch in the same word.
+impl Stamp<SequenceKey> for NonZeroU32 {
+    const MAX_EPOCH: u32 = u8::MAX as u32;
+    fn pack(epoch: NonZeroU32, key: SequenceKey) -> Self {
+        debug_assert!(
+            epoch.get() <= Self::MAX_EPOCH && key.0 & (Self::MAX_EPOCH << SEQUENCE_BITS) == 0
+        );
+        NonZeroU32::new(epoch.get().rotate_left(SEQUENCE_BITS) | key.0)
+            .expect("rotating a nonzero epoch preserves a set bit")
+    }
+    fn epoch(self) -> u32 {
+        self.get() >> SEQUENCE_BITS & Self::MAX_EPOCH
+    }
+    fn key(self) -> SequenceKey {
+        SequenceKey(self.get() & !(Self::MAX_EPOCH << SEQUENCE_BITS))
+    }
+}
+impl LossyKey for EnvKey {
+    type Stamp = (NonZeroU32, Self);
+
+    #[inline]
+    fn mix(&self) -> u64 {
+        hash_words([self.parent, self.val, NONE])
+    }
+}
+impl LossyKey for SequenceKey {
+    type Stamp = NonZeroU32;
+
+    #[inline]
+    fn mix(&self) -> u64 {
+        u64::from(self.0)
     }
 }
 impl LossyKey for (u32, u32) {
+    type Stamp = (NonZeroU32, Self);
+
     #[inline]
     fn mix(&self) -> u64 {
-        mix2(mix2(0x243f_6a88, self.0), self.1)
+        hash_words([self.0, self.1])
     }
 }
 impl LossyKey for (u32, u32, u32) {
+    type Stamp = (NonZeroU32, Self);
+
     #[inline]
     fn mix(&self) -> u64 {
-        mix2(mix2(mix2(0x243f_6a88, self.0), self.1), self.2)
+        hash_words([self.0, self.1, self.2])
     }
 }
 impl LossyKey for (u32, u32, u32, u32, u32, u32) {
+    type Stamp = (NonZeroU32, Self);
+
     #[inline]
     fn mix(&self) -> u64 {
-        let h = mix2(mix2(mix2(0x243f_6a88, self.0), self.1), self.2);
-        mix2(mix2(mix2(h, self.3), self.4), self.5)
+        hash_words([self.0, self.1, self.2, self.3, self.4, self.5])
     }
 }
 impl LossyKey for (u32, u32, u32, u32, u32) {
+    type Stamp = (NonZeroU32, Self);
+
     #[inline]
     fn mix(&self) -> u64 {
-        let h = mix2(mix2(mix2(0x243f_6a88, self.0), self.1), self.2);
-        mix2(mix2(h, self.3), self.4)
+        hash_words([self.0, self.1, self.2, self.3, self.4])
     }
 }
 impl<K: LossyKey, V: Copy> Default for Lossy<K, V> {
@@ -55,13 +179,23 @@ impl<K: LossyKey, V: Copy> Default for Lossy<K, V> {
         }
     }
 }
+impl<K: LossyKey, V: Copy> Lossy<K, V> {
+    /// Reuse the same folded full-key hash, never an old
+    /// bucket index. A later growth still masks with the new logical size.
+    /// Every hit still compares the complete key in the original cache scope.
+    #[inline]
+    pub(super) fn key_hash(k: &K) -> usize {
+        let h = k.mix();
+        (h ^ (h >> 31)) as usize
+    }
+}
 impl<K: LossyKey, V: Copy> Lossy<K, V>
 where
-    Option<(NonZeroU32, K, V)>: crate::resource::charged::Charged,
+    Option<(K::Stamp, V)>: crate::resource::charged::Charged,
 {
     // Charge the adopted packed bucket representation. Logical live slots,
     // rather than allocator slack kept across attempts, decide reservations.
-    pub(super) const SLOT: usize = crate::resource::charged::bytes::<Option<(NonZeroU32, K, V)>>();
+    pub(super) const SLOT: usize = crate::resource::charged::bytes::<Option<(K::Stamp, V)>>();
     #[inline]
     pub(super) fn index(&self, k: &K, size: usize) -> usize {
         Self::key_hash(k) & (size - 1)
@@ -73,36 +207,21 @@ where
         }
         self.get_hashed(k, Self::key_hash(k))
     }
-    /// The supplied hash is exactly key_hash(k), never a masked bucket index.
-    /// Complete-key comparison and the existing generation/scope guard remain
-    /// mandatory; a hash alone authorizes no reuse.
     #[inline]
     pub(super) fn get_hashed(&self, k: &K, hash: usize) -> Option<&V> {
+        self.candidate_hashed(k, hash)
+    }
+
+    #[inline]
+    pub(super) fn candidate_hashed(&self, k: &K, hash: usize) -> Option<&V> {
         debug_assert_eq!(hash, Self::key_hash(k));
         if self.size == 0 {
             return None;
         }
         match &self.slots[hash & (self.size - 1)] {
-            Some((g, key, v)) if *g == self.generation && key == k => Some(v),
+            Some((stamp, v)) if *stamp == K::Stamp::pack(self.generation, *k) => Some(v),
             _ => None,
         }
-    }
-    /// Reuse the same folded full-key hash, never an old
-    /// bucket index. A later growth still masks with the new logical size.
-    /// Every hit still compares the complete key in the original cache scope.
-    #[inline]
-    pub(super) fn key_hash(k: &K) -> usize {
-        let h = k.mix();
-        (h ^ (h >> 31)) as usize
-    }
-    #[inline]
-    pub(super) fn probe_hashed(&mut self, k: &K, hash: usize) -> Option<V> {
-        self.lookups += 1;
-        let r = self.get_hashed(k, hash).copied();
-        if r.is_some() {
-            self.hits += 1;
-        }
-        r
     }
     /// Forget every entry and return to logical size zero, keeping capacity.
     pub(super) fn reset(&mut self) {
@@ -114,7 +233,11 @@ where
         self.off = false;
     }
     pub(super) fn next_generation(&mut self) {
-        if let Some(next) = NonZeroU32::new(self.generation.get().wrapping_add(1)) {
+        if let Some(next) = self
+            .generation
+            .checked_add(1)
+            .filter(|n| n.get() <= K::Stamp::MAX_EPOCH)
+        {
             self.generation = next;
         } else {
             // Before reusing epoch one, clear every physically held bucket.
@@ -141,7 +264,7 @@ where
     pub(super) fn bucket_vacant(&self, k: &K) -> bool {
         !self.off
             && (self.size == 0
-                || !matches!(self.slots[self.index(k, self.size)], Some((g, ..)) if g == self.generation))
+                || !matches!(self.slots[self.index(k, self.size)], Some((s, _)) if s.epoch() == self.generation.get()))
     }
     /// Insert, growing the logical table with its storage reserved first.
     #[inline(always)]
@@ -171,10 +294,13 @@ where
         let g = self.generation;
         debug_assert_eq!(hash, Self::key_hash(&k));
         let i = hash & (self.size - 1);
-        if !matches!(self.slots[i], Some((x, ..)) if x == g) {
+        // Once the table stops growing, only instrumentation needs
+        // the occupancy count. Avoid a demand read on a blind insertion.
+        if self.size < LOSSY_CAP && !matches!(self.slots[i], Some((x, _)) if x.epoch() == g.get()) {
             self.used += 1;
         }
-        self.slots[i] = Some((g, k, v));
+
+        self.slots[i] = Some((K::Stamp::pack(g, k), v));
         Ok(())
     }
     #[cold]
@@ -197,11 +323,11 @@ where
             let g = self.generation;
             let (low, high) = self.slots[..grown].split_at_mut(self.size);
             for (row, up) in low.iter_mut().zip(high.iter_mut()) {
-                if let Some((entry, key, _)) = row
-                    && *entry == g
-                    && Self::key_hash(key) & self.size != 0
+                if let Some((entry, _)) = row
+                    && entry.epoch() == g.get()
+                    && Self::key_hash(&entry.key()) & self.size != 0
                 {
-                    debug_assert!(!matches!(up, Some((e, ..)) if *e == g));
+                    debug_assert!(!matches!(up, Some((e, _)) if e.epoch() == g.get()));
                     *up = row.take();
                 }
             }
@@ -215,27 +341,175 @@ where
     }
 }
 
-impl Resettable for Exact {
-    /// Clearing only the logical prefix relies on invariants kept by
-    /// construction: `size <= slots.len()`, every non-vacant slot lies in
-    /// `slots[..size]`, slots beyond it stay vacant (growth initializes the new
-    /// tail before cyclic migration; reset clears the old logical prefix), and
-    /// `spare` holds no live entry outside a resize.
-    fn reset_table(&mut self) {
-        let size = self.size.min(self.slots.len());
-        for portion in self.slots[..size].chunks_mut(VACANT_BLOCK.len()) {
-            portion.copy_from_slice(&VACANT_BLOCK[..portion.len()]);
+// Only evaluated sorts and constants are here. There is no binding
+// context or suspension to encode. Constant decoding can intern levels
+// and values but cannot change the expression memo.
+impl LeafTable {
+    pub(super) const BYTES: usize = crate::resource::charged::bytes::<((u32, u32), u32)>();
+    #[inline(always)]
+    pub(super) fn probe(&self, key: (u32, u32)) -> (usize, u32) {
+        if self.rows.is_empty() {
+            return (0, NONE);
         }
-        self.size = 0;
-        self.used = 0;
+        let mask = self.rows.len() - 1;
+        let mut at = hash_words([key.0, key.1]) as usize & mask;
+        loop {
+            let (other, v) = self.rows[at];
+            if other == key || v == NONE {
+                return (at, v);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+    #[inline]
+    pub(super) fn insert(
+        &mut self,
+        mut at: usize,
+        key: (u32, u32),
+        v: u32,
+        b: &mut Budget,
+        reserved: &mut u64,
+    ) -> R<()> {
+        if v == NONE {
+            return Err(ResourceError::Invariant.into());
+        }
+        if self.len >= self.rows.len() / 2 {
+            self.grow(b, reserved)?;
+            at = self.probe(key).0;
+        }
+        debug_assert_eq!(self.rows[at].1, NONE);
+        self.rows[at] = (key, v);
+        self.len += 1;
+
+        Ok(())
+    }
+    #[inline(never)]
+    fn grow(&mut self, b: &mut Budget, reserved: &mut u64) -> R<()> {
+        let old = self.rows.len();
+        let size = old
+            .checked_mul(2)
+            .ok_or(ResourceError::Counter)?
+            .max(LOSSY_START);
+        charge_bytes(
+            b,
+            reserved,
+            size.checked_mul(Self::BYTES)
+                .ok_or(ResourceError::Counter)?,
+        )?;
+        let mut rows = if old == 0 {
+            std::mem::take(&mut self.rows)
+        } else {
+            Vec::new()
+        };
+        rows.try_reserve_exact(size).map_err(|_| alloc_failed())?;
+        rows.resize(size, ((NONE, NONE), NONE));
+        for row in std::mem::replace(&mut self.rows, rows) {
+            if row.1 != NONE {
+                let at = self.probe(row.0).0;
+                self.rows[at] = row;
+            }
+        }
+        let charge = (old * Self::BYTES) as u64;
+        b.release(charge)?;
+        *reserved = reserved
+            .checked_sub(charge)
+            .ok_or(ResourceError::Invariant)?;
+        Ok(())
     }
 }
+
+impl MemoRows {
+    // Keep the first dense allocation for the lifetime of this table.
+    // Even while split_groups borrows spare rows, the first part must
+    // fill before the second can hold any entries.
+    const FIRST: usize = Exact::grow_at(MEMO_DENSE);
+
+    #[inline(always)]
+    pub(super) fn len(&self) -> usize {
+        self.first.len() + self.overflow.len()
+    }
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.first.capacity() + self.overflow.capacity()
+    }
+    fn ensure(&mut self, n: usize) -> R<()> {
+        debug_assert!(n >= self.len());
+        // Once the first vector can hold the first dense table it
+        // cannot grow again. Use any spare capacity it actually got.
+        self.first
+            .try_reserve_exact(Self::FIRST.min(n).saturating_sub(self.first.len()))
+            .map_err(|_| alloc_failed())?;
+        let first = self.first.capacity();
+        if n > first {
+            self.overflow
+                .try_reserve_exact(n - first - self.overflow.len())
+                .map_err(|_| alloc_failed())?;
+        }
+        Ok(())
+    }
+    #[inline]
+    fn clear(&mut self) {
+        self.overflow.clear();
+        self.first.clear();
+    }
+    #[inline(always)]
+    fn push(&mut self, value: MemoSlot) {
+        if self.first.len() < self.first.capacity() {
+            self.first.push(value)
+        } else {
+            self.overflow.push(value)
+        }
+    }
+    fn pop(&mut self) -> Option<MemoSlot> {
+        self.overflow.pop().or_else(|| self.first.pop())
+    }
+}
+impl std::ops::Index<usize> for MemoRows {
+    type Output = MemoSlot;
+    #[inline(always)]
+    fn index(&self, i: usize) -> &MemoSlot {
+        if i < self.first.len() {
+            &self.first[i]
+        } else {
+            &self.overflow[i - self.first.len()]
+        }
+    }
+}
+impl std::ops::IndexMut<usize> for MemoRows {
+    #[inline(always)]
+    fn index_mut(&mut self, i: usize) -> &mut MemoSlot {
+        if i < self.first.len() {
+            &mut self.first[i]
+        } else {
+            &mut self.overflow[i - self.first.len()]
+        }
+    }
+}
+
+impl Resettable for Exact {
+    /// Forget the previous attempt in constant time. Growth initializes
+    /// each bucket before it can be probed again.
+    fn reset_table(&mut self) {
+        self.slots.clear();
+        self.entries.clear();
+        self.leaves.rows.clear();
+        self.leaves.len = 0;
+    }
+}
+const _: () = assert!(
+    4 * crate::resource::charged::bytes::<u32>()
+        + 3 * crate::resource::charged::bytes::<MemoSlot>()
+        <= 4 * Exact::SLOT
+);
 impl Exact {
+    // Preserve the previous per-bucket reservation, including replacement
+    // headroom. Each four buckets need four u32 words and at most three
+    // MemoSlots. This bound also covers the smaller half-full tables.
     pub(super) const SLOT: usize = crate::resource::charged::bytes::<MemoSlot>();
-    /// Entries at which a table of `size` slots doubles: always below `size`,
+    /// Double at half load, or three quarters from `MEMO_DENSE` onward,
     /// so a vacancy remains for migration and probing.
     #[inline]
-    fn grow_at(size: usize) -> usize {
+    const fn grow_at(size: usize) -> usize {
         if size >= MEMO_DENSE {
             size / 4 * 3
         } else {
@@ -245,14 +519,8 @@ impl Exact {
     #[inline]
     pub(super) fn pack(k: &MemoKey) -> Option<[u32; 4]> {
         let (e, li, tag, k1, k2) = *k;
-        // The top source bit separates ordinary and triple-binding keys. A
-        // source that cannot be represented simply bypasses this optional memo.
-        if e >= 1 << 31 {
-            return None;
-        }
-        if tag == 4 {
-            return Some([e | (1 << 31), li, k1, k2]);
-        }
+        // Every expression now uses the same source word. Only the
+        // universe instance shares its word with the binding tag.
         (li < MEMO_LEVEL_INSTANCES && tag < 4).then_some([e, li | tag << 30, k1, k2])
     }
     /// For fixed tail words every step on the expression word is reversible:
@@ -261,7 +529,12 @@ impl Exact {
     /// The first word alone is only a bucket hash, including after doubling.
     #[inline]
     pub(super) fn encode([expression, instance, first, second]: [u32; 4]) -> [u32; 4] {
-        let salt = Self::salt(instance, first, second);
+        // Source recipes put their raw environment in the third word,
+        // and a digest of the bindings they read in the fourth. Ignore
+        // the raw scope for placement. For a fixed tail this remains a
+        // reversible transform, including keys with this marker.
+        let place = if second >= 1 << 31 { 0 } else { first };
+        let salt = Self::salt(instance, place, second);
         let x = (expression ^ salt).wrapping_mul(0x9e37_79b1);
         [x ^ (x >> 16), instance, first, second]
     }
@@ -274,55 +547,141 @@ impl Exact {
         (h ^ (h >> 32)) as u32
     }
 
-    #[inline]
-    pub(super) fn home(k: &[u32; 4], size: usize) -> usize {
-        k[0] as usize & (size - 1)
+    // There can be holes in a group after a split. Compare all matching
+    // fingerprints before taking the first available lane. A key in a
+    // following group is possible only after every earlier group fills.
+    #[inline(always)]
+    fn locate_where(&self, key: &[u32; 4], same: &impl Fn(&[u32; 4], &[u32; 4]) -> bool) -> Probe {
+        let mask = self.slots.len() - 1;
+        let (groups, tail) = self.slots.as_chunks::<8>();
+        debug_assert!(tail.is_empty());
+        let mut at = key[0] as usize & mask & !7;
+        loop {
+            let lanes = &groups[at >> 3];
+            let (mut hits, vacant) = Self::masks(lanes, key[0], mask as u32);
+            while hits != 0 {
+                let word = lanes[hits.trailing_zeros() as usize];
+                let id = word & mask as u32;
+                if same(&self.entries[id as usize].key, key) {
+                    return Probe::Found(id);
+                }
+                hits &= hits - 1;
+            }
+            if vacant != 0 {
+                return Probe::Vacant(at + vacant.trailing_zeros() as usize);
+            }
+            at = (at + 8) & mask;
+        }
+    }
+    const HOME: u32 = 1 << 31;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline(always)]
+    fn masks(lanes: &[u32; 8], hash: u32, mask: u32) -> (u32, u32) {
+        use std::arch::x86_64::*;
+        // SAFETY: one group has eight initialized 32-bit words, the load
+        // is unaligned, and this binary requires AVX2.
+        unsafe {
+            let block = _mm256_loadu_si256(lanes.as_ptr().cast());
+            let different = _mm256_xor_si256(block, _mm256_set1_epi32(hash as i32));
+            let tags =
+                _mm256_andnot_si256(_mm256_set1_epi32((mask | Self::HOME) as i32), different);
+            let hits = _mm256_cmpeq_epi32(tags, _mm256_setzero_si256());
+            let free = _mm256_cmpeq_epi32(block, _mm256_set1_epi32(-1));
+            let matching = _mm256_andnot_si256(free, hits);
+            (
+                _mm256_movemask_ps(_mm256_castsi256_ps(matching)) as u32,
+                _mm256_movemask_ps(_mm256_castsi256_ps(free)) as u32,
+            )
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[inline(always)]
+    fn masks(lanes: &[u32; 8], hash: u32, mask: u32) -> (u32, u32) {
+        let mut hits = 0;
+        let mut free = 0;
+        for (i, &word) in lanes.iter().enumerate() {
+            if word == NONE {
+                free |= 1 << i;
+            } else if (word ^ hash) & !(mask | Self::HOME) == 0 {
+                hits |= 1 << i;
+            }
+        }
+        (hits, free)
+    }
+    // The high bit marks an entry in its home group. The low bits index
+    // dense rows. The unused all-ones index distinguishes a vacant lane.
+    #[inline(always)]
+    fn word(hash: u32, id: u32, mask: u32, at: usize) -> u32 {
+        let home = (hash & mask) >> 3 == at as u32 >> 3;
+        (hash & !(mask | Self::HOME)) | id | ((home as u32) << 31)
+    }
+    fn migrate(&mut self, id: u32, mask: u32) {
+        let hash = self.entries[id as usize].key[0];
+        let mut at = (hash & mask & !7) as usize;
+        while self.slots[at] != NONE {
+            at = (at + 1) & mask as usize;
+        }
+        self.slots[at] = Self::word(hash, id, mask, at);
     }
     #[inline]
-    pub(super) fn probe(&self, k: &MemoKey) -> (Option<u32>, Option<MemoVacancy>) {
+    fn locate(&self, key: &[u32; 4]) -> Probe {
+        self.locate_where(key, &|a, b| a == b)
+    }
+
+    #[inline]
+    pub(super) fn probe(&self, k: &MemoKey) -> MemoProbe {
+        self.probe_where(k, &|a, b| a == b)
+    }
+
+    // Tag 3 denotes an ordinary environment. Its suffix field can hold
+    // a skip below 2^31 or zero. The high marker keeps these source
+    // recipes separate from exact and suffix environments.
+    #[inline]
+    pub(super) fn source_recipe(
+        &self,
+        e: u32,
+        li: u32,
+        env: u32,
+        digest: u32,
+        same: impl Fn(u32) -> bool,
+    ) -> MemoProbe {
+        let key = (e, li, 3, env, digest | (1 << 31));
+        self.probe_where(&key, &|old, new| {
+            old[0] == new[0] && old[1] == new[1] && old[3] == new[3] && same(old[2])
+        })
+    }
+
+    #[inline]
+    fn probe_where(&self, k: &MemoKey, same: &impl Fn(&[u32; 4], &[u32; 4]) -> bool) -> MemoProbe {
+        self.probe_key(k, same)
+    }
+    #[inline]
+    fn probe_key(&self, k: &MemoKey, same: &impl Fn(&[u32; 4], &[u32; 4]) -> bool) -> MemoProbe {
         let Some(k) = Self::pack(k) else {
-            return (None, None);
+            return MemoProbe::Miss(None);
         };
         let k = Self::encode(k);
-        if self.size == 0 {
-            // No bucket exists yet. The size-zero ticket always takes the
-            // insertion path, even if nested evaluation populated the table.
-            return (
-                None,
-                Some(MemoVacancy {
-                    size: 0,
-                    index: 0,
-                    key: k,
-                }),
-            );
+        // A zero-sized table has no slot. Keep the encoded key for the
+        // ordinary insert. The zero growth threshold rules out direct use.
+        if self.slots.is_empty() {
+            return MemoProbe::Miss(Some(MemoVacancy {
+                size: 0,
+                index: 0,
+                key: k,
+            }));
         }
-        let mask = self.size - 1;
-        let mut i = Self::home(&k, self.size);
-        loop {
-            let s = self.slots[i];
-            if s.val == NONE {
-                return (
-                    None,
-                    Some(MemoVacancy {
-                        size: self.size,
-                        index: i,
-                        key: k,
-                    }),
-                );
-            }
-            if s.key == k {
-                return (Some(s.val), None);
-            }
-            i = (i + 1) & mask;
+        match self.locate_where(&k, same) {
+            Probe::Found(id) => MemoProbe::Hit(self.entries[id as usize].val),
+            Probe::Vacant(index) => MemoProbe::Miss(Some(MemoVacancy {
+                size: self.slots.len(),
+                index,
+                key: k,
+            })),
         }
     }
     /// Reuse the vacant slot from this key's probe in the current attempt.
     /// Entries are never removed or moved without a resize during an attempt.
     /// A filled vacancy or a resize therefore needs the ordinary insertion.
-    /// This is the selected miss from the same evaluation. The encoded
-    /// words, not the bucket, identify the key even after nested inserts.
-    /// Return the displaced ID, or NONE if there was no previous mapping.
-    /// The graph owner revokes any primary recipe on that ID immediately.
     #[inline]
     pub(super) fn insert_probed(
         &mut self,
@@ -330,98 +689,49 @@ impl Exact {
         vacancy: Option<MemoVacancy>,
         b: &mut Budget,
         reserved: &mut u64,
-    ) -> R<u32> {
+    ) -> R<()> {
         if v == NONE {
             return Err(KErr::Resource(ResourceError::Invariant));
         }
         let Some(vacancy) = vacancy else {
-            // Only an unencodable miss arrives here without a key.
-            // Hits return or redirect the pending row without inserting.
-            return Ok(NONE);
+            return Ok(());
         };
-        if vacancy.size == self.size
-            && self.used < Self::grow_at(self.size)
-            && self.slots[vacancy.index].val == NONE
+        let size = self.slots.len();
+        if vacancy.size == size
+            && self.entries.len() < Self::grow_at(size)
+            && self.slots[vacancy.index] == NONE
         {
-            self.slots[vacancy.index] = MemoSlot {
-                key: vacancy.key,
-                val: v,
-            };
-            self.used += 1;
-            Ok(NONE)
+            self.publish(vacancy.index, vacancy.key, v);
+            Ok(())
         } else {
             self.insert_encoded(vacancy.key, v, b, reserved)
         }
     }
-
-    fn insert_encoded(
-        &mut self,
-        k: [u32; 4],
-        v: u32,
-        b: &mut Budget,
-        reserved: &mut u64,
-    ) -> R<u32> {
-        if self.size == 0 {
+    fn insert_encoded(&mut self, k: [u32; 4], v: u32, b: &mut Budget, reserved: &mut u64) -> R<()> {
+        if self.slots.is_empty() {
             charge_bytes(b, reserved, LOSSY_START * Self::SLOT)?;
-            vacant_slots(&mut self.slots, LOSSY_START)?;
-            self.size = LOSSY_START;
-        } else if self.used >= Self::grow_at(self.size) {
-            let grown = self.size.checked_mul(2).ok_or(ResourceError::Counter)?;
-            let new_bytes = grown
+            self.grow_to(LOSSY_START)?;
+        } else if self.entries.len() >= Self::grow_at(self.slots.len()) {
+            let old_size = self.slots.len();
+            let grown = old_size.checked_mul(2).ok_or(ResourceError::Counter)?;
+            // SLOT is exactly one MemoSlot. Once the first part is
+            // full, it stays in place and remains charged. Only the
+            // directory and the later rows can need replacements.
+            let keep = if old_size >= MEMO_DENSE {
+                MemoRows::FIRST
+            } else {
+                0
+            };
+            let new_bytes = (grown - keep)
                 .checked_mul(Self::SLOT)
                 .ok_or(ResourceError::Counter)?;
-            let old_bytes = self
-                .size
+            let old_bytes = (old_size - keep)
                 .checked_mul(Self::SLOT)
                 .ok_or(ResourceError::Counter)?;
-            // The old logical buffer stays charged while physical backing
-            // grows and entries migrate. A failed allocation leaves the
-            // successful reservation with the attempt owner for retirement.
+            // Reserve before either allocation. On failure the attempt
+            // owner retires every successful reservation.
             charge_bytes(b, reserved, new_bytes)?;
-            // Physical growth only. Logical admission reserves both
-            // buffers above and retires the old logical charge below,
-            // independent of allocator reuse.
-            let old_size = self.size;
-            let vacant = self.slots[..old_size]
-                .iter()
-                .position(|s| s.val == NONE)
-                .ok_or(ResourceError::Invariant)?;
-            vacant_slots(&mut self.slots, grown)?;
-            // Start after an original vacancy and visit each old bucket once.
-            // Each old cluster is visited from its home side. Reinserted entries
-            // occupy an already-visited cyclic rank in either half. The two
-            // cuts (vacant and vacant + old_size) stay empty: a home rank is
-            // at most its original slot rank, so reinsertion stops by that rank
-            // in its half. Later clearing cannot open a completed probe path.
-            // Growth below full load guarantees an original vacancy and termination.
-            let first = (vacant + 1) & (old_size - 1);
-            // The active prefix has exactly the doubled power-of-two size.
-            // A probe index is below that length. Its successor cannot
-            // overflow usize, and the mask wraps the last bucket to zero.
-            let slots = &mut self.slots[..grown];
-            let mask = slots.len() - 1;
-            for range in [first..old_size, 0..first] {
-                // Each range ends at or before the old length, within
-                // the doubled slice. Make that bound explicit before scanning.
-                assert!(range.end <= slots.len());
-                for at in range {
-                    let s = slots[at];
-                    if s.val != NONE {
-                        let mut i = s.key[0] as usize & mask;
-                        // At its new home the original loop clears this row, observes
-                        // that vacancy on its first probe, and writes the same row back.
-                        if i == at {
-                            continue;
-                        }
-                        slots[at].val = NONE;
-                        while slots[i].val != NONE {
-                            i = i.wrapping_add(1) & mask;
-                        }
-                        slots[i] = s;
-                    }
-                }
-            }
-            self.size = grown;
+            self.grow_to(grown)?;
             let old_bytes = u64::try_from(old_bytes).map_err(|_| ResourceError::Counter)?;
             let remaining = reserved
                 .checked_sub(old_bytes)
@@ -429,39 +739,93 @@ impl Exact {
             b.release(old_bytes)?;
             *reserved = remaining;
         }
-        let mask = self.size - 1;
-        let mut i = Self::home(&k, self.size);
-        loop {
-            let s = &mut self.slots[i];
-            if s.val == NONE {
-                *s = MemoSlot { key: k, val: v };
-                self.used += 1;
-                return Ok(NONE);
-            }
-            if s.key == k {
-                return Ok(std::mem::replace(&mut s.val, v));
-            }
-            i = (i + 1) & mask;
+        match self.locate(&k) {
+            Probe::Found(id) => self.entries[id as usize].val = v,
+            Probe::Vacant(at) => self.publish(at, k, v),
         }
+        Ok(())
+    }
+    #[inline]
+    fn publish(&mut self, at: usize, key: [u32; 4], val: u32) {
+        let size = self.slots.len();
+        let id = self.entries.len();
+        debug_assert!(id < Self::grow_at(size) && id < self.entries.capacity());
+        self.entries.push(MemoSlot { key, val });
+        self.slots[at] = Self::word(key[0], id as u32, (size - 1) as u32, at);
+    }
+    // Rebuild just the directory. Each key keeps its insertion index.
+    fn split_groups(&mut self, split: u32, mask: u32) {
+        // Each entry stored in its home group stays in the same lane
+        // or moves to its twin in the upper half. The directory still
+        // carries the distinguishing hash bit. Only displaced keys need
+        // a fresh probe, after both halves have received all home keys.
+        let (lo, hi) = self.slots.split_at_mut(split as usize);
+        let n = self.entries.len();
+        // One extra row per displaced key fits the newly reserved half.
+        debug_assert!(self.entries.capacity() >= 2 * n);
+        for (low, high) in lo
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(hi.as_chunks_mut::<8>().0)
+        {
+            let words = *low;
+            if words.iter().copied().fold(u32::MAX, |a, b| a & b) & Self::HOME == 0 {
+                for word in words {
+                    if word & Self::HOME == 0 {
+                        self.entries.push(MemoSlot {
+                            key: [0; 4],
+                            val: word & (split - 1),
+                        });
+                    }
+                }
+            }
+            // Clear the split bit where it becomes part of the row index.
+            // Test the empty sentinel separately since it has both bits set.
+            for i in 0..8 {
+                let word = words[i];
+                low[i] = if word & (Self::HOME | split) == Self::HOME {
+                    word
+                } else {
+                    NONE
+                };
+                high[i] = if (word & (Self::HOME | split) == Self::HOME | split) & (word != NONE) {
+                    word & !split
+                } else {
+                    NONE
+                };
+            }
+        }
+        while self.entries.len() > n {
+            let id = self.entries.pop().unwrap().val;
+            self.migrate(id, mask);
+        }
+    }
+
+    fn grow_to(&mut self, size: usize) -> R<()> {
+        // Keep the high bit available for HOME even with a larger budget.
+        // The 96 GiB profile would already decline the 120 GiB reservation.
+        if size > Self::HOME as usize {
+            return Err(ResourceError::Storage.into());
+        }
+        let mask = (size - 1) as u32;
+        self.entries.ensure(Self::grow_at(size))?;
+        self.slots
+            .try_reserve_exact(size - self.slots.len())
+            .map_err(|_| alloc_failed())?;
+        let old = self.slots.len();
+        self.slots.resize(size, NONE);
+        if old != 0 {
+            debug_assert_eq!(size, 2 * old);
+            self.split_groups(old as u32, mask);
+        }
+        Ok(())
     }
     pub(super) fn held(&self) -> usize {
-        (self.slots.capacity() + self.spare.capacity()) * Self::SLOT
+        self.slots.capacity() * size_of::<u32>()
+            + self.entries.capacity() * size_of::<MemoSlot>()
+            + self.leaves.rows.capacity() * LeafTable::BYTES
     }
-}
-const VACANT_BLOCK: [MemoSlot; 64] = [MEMO_VACANT; 64];
-
-/// At least `n` physical slots. Existing slots keep their contents.
-fn vacant_slots(v: &mut Vec<MemoSlot>, n: usize) -> R<()> {
-    if v.len() < n {
-        v.try_reserve_exact(n - v.len())
-            .map_err(|_| alloc_failed())?;
-        // The complete tail was reserved above. Each copy stays within it.
-        while v.len() < n {
-            let count = (n - v.len()).min(VACANT_BLOCK.len());
-            v.extend_from_slice(&VACANT_BLOCK[..count]);
-        }
-    }
-    Ok(())
 }
 /// At least `n` physical slots (fallible); new slots are vacant.
 pub(super) fn physical<T: Copy>(v: &mut Vec<Option<T>>, n: usize) -> R<()> {

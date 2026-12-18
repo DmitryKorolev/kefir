@@ -17,7 +17,7 @@ mod renovation;
 /// original role slots: checked public typing signatures, and exact pinned
 /// closures for stronger interpretation. Partial masks/slots authorize neither.
 /// Each completed frontier covers its own full witness and committed visibility.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) struct Certificate {
     masks: [[u32; manifest::MASK_WORDS]; PIN_COUNT],
     slots: [u32; 7],
@@ -176,7 +176,7 @@ impl Certificate {
     }
 }
 
-impl Environment {
+impl Environment<'_> {
     pub(super) fn is_byte_family(
         &self,
         canon: u32,
@@ -435,7 +435,7 @@ fn names(
     Ok(true)
 }
 
-impl Environment {
+impl Environment<'_> {
     /// Called only for an original declaration after successful ordinary
     /// validation and session cleanup. The returned copy remains private until
     /// the same declaration is installed; theorem-copy never calls this path.
@@ -529,7 +529,7 @@ impl Environment {
     }
 }
 
-impl Environment {
+impl Environment<'_> {
     /// Retained committed handles only. Neither a current name lookup nor a
     /// staging signature can lend authority to String literal interpretation.
     pub(crate) fn string_type(
@@ -607,7 +607,7 @@ impl Environment {
     }
 }
 
-impl Environment {
+impl Environment<'_> {
     /// Same certificate scope as String typing. These are retained committed
     /// identities, never names discovered in an unvalidated current group.
     #[allow(clippy::too_many_arguments)]

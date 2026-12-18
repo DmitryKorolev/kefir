@@ -24,7 +24,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         let d = self.binder_dom(lam)?;
         let od = self.binder_dom(w)?;
-        if !self.defeq(d, od)? {
+        if !self.defeq_types(d, od)? {
             return Ok(false);
         }
         let x = self.open_local(d)?;
@@ -74,14 +74,14 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(false);
         }
         let total = ind.nparams + ind.ctors[0].num_fields;
-        let supplied = self.cells[spine as usize].len;
+        let supplied = self.cells.get(spine).len;
         if supplied > total {
             return Ok(false);
         }
         let (Some(tx), Some(tc)) = (self.infer_value(x)?, self.infer_value(ctor)?) else {
             return Ok(false);
         };
-        if !self.defeq(tx, tc)? {
+        if !self.defeq_types(tx, tc)? {
             return Ok(false);
         }
         if supplied == total {
@@ -104,10 +104,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
         family: u32,
         compare: impl FnOnce(&mut Self, u32, u32, u32) -> R<bool>,
     ) -> R<bool> {
-        let Val::Const { ci, li, spine } = self.vals[ctor as usize] else {
+        let Val::Const { ci, li, spine, .. } = self.vals[ctor as usize] else {
             return Ok(false);
         };
-        let original_arity = self.cells[spine as usize].len;
+        let original_arity = self.cells.get(spine).len;
         let start_depth = self.depth;
         let start_binders = self.binders.len();
         let result = (|| {
@@ -120,9 +120,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 ctor = self.apply(ctor, arg)?;
                 other = self.apply(other, arg)?;
             }
-            if !matches!(self.vals[ctor as usize], Val::Const { ci: head, li: levels, spine }
+            if !matches!(self.vals[ctor as usize], Val::Const { ci: head, li: levels, spine,.. }
                 if head == ci && levels == li
-                    && self.cells[spine as usize].len == original_arity + missing)
+                    && self.cells.get(spine).len == original_arity + missing)
             {
                 return Ok(false);
             }
@@ -142,7 +142,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
 
     fn struct_eta_fields(&mut self, x: u32, ctor: u32, tc: u32, fci: u32) -> R<bool> {
-        let Val::Const { ci, li, spine } = self.vals[ctor as usize] else {
+        let Val::Const { ci, li, spine, .. } = self.vals[ctor as usize] else {
             return Ok(false);
         };
         let Some(ind) = self.const_view(fci)?.ind else {
@@ -237,13 +237,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 let local = self.open_local(domain)?;
                 ty = self.instantiate(ty, local)?;
             }
-            let Val::Const { ci, li, spine } = self.vals[ty as usize] else {
+            let Val::Const { ci, li, spine, .. } = self.vals[ty as usize] else {
                 return Ok(false);
             };
             let Some(ind) = self.const_view(ci)?.ind else {
                 return Ok(false);
             };
-            if !ind.permissions.has_eta() || self.cells[spine as usize].len != ind.nparams {
+            if !ind.permissions.has_eta() || self.cells.get(spine).len != ind.nparams {
                 return Ok(false);
             }
             let rule = ind.ctors[0];
@@ -303,13 +303,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
 
     fn partial_recursor_eta(&mut self, other: u32, recursor: u32) -> R<bool> {
-        let Val::Const { ci, li, spine } = self.vals[recursor as usize] else {
+        let Val::Const { ci, li, spine, .. } = self.vals[recursor as usize] else {
             return Ok(false);
         };
         let Some(rec) = self.const_view(ci)?.rec else {
             return Ok(false);
         };
-        let supplied = self.cells[spine as usize].len;
+        let supplied = self.cells.get(spine).len;
         let arity = rec
             .common
             .checked_add(rec.nidx)
@@ -344,11 +344,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 ci: head,
                 li: instance,
                 spine,
+                ..
             } = self.vals[recursor as usize]
             else {
                 return Ok(false);
             };
-            if head != ci || instance != li || self.cells[spine as usize].len != arity {
+            if head != ci || instance != li || self.cells.get(spine).len != arity {
                 return Ok(false);
             }
             let Some(reduced) = self.iota(ci, li, spine)? else {
@@ -382,6 +383,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let Some(tc) = self.infer_value(c)? else {
             return Ok(false);
         };
-        self.defeq(w, tc)
+        self.defeq_types(w, tc)
     }
 }

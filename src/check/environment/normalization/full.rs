@@ -193,10 +193,10 @@ impl Scope<'_> {
 /// remain unbranded; checkedness and no-origin-forgery remain caller invariants.
 pub(crate) struct Session<'a> {
     scope: Scope<'a>,
-    environment: &'a Environment,
+    environment: &'a Environment<'a>,
     expressions: &'a mut Expressions,
     levels: &'a mut Levels,
-    names: &'a Names,
+    names: &'a Names<'a>,
     locals: &'a mut LocalContext,
     ledger: &'a mut SessionCacheBudget,
     budget: &'a mut Budget,

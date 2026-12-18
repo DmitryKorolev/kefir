@@ -1,4 +1,7 @@
 //! Single-use public reader/report owner. Unwinding is caught only by the CLI.
+#[cfg(windows)]
+mod windows;
+
 use crate::{
     Outcome, candidate_identity,
     check::environment::validation::stream,
@@ -219,8 +222,9 @@ impl Run {
     /// then checked with renumbered expression ids. Proof rows stay
     /// in memory unless the run opted in with `with_proof_row_release`; then
     /// each checked theorem's proof rows are released when the temporary
-    /// directory (`std::env::temp_dir`) is disk-backed. Any other input, a pre-scan that stops, or another
-    /// platform checks the file exactly as `check` would. If the renumbered
+    /// directory (`std::env::temp_dir`) is disk-backed. Native regular files of at least 8 MiB
+    /// can use proof workers with or without renumbering. The CPU
+    /// allowance limits the team and can affect resource charges. If the renumbered
     /// decode contradicts its pre-scan (for example, the file changed), every
     /// result is discarded and the file is checked again from its start in
     /// streaming mode; nothing is published before. Verdicts agree in both
@@ -231,13 +235,30 @@ impl Run {
         file: &mut std::fs::File,
         output: &mut (impl Write + Send),
     ) -> Outcome {
+        self.check_file_parallel(file, output, Self::MAX_PROOF_THREADS)
+    }
+
+    /// Largest representable request for two partitions per worker.
+    pub const MAX_PROOF_THREADS: usize = usize::MAX / 2;
+
+    /// Like `check_file`, with a positive upper limit on proof workers.
+    /// One selects serial checking. CPU and input eligibility still apply.
+    pub fn check_file_parallel(
+        &mut self,
+        file: &mut std::fs::File,
+        output: &mut (impl Write + Send),
+        threads: usize,
+    ) -> Outcome {
+        if !(1..=Self::MAX_PROOF_THREADS).contains(&threads) {
+            return self.input_error(InputError::Arguments, output);
+        }
         #[cfg(target_family = "wasm")]
         {
-            return self.check_file_here(file, output);
+            return self.check_file_here(file, output, threads);
         }
         #[cfg(not(target_family = "wasm"))]
         self.on_check_thread(output, move |this, output| {
-            this.check_file_here(file, output)
+            this.check_file_here(file, output, threads)
         })
     }
 
@@ -272,14 +293,38 @@ impl Run {
         }
     }
     fn check_streaming(&mut self, reader: &mut impl Read, output: &mut impl Write) -> Outcome {
-        match self.check_here(reader, None, output) {
+        match self.check_here(reader, None, output, 1) {
             Ok(outcome) => outcome,
             Err(Restart) => Outcome::InternalError, // no hint, no contradiction
         }
     }
 
-    fn check_file_here(&mut self, file: &mut std::fs::File, output: &mut impl Write) -> Outcome {
-        self.check_file_with(file, output, Self::prescan)
+    fn check_file_here(
+        &mut self,
+        file: &mut std::fs::File,
+        output: &mut impl Write,
+        limit: usize,
+    ) -> Outcome {
+        let threads = if limit > 1
+            && !cfg!(target_family = "wasm")
+            && file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() >= 8 << 20)
+        {
+            let system = || std::thread::available_parallelism().map_or(1, usize::from);
+            #[cfg(windows)]
+            let available = windows::process_cpus().unwrap_or_else(system);
+            #[cfg(not(windows))]
+            let available = system();
+            Self::team_size(limit, available)
+        } else {
+            1
+        };
+        self.check_file_with(file, output, Self::prescan, threads)
+    }
+
+    fn team_size(limit: usize, available: usize) -> usize {
+        limit.min(available).max(1)
     }
 
     /// `check_file` with the pre-scan supplied, so tests can give any hint.
@@ -288,6 +333,7 @@ impl Run {
         file: &mut std::fs::File,
         output: &mut impl Write,
         prescan: impl FnOnce(&std::fs::File) -> Option<crate::syntax::expressions::Hint>,
+        proof_threads: usize,
     ) -> Outcome {
         use std::io::{Seek, SeekFrom};
         if self.phase != Phase::Ready {
@@ -304,7 +350,7 @@ impl Run {
             return self.input_error(InputError::Io, output);
         }
         let hint = if regular { prescan(file) } else { None };
-        match self.check_here(file, hint, output) {
+        match self.check_here(file, hint, output, proof_threads) {
             Ok(outcome) => outcome,
             Err(Restart) => {
                 // Nothing was published. Discard the attempt whole, including
@@ -343,6 +389,7 @@ impl Run {
         reader: &mut impl Read,
         hint: Option<crate::syntax::expressions::Hint>,
         output: &mut impl Write,
+        proof_threads: usize,
     ) -> Result<Outcome, Restart> {
         let stack_anchor = 0u8;
         if self.phase != Phase::Ready {
@@ -371,10 +418,10 @@ impl Run {
             &mut decoder,
             &mut self.budget,
             self.axiom_policy,
+            proof_threads,
         );
-        if decoder.contradicted() {
-            return Err(Restart);
-        }
+        let restart = decoder.contradicted()
+            || (proof_threads > 1 && !matches!(&result, Ok(c) if c.rejection().is_none()));
         // A failed writeback could have let a released proof row read back
         // stale: publish an internal failure, never the result.
         let intact = decoder.backing_intact();
@@ -389,6 +436,9 @@ impl Run {
                 None,
                 output,
             ));
+        }
+        if restart {
+            return Err(Restart);
         }
         Ok(match result {
             Ok(complete) => {

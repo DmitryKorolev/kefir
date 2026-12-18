@@ -132,7 +132,7 @@ impl Buffer {
 /// No semantic lookup API or event: reads only immutable construction-validated
 /// nodes/payloads. Prefix slots strictly decrease by Names::append's invariant.
 fn component<'a>(
-    names: &'a Names,
+    names: &'a Names<'a>,
     id: NameId,
     d: &mut Diagnostics,
 ) -> Option<Option<(NameId, u32, &'a [u8])>> {

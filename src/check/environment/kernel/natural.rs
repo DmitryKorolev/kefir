@@ -153,7 +153,7 @@ pub(super) fn computed_nat_in(
                 slot.into_boxed_slice()
                     .try_into()
                     .map_err(|_| ResourceError::Invariant)?,
-                std::cell::Cell::new(0),
+                NONE,
             )
         }
     })

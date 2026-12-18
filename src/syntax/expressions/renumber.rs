@@ -133,6 +133,21 @@ impl Plan {
     pub(super) fn exports(&self) -> u32 {
         self.next_export
     }
+    /// End of the proof interval for a decoded export prefix. Scheduling
+    /// and residency only. This does not authorize reading a syntax row.
+    #[cfg(target_os = "linux")]
+    pub(super) fn proof_end(&self, exports: u32) -> Option<u32> {
+        if exports == self.next_export {
+            return self.proof_lo.checked_add(self.proof_next);
+        }
+        if exports > self.next_export {
+            return None;
+        }
+        let entry = self.dir.get(exports as usize >> 6)?;
+        let mask = (1u64 << (exports & 63)) - 1;
+        self.proof_lo
+            .checked_add(entry.rank + (entry.word & mask).count_ones())
+    }
     /// The internal id of an already decoded export row. The decoder's id
     /// index admits only decoded rows (dense recognition requires a smaller
     /// number, and the general path finds only inserted ids), so this is
@@ -158,6 +173,11 @@ impl Plan {
     #[inline(always)]
     pub(super) fn next_internal(&self) -> u32 {
         self.next_slot
+    }
+    /// Each advance consumes one export and at most one proof slot.
+    /// Permanent IDs are assigned densely from zero, without page padding.
+    pub(super) fn permanent_end(&self) -> u32 {
+        self.next_export - self.proof_next
     }
     #[inline(always)]
     pub(super) fn advance(&mut self) {

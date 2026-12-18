@@ -71,6 +71,7 @@ impl Kernel<'_, '_> {
                 ci,
                 li: 0,
                 spine: 0,
+                ..
             } = self.vals[candidate as usize]
             else {
                 continue;
@@ -109,7 +110,10 @@ impl Kernel<'_, '_> {
                         BlockerRoot::Fresh(local) => wh == local,
                     });
             }
-            let Val::Const { ci, li, mut spine } = self.vals[wh as usize] else {
+            let Val::Const {
+                ci, li, mut spine, ..
+            } = self.vals[wh as usize]
+            else {
                 return Ok(false);
             };
             let Some(rec) = self.const_view(ci)?.rec else {
@@ -139,7 +143,7 @@ impl Kernel<'_, '_> {
             }
             for _ in 0..trim {
                 self.step()?;
-                spine = self.cells[spine as usize].prev();
+                spine = self.cells.get(spine).prev;
             }
             trim = 0;
             let k = rec
@@ -147,13 +151,13 @@ impl Kernel<'_, '_> {
                 .checked_add(rec.nidx)
                 .and_then(|n| n.checked_add(1))
                 .ok_or(ResourceError::Invariant)?;
-            if self.cells[spine as usize].len < k {
+            if self.cells.get(spine).len < k {
                 return Ok(false);
             }
-            while self.cells[spine as usize].len > k {
+            while self.cells.get(spine).len > k {
                 self.step()?;
-                let p = self.cells[spine as usize];
-                if p.tag() != 0 {
+                let p = self.cells.get(spine);
+                if p.tag != 0 {
                     if !matches!(root, BlockerRoot::Fresh(_)) {
                         return Ok(false);
                     }
@@ -166,7 +170,8 @@ impl Kernel<'_, '_> {
                     let prefix = self.push(Val::Const {
                         ci,
                         li,
-                        spine: p.prev(),
+                        spine: p.prev,
+                        delta: NONE,
                     })?;
                     if !self.data_family(prefix, st.canon, false)? {
                         return Ok(false);
@@ -174,7 +179,7 @@ impl Kernel<'_, '_> {
                     let Some(xt) = self.infer_value(prefix)? else {
                         return Ok(false);
                     };
-                    let ft = self.proj_type(prefix, xt, p.tag() - 1, p.item, true)?;
+                    let ft = self.proj_type(prefix, xt, p.tag - 1, p.item, true)?;
                     let Some(sort) = self.infer_value(ft)? else {
                         return Ok(false);
                     };
@@ -185,20 +190,20 @@ impl Kernel<'_, '_> {
                         return Ok(false);
                     }
                 }
-                spine = p.prev();
+                spine = p.prev;
             }
             // A checked recursor prefix before its major has Pi type, so it
             // cannot be a projection target. Validate the cell representation
             // before using the major: a projection's item is a constant-info
             // ID, while an application's item is a value ID.
-            let major = self.cells[spine as usize];
+            let major = self.cells.get(spine);
             while spine != 0 {
                 self.step()?;
-                let p = self.cells[spine as usize];
-                if p.tag() != 0 {
+                let p = self.cells.get(spine);
+                if p.tag != 0 {
                     return Ok(false);
                 }
-                spine = p.prev();
+                spine = p.prev;
             }
             // Only an application cell carries a value id in its item.
             n = major.item;
@@ -219,15 +224,15 @@ impl Kernel<'_, '_> {
         context: BlockerRoot,
     ) -> R<Option<(u32, u32, u32)>> {
         let w = self.whnf(v)?;
-        let Val::Const { ci, li, spine } = self.vals[w as usize] else {
+        let Val::Const { ci, li, spine, .. } = self.vals[w as usize] else {
             return Ok(None);
         };
-        let a = self.cells[spine as usize];
-        if a.tag() != 0 || a.prev() == 0 {
+        let a = self.cells.get(spine);
+        if a.tag != 0 || a.prev == 0 {
             return Ok(None);
         }
-        let p = self.cells[a.prev() as usize];
-        if p.tag() == 0 {
+        let p = self.cells.get(a.prev);
+        if p.tag == 0 {
             return Ok(None);
         }
         let Some(ind) = self.const_view(p.item)?.ind else {
@@ -236,14 +241,15 @@ impl Kernel<'_, '_> {
         if !ind.nonrecursive
             || ind.nidx != 0
             || ind.ctors.len() != 1
-            || p.tag() > ind.ctors[0].num_fields
+            || p.tag > ind.ctors[0].num_fields
         {
             return Ok(None);
         }
         let src = self.push(Val::Const {
             ci,
             li,
-            spine: p.prev(),
+            spine: p.prev,
+            delta: NONE,
         })?;
         let fam = self.const_view(p.item)?.canon;
         if !self.data_family(src, fam, false)? {
@@ -259,7 +265,7 @@ impl Kernel<'_, '_> {
             let Some(ty) = self.infer_value(src)? else {
                 return Ok(None);
             };
-            let field = self.proj_type(src, ty, p.tag() - 1, p.item, true)?;
+            let field = self.proj_type(src, ty, p.tag - 1, p.item, true)?;
             let pi = self.pi_like(field)?;
             let domain = self.binder_dom(pi)?;
             let result = self.instantiate(pi, a.item)?;
@@ -268,7 +274,7 @@ impl Kernel<'_, '_> {
                 return Ok(None);
             }
         }
-        Ok(Some((self.const_view(p.item)?.canon, p.tag(), a.item)))
+        Ok(Some((self.const_view(p.item)?.canon, p.tag, a.item)))
     }
 
     pub(super) fn contextual_applied_projection_difference(
@@ -308,7 +314,7 @@ impl Kernel<'_, '_> {
         for e in [left, right] {
             let ty = self.infer(e, 0, 0, true)?;
             let wh = self.whnf(ty)?;
-            if !matches!(self.vals[wh as usize],Val::Const{ci,spine:0,li:0} if ci==nat) {
+            if !matches!(self.vals[wh as usize],Val::Const{ci,spine:0,li:0, .. } if ci==nat) {
                 return Ok(false);
             }
         }
@@ -324,14 +330,17 @@ impl Kernel<'_, '_> {
             let Val::Local { id, spine: 0 } = self.vals[u as usize] else {
                 continue;
             };
-            let Val::Const { ci, li: 0, spine } = self.vals[v as usize] else {
+            let Val::Const {
+                ci, li: 0, spine, ..
+            } = self.vals[v as usize]
+            else {
                 continue;
             };
             if ci != succ || spine == 0 {
                 continue;
             }
-            let arg = self.cells[spine as usize];
-            if arg.tag() != 0 || arg.prev() != 0 {
+            let arg = self.cells.get(spine);
+            if arg.tag != 0 || arg.prev != 0 {
                 continue;
             }
             let t = self.whnf(arg.item)?;
@@ -371,7 +380,7 @@ impl Kernel<'_, '_> {
         }
         let parameters = ind.nparams;
         let arity = ind.ctors[0].num_fields + parameters;
-        let supplied = self.cells[spine as usize].len;
+        let supplied = self.cells.get(spine).len;
         if supplied >= arity {
             return Ok(false);
         }
@@ -415,8 +424,8 @@ impl Kernel<'_, '_> {
                     let Val::Local { id: head, spine } = k.vals[projection as usize] else {
                         continue;
                     };
-                    let tail = k.cells[spine as usize];
-                    if head != id || tail.item != family || tail.tag() != field + 1 {
+                    let tail = k.cells.get(spine);
+                    if head != id || tail.item != family || tail.tag != field + 1 {
                         continue;
                     }
                     let Some(ty) = k.infer_value(argument)? else {
@@ -475,11 +484,13 @@ impl Kernel<'_, '_> {
                 ci: x,
                 li: lx,
                 spine: 0,
+                ..
             },
             Val::Const {
                 ci: y,
                 li: ly,
                 spine: 0,
+                ..
             },
         ) = (self.vals[a as usize], self.vals[c as usize])
         else {

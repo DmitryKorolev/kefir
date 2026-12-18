@@ -106,10 +106,15 @@ impl<'e, 'w> Kernel<'e, 'w> {
     pub(in super::super) fn spines(&mut self, a: u32, c: u32, skip: u64) -> R<Option<bool>> {
         let (sa, sc, head) = match (self.vals[a as usize], self.vals[c as usize]) {
             (Val::Local { id, spine: x }, Val::Local { spine: y, .. }) => (x, y, Ok(id)),
-            (Val::Const { ci, li, spine: x }, Val::Const { spine: y, .. }) => (x, y, Err((ci, li))),
+            (
+                Val::Const {
+                    ci, li, spine: x, ..
+                },
+                Val::Const { spine: y, .. },
+            ) => (x, y, Err((ci, li))),
             _ => return Ok(Some(false)),
         };
-        if self.cells[sa as usize].len != self.cells[sc as usize].len {
+        if self.cells.get(sa).len != self.cells.get(sc).len {
             return Ok(Some(false));
         }
         if sa == sc {
@@ -117,21 +122,31 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         // Short spines are read into stack arrays: comparisons nest as deeply
         // as the terms do, beyond what the buffer pool holds.
-        let n = self.cells[sa as usize].len as usize;
+        let n = self.cells.get(sa).len as usize;
         if n <= SMALL_SPINE {
             let (mut xs, mut ys) = ([0u32; SMALL_SPINE], [0u32; SMALL_SPINE]);
             let (mut p, mut q) = (sa, sc);
             for i in (0..n).rev() {
-                let (cp, cq) = (self.cells[p as usize], self.cells[q as usize]);
-                if cp.tag() != 0 || cq.tag() != 0 {
+                let (cp, cq) = (self.cells.get(p), self.cells.get(q));
+                if cp.tag != 0 || cq.tag != 0 {
                     return self.same_cells(sa, sc).map(Some);
                 }
                 xs[i] = cp.item;
                 ys[i] = cq.item;
-                p = cp.prev();
-                q = cq.prev();
+                p = cp.prev;
+                q = cq.prev;
             }
-            return self.same_args(&xs[..n], &ys[..n], head, skip);
+            let different = differing_lanes(&xs, &ys);
+            let mut remaining = different & !(skip as u8);
+            let positions = std::iter::from_fn(move || {
+                if remaining == 0 {
+                    return None;
+                }
+                let i = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                Some(i)
+            });
+            return self.compare_positions(&xs[..n], &ys[..n], head, positions);
         }
         let Some(xs) = self.spine_args_opt(sa)? else {
             return self.same_cells(sa, sc).map(Some);
@@ -179,17 +194,27 @@ impl<'e, 'w> Kernel<'e, 'w> {
         head: Result<u32, (u32, u32)>,
         skip: u64,
     ) -> R<Option<bool>> {
+        let positions =
+            (0..xs.len()).filter(|&i| xs[i] != ys[i] && (i >= 64 || skip & (1u64 << i) == 0));
+        self.compare_positions(xs, ys, head, positions)
+    }
+    // Each traversal visits the same unequal, non-erased positions in order.
+    // Keep every argument available for dependent Pi instantiation.
+    fn compare_positions<I: Iterator<Item = usize> + Clone>(
+        &mut self,
+        xs: &[u32],
+        ys: &[u32],
+        head: Result<u32, (u32, u32)>,
+        positions: I,
+    ) -> R<Option<bool>> {
         // A non-proof argument pair that is visibly different ends this
         // route before any earlier, possibly expensive, pair is compared.
         // `false` here is not a conclusion: argument-first comparison then
         // unfolds, and anywhere else the attempt may only be abandoned.
         let mut constant_type = None;
         let (mut fty, mut at) = (NONE, 0usize);
-        for i in 0..xs.len() {
-            if xs[i] != ys[i]
-                && (i >= 64 || (skip >> i) & 1 == 0)
-                && self.visibly_distinct(xs[i], ys[i])?
-            {
+        for i in positions.clone() {
+            if self.visibly_distinct(xs[i], ys[i])? {
                 match self.arg_is_proof_with_type(
                     &mut fty,
                     &mut at,
@@ -207,12 +232,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let mut fty = NONE;
         let mut at = 0usize;
         let mut typed = true;
-        for i in 0..xs.len() {
+        // Count erased positions actually reached in the second pass.
+        // An earlier visible mismatch may end the first pass altogether.
+        for i in positions {
             let (x, y) = (xs[i], ys[i]);
-            if i < 64 && (skip >> i) & 1 == 1 {
-                continue;
-            }
-            if x == y || self.eq_ok.contains(&(x.min(y), x.max(y))) {
+            // Representable delayed and forced spills alike mark
+            // this owner before entering the fallback table.
+            let state = self.pair_state(x, y);
+
+            if state == PairState::Confirmed
+                || (state == PairState::Spill && self.eq_ok.contains(&(x.min(y), x.max(y))))
+            {
                 continue;
             }
             let mut not_proof = false;
@@ -234,7 +264,15 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     Err(e) => return Err(e),
                 }
             }
-            if !self.defeq_with(x, y, not_proof)? {
+            if !self.defeq_with(
+                x,
+                y,
+                if not_proof {
+                    Compared::NonProof
+                } else {
+                    Compared::Terms
+                },
+            )? {
                 return Ok(Some(false));
             }
         }
@@ -354,24 +392,49 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     fn same_cells(&mut self, sa: u32, sc: u32) -> R<bool> {
         let (mut x, mut y) = (sa, sc);
-        if self.cells[x as usize].len != self.cells[y as usize].len {
+        if self.cells.get(x).len != self.cells.get(y).len {
             return Ok(false);
         }
         while x != y {
-            let (cx, cy) = (self.cells[x as usize], self.cells[y as usize]);
-            if cx.tag() != cy.tag() {
+            let (cx, cy) = (self.cells.get(x), self.cells.get(y));
+            if cx.tag != cy.tag {
                 return Ok(false);
             }
-            if cx.tag() == 0 {
+            if cx.tag == 0 {
                 if !self.defeq(cx.item, cy.item)? {
                     return Ok(false);
                 }
             } else if cx.item != cy.item {
                 return Ok(false);
             }
-            x = cx.prev();
-            y = cy.prev();
+            x = cx.prev;
+            y = cy.prev;
         }
         Ok(true)
+    }
+}
+
+/// Both unused suffixes are initialized to zero by the caller.
+#[inline]
+fn differing_lanes(xs: &[u32; 8], ys: &[u32; 8]) -> u8 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::{
+            _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+        };
+        // SAFETY: both arrays contain 32 bytes and AVX2 is enabled for this target.
+        unsafe {
+            let x = _mm256_loadu_si256(xs.as_ptr().cast());
+            let y = _mm256_loadu_si256(ys.as_ptr().cast());
+            let equal = _mm256_cmpeq_epi32(x, y);
+            !(_mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u8)
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        xs.iter()
+            .zip(ys)
+            .enumerate()
+            .fold(0, |bits, (i, (x, y))| bits | (u8::from(x != y) << i))
     }
 }

@@ -18,8 +18,24 @@ cd "$(dirname "$0")/.."
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 export CARGO_PROFILE_RELEASE_LTO=fat
 flags=${KEFIR_PGO_FLAGS:--C target-cpu=native}
-work=target/pgo
-rm -rf "$work"
+# Follow Alexey Ivanov's arena-minute PGO driver (42ba83e45).
+# Concurrent invocations must never delete or merge one another's raw data.
+out=${CARGO_TARGET_DIR:-target}/pgo
+mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+work=$(mktemp -d "$out/.build.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# Keep KEFIR_PGO_FLAGS space-separated as before. Pass the profile path
+# separately so a checkout or target directory containing spaces works.
+sep=$(printf '\037')
+encoded=
+set -f
+for arg in $flags; do
+  encoded="$encoded$arg$sep"
+done
+set +f
 mkdir -p "$work/build-profiles" "$work/train" "$work/inputs"
 
 host=$(rustc -vV | sed -n 's/^host: //p')
@@ -35,10 +51,10 @@ done < pgo/inputs.sha256
 
 # Build scripts and proc-macros also run instrumented while compiling; their
 # profiles land in build-profiles and are never merged.
-RUSTFLAGS="$flags -C profile-generate=$PWD/$work/build-profiles" \
+CARGO_ENCODED_RUSTFLAGS="${encoded}-Cprofile-generate=$work/build-profiles" \
   cargo build --release --locked --bin kefir --target-dir "$work/generate"
 while read -r _ name _; do
-  LLVM_PROFILE_FILE="$PWD/$work/train/$name.profraw" \
+  LLVM_PROFILE_FILE="$work/train/$name.profraw" \
     IN="$work/inputs/$name.ndjson" "$work/generate/release/kefir" \
     --axiom-policy=allow-all-declared-axioms > "$work/$name.report" \
     || { echo "pgo: training on $name was not accepted" >&2; exit 1; }
@@ -50,5 +66,5 @@ while read -r _ name weight; do
   set -- "$@" "--weighted-input=${weight:-1},$work/train/$name.profraw"
 done < pgo/inputs.sha256
 "$profdata" merge -o "$work/merged.profdata" "$@"
-RUSTFLAGS="$flags -C profile-use=$PWD/$work/merged.profdata" \
+CARGO_ENCODED_RUSTFLAGS="${encoded}-Cprofile-use=$work/merged.profdata" \
   cargo build --release --locked --bin kefir

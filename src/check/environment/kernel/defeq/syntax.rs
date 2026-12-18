@@ -3,7 +3,7 @@
 use super::*;
 
 impl<'e, 'w> Kernel<'e, 'w> {
-    pub(super) fn quick(&mut self, a: u32, c: u32) -> R<Option<bool>> {
+    pub(in super::super) fn quick(&mut self, a: u32, c: u32) -> R<Option<bool>> {
         Ok(Some(match (self.vals[a as usize], self.vals[c as usize]) {
             (Val::Sort(x), Val::Sort(y)) => self.level_eq(x, y)?,
             (Val::Nat(x), Val::Nat(y)) => {
@@ -61,14 +61,18 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         let da = self.binder_dom(a)?;
         let dc = self.binder_dom(c)?;
-        if !self.defeq(da, dc)? {
+        if !self.defeq_types(da, dc)? {
             return Ok(false);
         }
         let x = self.open_local(da)?;
         let r = (|| {
             let ba = self.instantiate(a, x)?;
             let bc = self.instantiate(c, x)?;
-            self.defeq(ba, bc)
+            if matches!(self.vals[a as usize], Val::Lam(_)) {
+                self.defeq(ba, bc)
+            } else {
+                self.defeq_types(ba, bc)
+            }
         })();
         self.close_local();
         r
@@ -114,16 +118,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     let key = (u64::from(nx.val) << 32) | u64::from(ny.val);
                     let hash = nx.val.wrapping_mul(0x9e3779b1) ^ ny.val.wrapping_mul(0x85ebca6b);
                     let slot = (hash >> 29) as usize;
-                    if allowance == SYN_BUDGET
-                        && self.markers == 0
-                        && self.capture_misses[slot] == key
-                    {
+                    if allowance == SYN_BUDGET && self.capture_misses[slot] == key {
                         return Ok(false);
                     }
                     if !self.defeq(nx.val, ny.val)? {
-                        if self.markers == 0 {
-                            self.capture_misses[slot] = key;
-                        }
+                        self.capture_misses[slot] = key;
                         return Ok(false);
                     }
                 }
@@ -163,17 +162,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let saved = self.bounds;
         self.limit_total(self.steps.saturating_add(SYN_BUDGET));
         let r = (|| {
-            if !self.syn_eq(x.dom, x.env, x.li, y.dom, y.env, y.li)? {
+            if !self.syn_eq(x.dom, x.env, x.li, y.dom, y.env, y.li, 0)? {
                 return Ok(false);
             }
-            let m = self.marker()?;
-            let (e1, e2) = (
-                self.env_push(x.env, m, NONE)?,
-                self.env_push(y.env, m, NONE)?,
-            );
-            let r = self.syn_eq(x.body, e1, x.li, y.body, e2, y.li);
-            self.markers -= 1;
-            r
+            self.syn_eq(x.body, x.env, x.li, y.body, y.env, y.li, 1)
         })();
         self.restore_bounds(saved);
         match r {
@@ -193,7 +185,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     ) -> R<bool> {
         let saved = self.bounds;
         self.limit_total(self.steps.saturating_add(SYN_BUDGET));
-        let r = self.syn_eq(e1, v1, l1, e2, v2, l2);
+        let r = self.syn_eq(e1, v1, l1, e2, v2, l2, 0);
         self.restore_bounds(saved);
         match r {
             Ok(r) => Ok(r),
@@ -201,35 +193,54 @@ impl<'e, 'w> Kernel<'e, 'w> {
             Err(e) => Err(e),
         }
     }
-    /// A placeholder bound to the same binder on both sides of `syn_eq`; it
-    /// is compared by identity only and never evaluated or typed.
-    pub(in super::super) fn marker(&mut self) -> R<u32> {
-        let id = MARKER_BASE + self.markers;
-        self.markers += 1;
-        if let Some(&v) = self.marker_vals.get(&id) {
-            return Ok(v);
-        }
-        let v = self.push(Val::Local { id, spine: 0 })?;
-        map_put(self.b, &mut self.reserved, &mut self.marker_vals, id, v)?;
-        Ok(v)
-    }
-    fn is_marker(&self, v: u32) -> bool {
-        matches!(self.vals[v as usize], Val::Local { id, spine: 0 } if id >= MARKER_BASE)
-    }
+    /// Matched binders are represented by their common de Bruijn depth.
+    /// They never enter the graph, reach real environments, or escape into
+    /// any cache. At positive depth only indices at or above the cutoff read a
+    /// captured value. A fresh index can only agree with itself.
     #[allow(clippy::too_many_arguments)]
-    fn syn_eq(&mut self, e1: ExprId, v1: u32, l1: u32, e2: ExprId, v2: u32, l2: u32) -> R<bool> {
+    fn syn_eq(
+        &mut self,
+        e1: ExprId,
+        v1: u32,
+        l1: u32,
+        e2: ExprId,
+        v2: u32,
+        l2: u32,
+        depth: u32,
+    ) -> R<bool> {
         self.step()?;
-        if e1 == e2 && l1 == l2 {
-            let r = self.exprs.get(e1, self.b)?.loose_range();
-            if r == 0 || v1 == v2 {
-                return Ok(true);
+        if e1 == e2 {
+            let node = self.exprs.get(e1, self.b)?;
+            if l1 == l2 || (!node.has_param() && !node.has_free()) {
+                if node.loose_range() <= depth || v1 == v2 {
+                    return Ok(true);
+                }
+                if let Some(mut reads) = node.plain_binding_mask()
+                    && reads < 256
+                {
+                    reads = reads.checked_shr(depth).unwrap_or(0);
+                    let (mut a, mut b) = (v1, v2);
+                    self.steps_by(u64::from(u32::BITS - reads.leading_zeros()))?;
+                    while reads != 0 && a != 0 && b != 0 {
+                        let x = self.envs[a as usize];
+                        let y = self.envs[b as usize];
+                        if reads & 1 != 0 && x.val != y.val {
+                            break;
+                        }
+                        reads >>= 1;
+                        a = x.parent;
+                        b = y.parent;
+                    }
+                    if reads == 0 {
+                        return Ok(true);
+                    }
+                }
             }
         }
+        // The key omits depth. Only closed comparisons with respect
+        // to the matched binders can read or publish this cache.
         let key = (e1.slot(), v1, l1, e2.slot(), v2, l2);
-        // Recursion can grow the table. Retain only the full hash of this
-        // exact ordered key and remask at insertion using the current size.
-        let hash = Lossy::<(u32, u32, u32, u32, u32, u32), ()>::key_hash(&key);
-        if self.syn_ok.get_hashed(&key, hash).is_some() {
+        if depth == 0 && self.syn_ok.contains(&key) {
             return Ok(true);
         }
         let (n1, n2) = (self.exprs.get(e1, self.b)?, self.exprs.get(e2, self.b)?);
@@ -241,76 +252,102 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if n1.depth() != n2.depth() {
             return Ok(false);
         }
-        let k1 = n1.kind(self.exprs, self.levels, self.b)?;
-        let k2 = n2.kind(self.exprs, self.levels, self.b)?;
-        let r = match (k1, k2) {
-            (ExprKind::Bound(i), ExprKind::Bound(j)) => {
-                let (a, c) = (self.env_at(v1, i)?.val, self.env_at(v2, j)?.val);
-                if a == c {
-                    true
-                } else if self.is_marker(a) || self.is_marker(c) {
-                    false
-                } else {
-                    self.defeq(a, c)?
+        let r = if n1.is_application() && n2.is_application() {
+            // Collect an equal number of operands, outermost first.
+            // Each skipped recursive call still costs a step. Compare
+            // the residual functions and then every operand in order.
+            let mut xs = [(e1, e2); SMALL_SPINE];
+            let mut i = SMALL_SPINE;
+            let (mut f1, mut f2) = (e1, e2);
+            let (mut x, mut y) = (n1, n2);
+            while let (Some((p1, a1)), Some((p2, a2))) = (
+                x.application_operands(self.b),
+                y.application_operands(self.b),
+            ) {
+                if i < SMALL_SPINE {
+                    self.step()?;
+                }
+                i -= 1;
+                xs[i] = (a1, a2);
+                (f1, f2) = (p1, p2);
+                if i == 0 || f1 == f2 {
+                    break;
+                }
+                (x, y) = (self.exprs.get(f1, self.b)?, self.exprs.get(f2, self.b)?);
+            }
+            if !self.syn_eq(f1, v1, l1, f2, v2, l2, depth)? {
+                return Ok(false);
+            }
+            for &(a1, a2) in &xs[i..] {
+                if !self.syn_eq(a1, v1, l1, a2, v2, l2, depth)? {
+                    return Ok(false);
                 }
             }
-            (ExprKind::Sort(x), ExprKind::Sort(y)) => {
-                let (x, y) = (self.subst_level(x, l1)?, self.subst_level(y, l2)?);
-                self.level_eq(x, y)?
-            }
-            (ExprKind::Constant(n1, ls1), ExprKind::Constant(n2, ls2)) => {
-                if ls1.len() != ls2.len() || self.canon(n1)? != self.canon(n2)? {
-                    false
-                } else {
-                    let mut ok = true;
-                    for i in 0..ls1.len() {
-                        let (x, y) = (self.subst_level(ls1[i], l1)?, self.subst_level(ls2[i], l2)?);
-                        if !self.level_eq(x, y)? {
-                            ok = false;
-                            break;
-                        }
+            true
+        } else {
+            let k1 = n1.kind(self.exprs, self.levels, self.b)?;
+            let k2 = n2.kind(self.exprs, self.levels, self.b)?;
+            match (k1, k2) {
+                (ExprKind::Bound(i), ExprKind::Bound(j)) => {
+                    if i < depth || j < depth {
+                        i == j
+                    } else {
+                        let (a, c) = (
+                            self.env_at(v1, i - depth)?.val,
+                            self.env_at(v2, j - depth)?.val,
+                        );
+                        a == c || self.defeq(a, c)?
                     }
-                    ok
                 }
-            }
-            (ExprKind::App(f1, a1), ExprKind::App(f2, a2)) => {
-                self.syn_eq(f1, v1, l1, f2, v2, l2)? && self.syn_eq(a1, v1, l1, a2, v2, l2)?
-            }
-            (ExprKind::Lambda(_, d1, b1, _), ExprKind::Lambda(_, d2, b2, _))
-            | (ExprKind::Pi(_, d1, b1, _), ExprKind::Pi(_, d2, b2, _)) => {
-                if !self.syn_eq(d1, v1, l1, d2, v2, l2)? {
-                    false
-                } else {
-                    let m = self.marker()?;
-                    let (n1, n2) = (self.env_push(v1, m, NONE)?, self.env_push(v2, m, NONE)?);
-                    let r = self.syn_eq(b1, n1, l1, b2, n2, l2);
-                    self.markers -= 1;
-                    r?
+                (ExprKind::Sort(x), ExprKind::Sort(y)) => {
+                    let (x, y) = (self.subst_level(x, l1)?, self.subst_level(y, l2)?);
+                    self.level_eq(x, y)?
                 }
-            }
-            (ExprKind::Let(_, t1, x1, b1, _), ExprKind::Let(_, t2, x2, b2, _)) => {
-                if !self.syn_eq(t1, v1, l1, t2, v2, l2)? || !self.syn_eq(x1, v1, l1, x2, v2, l2)? {
-                    false
-                } else {
-                    let m = self.marker()?;
-                    let (n1, n2) = (self.env_push(v1, m, NONE)?, self.env_push(v2, m, NONE)?);
-                    let r = self.syn_eq(b1, n1, l1, b2, n2, l2);
-                    self.markers -= 1;
-                    r?
+                (ExprKind::Constant(n1, ls1), ExprKind::Constant(n2, ls2)) => {
+                    if ls1.len() != ls2.len() || self.canon(n1)? != self.canon(n2)? {
+                        false
+                    } else {
+                        let mut ok = true;
+                        for i in 0..ls1.len() {
+                            let (x, y) =
+                                (self.subst_level(ls1[i], l1)?, self.subst_level(ls2[i], l2)?);
+                            if !self.level_eq(x, y)? {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok
+                    }
                 }
+                (ExprKind::Lambda(_, d1, b1, _), ExprKind::Lambda(_, d2, b2, _))
+                | (ExprKind::Pi(_, d1, b1, _), ExprKind::Pi(_, d2, b2, _)) => {
+                    if !self.syn_eq(d1, v1, l1, d2, v2, l2, depth)? {
+                        false
+                    } else {
+                        self.syn_eq(b1, v1, l1, b2, v2, l2, depth + 1)?
+                    }
+                }
+                (ExprKind::Let(_, t1, x1, b1, _), ExprKind::Let(_, t2, x2, b2, _)) => {
+                    if !self.syn_eq(t1, v1, l1, t2, v2, l2, depth)?
+                        || !self.syn_eq(x1, v1, l1, x2, v2, l2, depth)?
+                    {
+                        false
+                    } else {
+                        self.syn_eq(b1, v1, l1, b2, v2, l2, depth + 1)?
+                    }
+                }
+                (ExprKind::Projection(s1, i1, x1), ExprKind::Projection(s2, i2, x2)) => {
+                    i1 == i2
+                        && self.canon(s1)? == self.canon(s2)?
+                        && self.syn_eq(x1, v1, l1, x2, v2, l2, depth)?
+                }
+                (ExprKind::Natural(x), ExprKind::Natural(y))
+                | (ExprKind::String(x), ExprKind::String(y)) => x == y,
+                _ => false,
             }
-            (ExprKind::Projection(s1, i1, x1), ExprKind::Projection(s2, i2, x2)) => {
-                i1 == i2
-                    && self.canon(s1)? == self.canon(s2)?
-                    && self.syn_eq(x1, v1, l1, x2, v2, l2)?
-            }
-            (ExprKind::Natural(x), ExprKind::Natural(y))
-            | (ExprKind::String(x), ExprKind::String(y)) => x == y,
-            _ => false,
         };
-        if r {
-            self.syn_ok
-                .insert_hashed(key, (), hash, self.b, &mut self.reserved)?;
+        if r && depth == 0 {
+            self.syn_ok.insert(key, (), self.b, &mut self.reserved)?;
         }
         Ok(r)
     }

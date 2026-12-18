@@ -80,7 +80,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         // Already reduced by another route: folding costs nothing more.
         if !matches!(self.vals[w as usize], Val::Delayed { .. })
-            && self.meta[w as usize].whnf != NONE
+            && self.meta[w as usize].head() != NONE
         {
             return Ok(true);
         }
@@ -217,10 +217,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 Val::Const { spine, .. } => (0, 0, spine, Some(0)),
                 Val::Sort(_) | Val::Nat(_) | Val::Str(_) => continue,
             };
-            if loose > 128 || self.cells[spine as usize].len > 128 {
+            if loose > 128 || self.cells.get(spine).len > 128 {
                 return Ok(probe_exit(true, 5));
             }
-            self.steps_by(u64::from(loose) + u64::from(self.cells[spine as usize].len))?;
+            self.steps_by(u64::from(loose) + u64::from(self.cells.get(spine).len))?;
             // Inspect only the environment slots the closure's syntax reads
             // (the stored bound-read mask; a wide term keeps only its range).
             // A closure keeps every enclosing binder, so a slot below the
@@ -237,8 +237,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         return Ok(probe_exit(true, 4));
                     }
                     if matches!(value, Val::LamTy(_))
-                        && node.ty != NONE
-                        && !offer(&mut stack, &mut len, node.ty)
+                        && node.ty() != NONE
+                        && !offer(&mut stack, &mut len, node.ty())
                     {
                         return Ok(probe_exit(true, 4));
                     }
@@ -246,11 +246,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 env = node.parent;
             }
             while spine != 0 {
-                let cell = self.cells[spine as usize];
-                if cell.tag() == 0 && !offer(&mut stack, &mut len, cell.item) {
+                let cell = self.cells.get(spine);
+                if cell.tag == 0 && !offer(&mut stack, &mut len, cell.item) {
                     return Ok(probe_exit(true, 4));
                 }
-                spine = cell.prev();
+                spine = cell.prev;
             }
         }
         Ok(probe_exit(true, 6))
@@ -268,7 +268,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let Val::Const { ci, spine, .. } = self.vals[v as usize] else {
             return Ok(None);
         };
-        let count = self.cells[spine as usize].len;
+        let count = self.cells.get(spine).len;
         if count != 1 && count != 2 {
             return Ok(None);
         }
@@ -277,7 +277,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     #[inline(never)]
     fn nat_reduce_candidate(&mut self, v: u32, lazy: bool, ci: u32, spine: u32) -> R<Option<u32>> {
         // `Nat.succ` of a literal is the next literal (Lean's reduce_nat).
-        if self.cells[spine as usize].len == 1
+        if self.cells.get(spine).len == 1
             && let Some((_, _, succ)) = self.nat_ctors()?
             && ci == succ
         {
@@ -326,7 +326,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             return Ok(None);
         }
-        if self.cells[spine as usize].len != 2 {
+        if self.cells.get(spine).len != 2 {
             return Ok(None);
         }
         let info = self.const_view(ci)?;
@@ -340,6 +340,18 @@ impl<'e, 'w> Kernel<'e, 'w> {
         } else {
             None
         };
+        if pred == Some(true)
+            && !lazy
+            && self
+                .arg_item(spine)
+                .is_some_and(|c| matches!(self.vals[c as usize], Val::Local { spine: 0, .. }))
+            && self.cells.get(self.cells.get(spine).prev).tag == 0
+            && self.const_view(ci)?.delta.is_some()
+        {
+            let exposed = self.neutral_equality(v)?;
+            self.prefer_ordinary |= exposed.is_some();
+            return Ok(exposed);
+        }
         if op.is_none() && pred.is_none() {
             return Ok(None);
         }
@@ -370,6 +382,34 @@ impl<'e, 'w> Kernel<'e, 'w> {
         result
     }
 
+    // A rigid right operand rules out a two-numeral equality fold.
+    // Demand constructors through ordinary delta/iota only. The result
+    // is a reduct, never evidence that the comparison has failed.
+    #[inline(never)]
+    fn neutral_equality(&mut self, v: u32) -> R<Option<u32>> {
+        let saved = self.bounds;
+        let depth = self.binders.len();
+        self.limit_total(self.steps.saturating_add(ARGS_BUDGET));
+        // nat_reduce_in never starts this scope under an existing
+        // neutral observation. Only completed delta/WHNF reductions
+        // can remain in the same graph, including after local abort.
+        debug_assert!(!self.neutral_head_only);
+        self.neutral_head_only = true;
+        let result = self.unfold_value(v).and_then(|x| self.whnf(x));
+        self.neutral_head_only = false;
+        self.restore_bounds(saved);
+        self.binders.truncate(depth);
+        match recovery_result(
+            result.map(|w| (w != v).then_some(w)),
+            self.steps,
+            self.limit,
+            self.natural_store.completions,
+        ) {
+            Err(KErr::Unsupported) => Ok(None),
+            other => other,
+        }
+    }
+
     // On an already refused open sum, ordinary reduction of a + 1 can
     // expose a successor without normalizing a. Inspect only existing
     // values in this attempt, never force a delayed argument for a hint.
@@ -382,7 +422,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             Val::Ind(v) => v,
             _ => rhs,
         };
-        let whnf = self.meta[rhs as usize].whnf;
+        let whnf = self.meta[rhs as usize].head();
         let value = if whnf == NONE { rhs } else { whnf };
         matches!(self.vals[value as usize], Val::Nat(id)
             if matches!(nat_literal(&self.nats, id), NatLit::Small(1)))
@@ -472,6 +512,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             };
             let bci = self.const_info(name)?;
             return Ok(Some(self.push(Val::Const {
+                delta: NONE,
                 ci: bci,
                 li: 0,
                 spine: 0,
@@ -517,7 +558,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             Some(QuotientRole::Induction) => (4, 3),
             _ => return Ok(None),
         };
-        if (self.cells[spine as usize].len as usize) <= major_at {
+        if (self.cells.get(spine).len as usize) <= major_at {
             return Ok(None);
         }
         let Some(args) = self.spine_args_opt(spine)? else {
@@ -532,7 +573,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 return Ok(None);
             };
             if self.const_view(mk)?.quot != Some(QuotientRole::Constructor)
-                || self.cells[ms as usize].len != 3
+                || self.cells.get(ms).len != 3
             {
                 return Ok(None);
             }
@@ -556,7 +597,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(None);
         };
         let major_at = (rec.common + rec.nidx) as usize;
-        let n = self.cells[spine as usize].len as usize;
+        let n = self.cells.get(spine).len as usize;
         if n <= major_at {
             return Ok(None);
         }
@@ -566,12 +607,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let mut cursor = spine;
         if let Some(dst) = small.get_mut(..n) {
             for arg in dst.iter_mut().rev() {
-                let cell = self.cells[cursor as usize];
-                if cell.tag() != 0 {
+                let cell = self.cells.get(cursor);
+                if cell.tag != 0 {
                     break;
                 }
                 *arg = cell.item;
-                cursor = cell.prev();
+                cursor = cell.prev;
             }
         }
         let mut held;
@@ -625,7 +666,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 // a miss requests no new normalization and proves nothing.
                 if !renovation {
                     for cached in [
-                        self.meta[original as usize].whnf,
+                        self.meta[original as usize].head(),
                         self.meta[original as usize].core,
                     ] {
                         if cached != NONE {
@@ -653,7 +694,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             // requests no normalization and proves nothing.
             if !renovation {
                 for cached in [
-                    self.meta[original as usize].whnf,
+                    self.meta[original as usize].head(),
                     self.meta[original as usize].core,
                 ] {
                     if ctor.is_none() && cached != NONE {
@@ -691,6 +732,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         ci: zero,
                         li: 0,
                         spine: 0,
+                        delta: NONE,
                     })?,
                     _ => {
                         let pred = self.predecessor_value(n)?;
@@ -699,6 +741,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                             ci: succ,
                             li: 0,
                             spine,
+                            delta: NONE,
                         })?
                     }
                 };
@@ -769,7 +812,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let Some(candidate) = self.k_candidate(major, rec)? else {
             return Ok(None);
         };
-        if !self.defeq(candidate.constructor_type, candidate.major_type)? {
+        if !self.defeq_types(candidate.constructor_type, candidate.major_type)? {
             return Ok(None);
         }
         Ok(Some((candidate.constructor, candidate.spine)))
@@ -791,6 +834,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             ci: ind,
             li: ind_li,
             spine,
+            ..
         } = self.vals[ty as usize]
         else {
             return Ok(None);
@@ -815,6 +859,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 ci: cci,
                 li: cli,
                 spine: 0,
+                delta: NONE,
             })?;
             let mut cspine = 0;
             for &p in &args[..info.nparams as usize] {
@@ -828,6 +873,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 ci: cci,
                 li: cli,
                 spine: cspine,
+                delta: NONE,
             })?;
         }
         let Some(cty) = self.infer_value(c)? else {
@@ -876,6 +922,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             ci: ind,
             li: ind_li,
             spine,
+            ..
         } = self.vals[ty as usize]
         else {
             return Ok(None);

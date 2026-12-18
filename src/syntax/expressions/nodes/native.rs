@@ -3,17 +3,23 @@
 //! One contiguous array addressed through a raw pointer, so a read is a bounds
 //! check and an index whichever memory holds it:
 //! - streaming mode allocates from the global allocator and grows like a `Vec`:
-//!   the same doubling, the same charges and one copy per growth;
+//!   on macOS a private reservation can take over after 1 MiB;
+//!   on 64-bit Windows reserve at 16 MiB and commit on demand.
+//!   All paths keep the same doubling and logical charges;
 //! - renumbered mode uses one reservation of address space ([`Region`]) that
 //!   never moves. Its rows below `len` include export rows not yet decoded and
 //!   alignment gaps; they read as zero rows and no valid id names them.
 //!
 //! Charges follow the logical capacity a streaming vector would have, which in
-//! streaming mode is also the physical capacity. The logical length is the
+//! heap mode is also the physical capacity. The logical length is the
 //! physical length minus `gap`: in renumbered mode, the rows below the
 //! generated base that are not yet decoded. `has_room` compares the physical
 //! length against `limit` (logical capacity plus gap), so an append costs the
 //! same comparison in both modes.
+#[cfg(target_os = "macos")]
+mod reservation;
+#[cfg(all(windows, target_pointer_width = "64"))]
+mod windows;
 use super::super::StoredExpression;
 #[cfg(target_os = "linux")]
 use super::region::Region;
@@ -23,8 +29,8 @@ use std::ptr::NonNull;
 
 pub(in crate::syntax::expressions) struct Nodes {
     // Invariant: `ptr` addresses `cap` rows owned by this value (allocated from
-    // the global allocator with `layout(cap)` when `region` is None, or inside
-    // the region's reservation otherwise); rows `0..len` are initialized and
+    // the global allocator with `layout(cap)` when unmapped, or inside
+    // an owned reservation otherwise); rows `0..len` are initialized and
     // `len <= cap`. A dangling `ptr` has `cap == 0`.
     ptr: NonNull<StoredExpression>,
     len: usize,
@@ -37,6 +43,10 @@ pub(in crate::syntax::expressions) struct Nodes {
     limit: usize,
     #[cfg(target_os = "linux")]
     region: Option<Region>,
+    #[cfg(target_os = "macos")]
+    reservation: Option<reservation::Reservation>,
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    reservation: Option<windows::Reservation>,
 }
 
 // SAFETY: `Nodes` exclusively owns its rows, like `Vec<StoredExpression>`; the
@@ -56,6 +66,8 @@ impl Default for Nodes {
             limit: 0,
             #[cfg(target_os = "linux")]
             region: None,
+            #[cfg(any(target_os = "macos", all(windows, target_pointer_width = "64")))]
+            reservation: None,
         }
     }
 }
@@ -96,7 +108,15 @@ impl Nodes {
     fn mapped(&self) -> bool {
         self.region.is_some()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "macos", all(windows, target_pointer_width = "64")))]
+    fn mapped(&self) -> bool {
+        self.reservation.is_some()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_pointer_width = "64")
+    )))]
     fn mapped(&self) -> bool {
         false
     }
@@ -146,6 +166,14 @@ impl Nodes {
         if rows <= self.cap {
             return Ok(());
         }
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if self.try_windows_reservation(rows)? {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if self.try_reserve_rows(rows) {
+            return Ok(());
+        }
         let new = layout(rows)?;
         if new.size() == 0 {
             return Ok(());
@@ -167,7 +195,7 @@ impl Nodes {
 impl Drop for Nodes {
     fn drop(&mut self) {
         if self.mapped() || self.cap == 0 {
-            return; // The region unmaps itself.
+            return; // The reservation unmaps itself.
         }
         if let Ok(layout) = layout(self.cap) {
             // SAFETY: ptr was allocated with this layout and is freed once.
@@ -213,9 +241,41 @@ pub(in crate::syntax::expressions) fn grow(
     let logical_required = required
         .checked_sub(nodes.gap)
         .ok_or(ResourceError::Invariant)?;
+    // An explicit expansion plan can request less than a previous
+    // allocation, especially after rolling back generated syntax.
+    if logical_required <= nodes.logical {
+        return Ok(());
+    }
+    // Once the Darwin reservation owns the entire
+    // address range, advancing its committed prefix allocates no replacement
+    // array. Round up to 64 MiB and charge the full increment before use.
+    // Enter only when the previous growth rule must fail: old + 2*old
+    // exceeds the entire limit for old >= half the reservation. Until
+    // then even the reservation follows heap charges. This path never
+    // copies a row and charges one work unit per prefix extension.
+    #[cfg(target_os = "macos")]
+    if mapped && nodes.logical >= nodes.cap / 2 {
+        const ROWS: usize = (64 << 20) / size_of::<StoredExpression>();
+        let next = logical_required
+            .checked_next_multiple_of(ROWS)
+            .ok_or(ResourceError::Counter)?;
+        if next > nodes.cap {
+            return Err(ResourceError::Storage);
+        }
+        budget.charge_work(1)?;
+        budget.reserve(((next - nodes.logical) * size_of::<StoredExpression>()) as u64)?;
+        nodes.logical = next;
+        nodes.limit = next;
+        return Ok(());
+    }
     let mut logical = nodes.logical;
     budget.grow_logical::<StoredExpression>(&mut logical, logical_required, |capacity| {
-        if mapped {
+        // Windows reserves addresses only. Commit each admitted increment.
+        if mapped && !cfg!(windows) {
+            #[cfg(target_os = "macos")]
+            if capacity > nodes.cap {
+                return Err(ResourceError::Storage);
+            }
             Ok(())
         } else {
             nodes.reallocate(capacity)

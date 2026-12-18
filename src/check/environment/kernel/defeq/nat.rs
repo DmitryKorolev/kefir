@@ -22,7 +22,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             if spine == 0 {
                 break;
             }
-            if self.cells[spine as usize].len == 1
+            if self.cells.get(spine).len == 1
                 && let Some(argument) = self.arg_item(spine)
                 && self.nat_ctors()?.is_some_and(|(_, _, succ)| succ == ci)
             {
@@ -36,7 +36,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         Ok((n, count))
     }
-    pub(super) fn compare_before_natural_reduction(&mut self, a: u32, c: u32) -> R<bool> {
+    /// None resumes reduction. Some(false) retires this positive pair
+    /// only. Neither result is authority to reject a declaration.
+    pub(super) fn compare_before_natural_reduction(&mut self, a: u32, c: u32) -> R<Option<bool>> {
         let (
             Val::Const {
                 ci: ca, spine: sa, ..
@@ -46,11 +48,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
             },
         ) = (self.vals[a as usize], self.vals[c as usize])
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let ordinary_pair = |spine: u32| {
-            let last = self.cells[spine as usize];
-            last.len == 2 && last.tag() == 0 && self.cells[last.prev() as usize].tag() == 0
+            let last = self.cells.get(spine);
+            last.len == 2 && last.tag == 0 && self.cells.get(last.prev).tag == 0
         };
         let left_pair = ordinary_pair(sa);
         let right_pair = ordinary_pair(sc);
@@ -60,14 +62,14 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let right_op =
             right_pair && self.const_view(cc)?.params.is_empty() && selected(self.natop(cc)?);
         if !left_op && !right_op {
-            return Ok(false);
+            return Ok(None);
         }
         // The ordinary let-fold policy already bounds evaluation through a let.
         // Leave either marked argument to that route.
         let spine = if left_op { sa } else { sc };
-        let last = self.cells[spine as usize];
+        let last = self.cells.get(spine);
         if !self.let_marks.is_empty()
-            && [last.item, self.cells[last.prev() as usize].item]
+            && [last.item, self.cells.get(last.prev).item]
                 .into_iter()
                 .any(|mut value| {
                     for _ in 0..4 {
@@ -82,7 +84,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     true
                 })
         {
-            return Ok(false);
+            return Ok(None);
         }
         let nesting = self.natural_probe_depth;
         // A nullary definition may name exactly this sum. Comparing the
@@ -94,18 +96,18 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 && !(left_op && sc == 0 && self.natop(ca)? == Some(Operation::Add)
                     || right_op && sa == 0 && self.natop(cc)? == Some(Operation::Add)))
         {
-            return Ok(false);
+            return Ok(None);
         }
         self.natural_probe_depth = nesting + 1;
         let saved = self.bounds;
         let depth = self.binders.len();
         self.limit_arguments(self.argument_steps().saturating_add(ARGS_BUDGET));
-        let outcome = (|| -> R<bool> {
+        let outcome = (|| -> R<Option<bool>> {
             let (target, mut other) = if left_op { (a, c) } else { (c, a) };
             for _ in 0..12 {
                 self.steps_by(1)?;
                 if other == target {
-                    return Ok(true);
+                    return Ok(Some(true));
                 }
                 if let Some(exposed) = self.expose_stuck_projection(other)? {
                     other = exposed;
@@ -115,6 +117,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     ci: x,
                     li: lx,
                     spine: sx,
+                    ..
                 } = self.vals[other as usize]
                 else {
                     break;
@@ -123,32 +126,32 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     ci: y,
                     li: ly,
                     spine: sy,
+                    ..
                 } = self.vals[target as usize]
                 else {
                     break;
                 };
                 if x == y {
-                    if self.cells[sx as usize].len != self.cells[sy as usize].len
+                    if self.cells.get(sx).len != self.cells.get(sy).len
                         || !self.same_levels(lx, ly)?
                     {
                         break;
                     }
                     if [sx, sy].iter().any(|&spine| {
-                        let last = self.cells[spine as usize];
-                        last.tag() != 0 || self.cells[last.prev() as usize].tag() != 0
+                        let last = self.cells.get(spine);
+                        last.tag != 0 || self.cells.get(last.prev).tag != 0
                     }) {
                         break;
                     }
-                    self.steps_by(u64::from(self.cells[sx as usize].len))?;
+                    self.steps_by(u64::from(self.cells.get(sx).len))?;
                     let (left, right, ls, rs) = if left_op {
                         (target, other, sy, sx)
                     } else {
                         (other, target, sx, sy)
                     };
-                    let left_base =
-                        self.whnf_core(self.cells[self.cells[ls as usize].prev() as usize].item)?;
+                    let left_base = self.whnf_core(self.cells.get(self.cells.get(ls).prev).item)?;
                     let right_base =
-                        self.whnf_core(self.cells[self.cells[rs as usize].prev() as usize].item)?;
+                        self.whnf_core(self.cells.get(self.cells.get(rs).prev).item)?;
                     if left_base != right_base
                         && self.quick(left_base, right_base)? != Some(true)
                         && self.natop(x)? == Some(Operation::Add)
@@ -156,18 +159,31 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         let (u, m) = self.expose_natural_successors(left, false)?;
                         let (v, n) = self.expose_natural_successors(right, false)?;
                         if m != 0 && m == n && (u == v || self.defeq(u, v)?) {
-                            return Ok(true);
+                            return Ok(Some(true));
                         }
                     }
-                    return Ok(self.spines(left, right, 0)? == Some(true));
+                    if self.spines(left, right, 0)? == Some(true) {
+                        return Ok(Some(true));
+                    }
+                    if left_base == right_base
+                        && self.natop(x)? == Some(Operation::Add)
+                        && self.unequal_value_offsets(left, right, false)?
+                    {
+                        // A shared base with distinct successor counts cannot
+                        // coincide. End only this positive search. No negative
+                        // fact escapes the pair or enters the equality memo.
+                        self.prefer_ordinary = true;
+                        return Ok(Some(false));
+                    }
+                    return Ok(None);
                 }
                 if self.const_view(x)?.delta.is_none() {
                     break;
                 }
-                self.steps_by(u64::from(self.cells[sx as usize].len) + 1)?;
+                self.steps_by(u64::from(self.cells.get(sx).len) + 1)?;
                 other = self.unfold_value(other)?;
             }
-            Ok(false)
+            Ok(None)
         })();
         self.natural_probe_depth = nesting;
         self.restore_bounds(saved);
@@ -176,7 +192,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             Err(e @ (KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit)) => Err(e),
             Err(KErr::Abort) if self.steps > self.limit => Err(KErr::Abort),
             _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
-            Err(KErr::Unsupported | KErr::Abort) => Ok(false),
+            Err(KErr::Unsupported | KErr::Abort) => Ok(None),
             r => r,
         }
     }
@@ -195,7 +211,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if ci == zero && spine == 0 {
             return Ok(matches!(lit, NatLit::Small(0)));
         }
-        if ci == succ && self.cells[spine as usize].len == 1 && !matches!(lit, NatLit::Small(0)) {
+        if ci == succ && self.cells.get(spine).len == 1 && !matches!(lit, NatLit::Small(0)) {
             let Some(arg) = self.arg_item(spine) else {
                 return Ok(false);
             };

@@ -1,8 +1,8 @@
 //! Positive-only value kernel, with bounded retention.
 //!
 //! Checks one ordinary declaration on closure/environment values. The result
-//! is positive-only: `Ok(true)` means the declaration's type is a sort (a
-//! proposition for theorems) and its value has that type; `Ok(false)` means
+//! is positive-only: `Trial::Checked` means the declaration's type is a sort (a
+//! proposition for theorems) and its value has that type. Either other result means
 //! this route proved nothing, and the caller runs the existing checker on the
 //! unchanged declaration. No path here rejects. A mandatory budget error is
 //! returned as `Err` and stays terminal.
@@ -14,10 +14,10 @@
 //! is immutable; copied generated levels replay exact slots only at a matching
 //! source frontier. No generated expression syntax is published.
 //! Value identity implies equal denotation: values are immutable apart from a
-//! thunk's redirection to its own value. Binder locals are canonical by
-//! (type value, binder depth); binders open together have distinct depths, so
-//! every cache keyed by value ids is sound for that exact graph (,
-//! invariants). Universe substitution creates level nodes in the session's
+//! thunk's redirection to its own value.
+//! A local's exact type and same-type rank (or tagged absolute depth)
+//! distinguish simultaneously open variables in this graph.
+//! Universe substitution creates level nodes in the session's
 //! level store, which the enclosing declaration session rolls back.
 use super::constant_use::{ConstantUse, UseError};
 use super::{
@@ -53,6 +53,8 @@ use node_index::{NodeIndex, Probe};
 #[cfg(feature = "introspection")]
 mod describe;
 mod reduce;
+mod spines;
+use spines::Spines;
 mod table;
 mod values;
 pub(super) use declaration_witness::{
@@ -85,11 +87,11 @@ type ValueKey = (u32, u32, u32, u32, u32);
 /// charged logical size and scoped entries. It doubles under load; only that size decides placement, growth and
 /// charges, so behaviour never depends on capacity kept from an earlier
 /// attempt. Physical slots are reused when they exist.
-struct Lossy<K, V> {
-    slots: Vec<Option<(NonZeroU32, K, V)>>,
+struct Lossy<K: LossyKey, V> {
+    slots: Vec<Option<(K::Stamp, V)>>,
     /// Empty compatibility buffer: keep the existing owner layout and charge.
     /// In-place growth uses only `slots`; wrap and held-capacity checks cover both.
-    spare: Vec<Option<(NonZeroU32, K, V)>>,
+    spare: Vec<Option<(K::Stamp, V)>>,
     /// Logical size: zero (nothing inserted yet) or a power of two.
     size: usize,
     used: usize,
@@ -111,50 +113,59 @@ const MEMO_DENSE: usize = 1 << 21;
 /// Loose ranges one and two already have exact binding keys. Wider read
 /// plans cover at most four 64-bit words (read_wide).
 const MAX_EVAL_READ_RANGE: u32 = 256;
+const EVAL_READ_MIN_STEPS: u64 = 4096;
 trait Resettable {
     fn reset_table(&mut self);
 }
 impl<K: LossyKey, V: Copy> Resettable for Lossy<K, V>
 where
-    Option<(NonZeroU32, K, V)>: crate::resource::charged::Charged,
+    Option<(K::Stamp, V)>: crate::resource::charged::Charged,
 {
     fn reset_table(&mut self) {
         self.reset();
     }
 }
-/// Keys of lossy tables: small tuples of u32, hashed by one multiply chain.
+/// Lossy table hashes select a bucket. A hit still compares the entire key.
 trait LossyKey: Copy + Eq {
+    // Indexes that recheck the graph insert only after a verified miss.
+    // Two different graph keys can have identical stored fingerprints.
+
+    type Stamp: Stamp<Self>;
+
     fn mix(&self) -> u64;
 }
 // Only the untyped env_lossy branch owns this key: its omitted ty is NONE.
 // Equality therefore matches the legacy (parent, val, NONE) domain exactly.
-// Keep the third hash word so placement and growth winners remain unchanged.
+// The third word preserves the tuple representation used by this table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct EnvKey {
     parent: u32,
     val: u32,
 }
-/// An exact open-addressing table (linear probing) for the evaluation memo:
-/// call-by-need sharing must never be lost, or a DAG-shaped term re-evaluates
-/// shared subterms (measured: shared-subterm 13× with a lossy memo). It grows
-/// at half load, or three-quarter load from `MEMO_DENSE` slots, under the
-/// attempt storage budget; charges follow the logical size only. Resize
-/// reserves both logical buffers before allocation and retires the old logical
-/// charge only after in-place migration. No incomplete insertion supplies an
-/// evaluation result.
-///
-/// A slot packs the key and value into five words (dense-entry
-/// trial): expression slot, level instance with the read-key tag in its two
-/// high bits, the two read-key words, and the value. `NONE` in the value word
-/// marks a vacant slot. A key whose level instance needs more than 30 bits is
-/// never stored or found: the memo only shares, so skipping it loses no
-/// conclusion. Reset clears the finished attempt's logical table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SequenceKey(u32);
+// The top three bits fix the length, the lowest 21 are the fingerprint.
+// Every bit that can address a bucket survives, including during growth.
+const SEQUENCE_BITS: u32 = u32::BITS - 3 - u8::BITS;
+const SEQUENCE_HASH: u32 = (1 << SEQUENCE_BITS) - 1;
+const _: () = assert!(LOSSY_CAP <= 1 << SEQUENCE_BITS);
+/// The open-addressed directory holds a high hash fragment above the
+/// low bits that index dense immutable keys. The fill threshold leaves
+/// at least one index unused, so NONE can never identify a published
+/// entry. A hit requires either the full stored key or the same source,
+/// instance and exact values at every binding that source reads.
 #[derive(Default)]
 struct Exact {
-    slots: Vec<MemoSlot>,
-    spare: Vec<MemoSlot>,
-    size: usize,
-    used: usize,
+    slots: Vec<u32>,
+    entries: MemoRows,
+    leaves: LeafTable,
+}
+/// Sorts and constants have no bound arguments. Their keys fit beside
+/// their values in a single array. NONE in the value field means empty.
+#[derive(Default)]
+struct LeafTable {
+    rows: Vec<((u32, u32), u32)>,
+    len: usize,
 }
 /// Evaluation memo key: expression slot, level instance, read-key tag and
 /// two read-key words.
@@ -164,17 +175,25 @@ struct MemoSlot {
     key: [u32; 4],
     val: u32,
 }
+/// The first full dense table keeps its rows when the directory doubles.
+/// Each part owns a contiguous range of insertion IDs.
+#[derive(Default)]
+struct MemoRows {
+    first: Vec<MemoSlot>,
+    overflow: Vec<MemoSlot>,
+}
+/// A source hit always names a published value. A miss owns its
+/// encoded key until the caller can publish the completed evaluation.
+/// Unrepresentable keys bypass sharing.
+enum MemoProbe {
+    Hit(u32),
+    Miss(Option<MemoVacancy>),
+}
 struct MemoVacancy {
     size: usize,
     index: usize,
     key: [u32; 4],
 }
-// A vacant row has no key: every reader tests val before comparing key.
-// Using the same byte throughout permits a bulk fill on resize and reset.
-const MEMO_VACANT: MemoSlot = MemoSlot {
-    key: [NONE; 4],
-    val: NONE,
-};
 /// Level instances below this bound leave two bits for the read-key tag.
 const MEMO_LEVEL_INSTANCES: u32 = 1 << 30;
 
@@ -211,13 +230,12 @@ fn over_step_cap(steps: u64, completed: u64) -> bool {
     let base = step_cap();
     steps > base && (steps > (1 << 32) || steps - base > completed.saturating_mul(CHARGE_BLOCK))
 }
-/// Keep the deep-read table off short attempts.
-const DEEP_READ_START: u64 = 1 << 20;
 /// Step allowance for trying a shared head's arguments before unfolding it.
 const ARGS_BUDGET: u64 = 1 << 14;
 /// Only full local argument timeouts can select late recovery.
 const LATE_ARGUMENT_OVERRUNS: u16 = 1024;
 const LATE_ARGUMENT_BUDGET: u64 = 1 << 20;
+
 /// Maximum number of ordered scheduling facts in one declaration attempt.
 const MAX_FAILED_ARGUMENT_PROBES: usize = 1 << 17;
 /// Allowance for reducing a let-bound operand to a literal before `lazy_delta`
@@ -236,8 +254,6 @@ const SYN_BUDGET: u64 = 64;
 const ALPHA_MIN_STEPS: u64 = 4096;
 /// Short staged formation checks often visit a wide telescope only once.
 const FORMATION_CONTEXT_KEY_MIN_STEPS: u64 = 1 << 20;
-/// Local ids at and above this are syntactic-comparison placeholders.
-const MARKER_BASE: u32 = 0xF000_0000;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum KErr {
@@ -461,20 +477,94 @@ struct Clo {
     li: u32,
 }
 
-/// Per-value caches: weak head normal form, its delta-free form, and type.
+/// Per-value caches for weak head normal form and its delta-free form.
 #[derive(Clone, Copy)]
 struct Meta {
-    // Successfully completed lazy-delta reduction, for this exact value ID.
-    // Scope: this exact graph/source eligible monotone
-    // frontier, or one attempt otherwise. Values fix constant/universe/spine;
-    // local IDs have permanent types. Forcing preserves meaning. Only completed
-    // observations survive capture. Capacity-only Arena reuse clears contents.
-    delta: u32,
-    whnf: u32,
+    head_or_peer: u32,
     core: u32,
 }
 
-// Same completed intrinsic-type facts and exact value IDs as Meta.ty.
+// Issued IDs are ordered within one value graph. For a confirmed pair
+// use the newer endpoint as the owner and store the older ID verbatim.
+// An edge only proves this pair, never an equality through a common peer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairState {
+    Confirmed,
+    Fresh,
+    Spill,
+}
+
+impl Meta {
+    // Each value charges Val and Meta, hence its ID is below UNTYPED.
+    // The code for peer p is !(2 * (p + 1)) before any collision,
+    // one smaller after a collision. NONE - 1 indicates a delayed
+    // spill without a forced witness. Neither sentinel names a peer.
+    // On the larger profile peers outside this range still use the hash.
+    const PEER_END: u32 = (!EnvNode::UNTYPED).saturating_sub(1) / 2;
+
+    #[inline(always)]
+    fn head(self) -> u32 {
+        if self.head_or_peer < EnvNode::UNTYPED {
+            self.head_or_peer
+        } else {
+            NONE
+        }
+    }
+
+    // A genuine normal form always wins. A replaced witness may be
+    // recomputed, just like one evicted from the pair table. The word
+    // can never become vacant again in the lifetime of this graph.
+    #[inline(always)]
+    fn publish_head(&mut self, result: u32) {
+        debug_assert!(result < EnvNode::UNTYPED);
+
+        self.head_or_peer = result;
+    }
+
+    #[inline(always)]
+    fn pair(self, older: u32) -> PairState {
+        let word = self.head_or_peer;
+        if older < Self::PEER_END && word >= EnvNode::UNTYPED {
+            if !word >> 1 == older + 1 {
+                return PairState::Confirmed;
+            }
+            if word & 1 != 0 {
+                return PairState::Fresh;
+            }
+        }
+        PairState::Spill
+    }
+
+    // Mark overflow before inserting into the pair table. A failed
+    // insert can leave the owner pessimistic, never optimistic.
+    #[inline(always)]
+    fn delayed_spill(&mut self, older: u32) {
+        if older < Self::PEER_END && self.head_or_peer >= EnvNode::UNTYPED {
+            // Collision bit follows this owner through any later
+            // publication. An unrepresentable peer always probes.
+            self.head_or_peer &= !1;
+        }
+    }
+
+    #[inline(always)]
+    fn record_pair(&mut self, older: u32) -> bool {
+        let word = self.head_or_peer;
+        if older < Self::PEER_END && word >= EnvNode::UNTYPED {
+            if word >= NONE - 1 {
+                // Retain the possible delayed spill in bit zero.
+                self.head_or_peer = word - ((older + 1) << 1);
+                return true;
+            }
+            if !word >> 1 == older + 1 {
+                return true;
+            }
+            self.head_or_peer = word & !1;
+        }
+        false
+    }
+}
+
+// Completed intrinsic types indexed by exact value ID.
 // Scope: this owned graph/source/typed-context instance. Both vectors move
 // with retention and clear before capacity-only Arena reuse. No eviction.
 #[derive(Default)]
@@ -488,10 +578,6 @@ struct TypePages {
 enum Val {
     /// Unforced thunk.
     Delayed {
-        // Set only on an application still mapped to this exact value ID
-        // by its primary graph-local memo key. Never a physical bucket.
-        // Whole-graph transfer keeps the mapping. Replacement revokes it.
-        primary: bool,
         e: ExprId,
         env: u32,
         li: u32,
@@ -522,50 +608,36 @@ enum Val {
         ci: u32,
         li: u32,
         spine: u32,
+        // Only a constant unfolds. Use the fourth payload word already
+        // needed by Clo. This cache travels with its owning graph and
+        // never participates in interning, equality or checkedness.
+        delta: u32,
     },
     Nat(u32),
     /// A string literal (its original expression); expanded on demand.
     Str(ExprId),
 }
 
-/// Persistent spine cell. Unmarked rows carry the full projection tag
-/// (zero for ordinary arguments). A linked argument is stored immediately
-/// after its parent. Its payload is zero for a shared prefix, or the
-/// nonzero owning neutral ID for a terminal. Only the index reads this
-/// encoding. All semantic readers see the original parent and tag.
-#[derive(Clone, Copy)]
-struct Cell {
-    parent: u32,
-    item: u32,
-    payload: u32,
-    len: u32,
-}
-
-impl Cell {
-    const LINK: u32 = 1 << 31;
-
-    #[inline(always)]
-    fn prev(self) -> u32 {
-        self.parent & !Self::LINK
-    }
-
-    #[inline(always)]
-    fn tag(self) -> u32 {
-        if self.parent & Self::LINK == 0 {
-            self.payload
-        } else {
-            0
+impl Val {
+    fn constant(ci: u32, li: u32, spine: u32) -> Self {
+        Self::Const {
+            ci,
+            li,
+            spine,
+            delta: NONE,
         }
     }
 }
 
-// Every live cell is covered by a logical reservation, including on
-// snapshot restoration. Thus the mark cannot alias a real parent ID.
-const _: () = assert!(
-    crate::resource::profile::MANAGED_LIVE_BYTES
-        / (crate::resource::charged::bytes::<Cell>() as u64)
-        < Cell::LINK as u64
-);
+/// Persistent spine cell; `tag == 0` is an argument, otherwise projection of
+/// field `tag - 1` of structure constant `item`.
+#[derive(Clone, Copy)]
+struct Cell {
+    prev: u32,
+    item: u32,
+    tag: u32,
+    len: u32,
+}
 
 /// Construction invariant: ID zero is the initialized empty environment. Every
 /// nonzero ID names an already appended node whose parent precedes it.
@@ -575,14 +647,76 @@ const _: () = assert!(
 struct EnvNode {
     parent: u32,
     val: u32,
-    ty: u32,
+    annotation: u32,
+}
+impl EnvNode {
+    // A typed binding holds a value ID. Each live graph value owns
+    // both a Val and a Meta, so even the entire storage budget could
+    // only allocate IDs strictly below UNTYPED. For untyped bindings
+    // NONE means no direct child, and !id names a nonzero child.
+    const UNTYPED: u32 = crate::resource::profile::MANAGED_LIVE_BYTES.div_ceil(
+        (crate::resource::charged::bytes::<Val>() + crate::resource::charged::bytes::<Meta>())
+            as u64,
+    ) as u32;
+    #[inline]
+    fn ty(self) -> u32 {
+        if self.annotation >= Self::UNTYPED {
+            NONE
+        } else {
+            self.annotation
+        }
+    }
+}
+const _: () = assert!(
+    crate::resource::profile::MANAGED_LIVE_BYTES
+        <= EnvNode::UNTYPED as u64
+            * (crate::resource::charged::bytes::<Val>() + crate::resource::charged::bytes::<Meta>())
+                as u64
+);
+
+// Inference records must distinguish checked terms from types obtained
+// without checking the term. EnvNode::UNTYPED bounds all allocated value
+// IDs. Only borrow bit 31 when it cannot be part of an ID. Wider profiles
+// (including 96 GiB) put the flag in its own word.
+const INFERENCE_WORDS: usize = 1 + (EnvNode::UNTYPED > 1 << 31) as usize;
+
+#[derive(Clone, Copy)]
+struct Inferred([u32; INFERENCE_WORDS]);
+
+impl Inferred {
+    const CHECKED: u32 = 1 << 31;
+
+    #[inline]
+    fn new(id: u32, checked: bool) -> Self {
+        debug_assert!(id < EnvNode::UNTYPED);
+        let mut words = [0; INFERENCE_WORDS];
+        words[0] = id;
+        if checked {
+            words[INFERENCE_WORDS - 1] |= Self::CHECKED;
+        }
+        Self(words)
+    }
+
+    #[inline]
+    fn checked(self) -> bool {
+        self.0[INFERENCE_WORDS - 1] & Self::CHECKED != 0
+    }
+
+    #[inline]
+    fn id(self) -> u32 {
+        if INFERENCE_WORDS == 1 {
+            self.0[0] & !Self::CHECKED
+        } else {
+            self.0[0]
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Rec<'e> {
+    data_major: bool,
     family: u32,
     k: bool,
-    data_major: bool,
     /// Validated nonrecursive, zero-index, single-constructor family.
     eta: bool,
     common: u32,
@@ -590,13 +724,6 @@ struct Rec<'e> {
     nidx: u32,
     rules: &'e [NullaryRule],
 }
-struct KCandidate {
-    constructor: u32,
-    spine: u32,
-    constructor_type: u32,
-    major_type: u32,
-}
-
 #[derive(Clone, Copy)]
 struct Ind<'e> {
     nparams: u32,
@@ -620,6 +747,15 @@ struct ConstantSlot {
     view: u32,
 }
 
+/// A syntactic lambda prefix and the original body following it.
+/// Holds no graph value, evaluated type or comparison result.
+#[derive(Clone, Copy)]
+enum Selector {
+    Unknown,
+    Other,
+    Projection { arity: u32, body: ExprId },
+}
+
 #[derive(Clone, Copy)]
 struct CInfo<'e> {
     name: NameId,
@@ -636,6 +772,7 @@ struct CInfo<'e> {
     natop: u8,
     /// 0 unknown, 1 none, 2 equality (`Nat.beq`), 3 less-or-equal (`Nat.ble`).
     natpred: u8,
+    selector: Selector,
     /// Validated quotient primitive role.
     quot: Option<QuotientRole>,
 }
@@ -679,10 +816,7 @@ enum NatLit {
     Small(u64),
     /// Canonical decimal digits of a value above `u64::MAX`.
     Big(Vec<u8>),
-    Computed(
-        Box<[crate::check::natural::BinaryNat; 1]>,
-        std::cell::Cell<u64>,
-    ),
+    Computed(Box<[crate::check::natural::BinaryNat; 1]>, u32),
     Evicted(Recipe),
 }
 
@@ -695,17 +829,17 @@ struct Arena {
     vals: Vec<Val>,
     meta: Vec<Meta>,
     type_cache: TypePages,
-    cells: Vec<Cell>,
+    cells: Spines,
     envs: Vec<EnvNode>,
     locals: Vec<u32>,
     memo: Exact,
-    clo_index: Lossy<(u32, u32, u32, u32, u32, u32), u32>,
+    clo_index: Lossy<Candidate<[u32; 2]>, u32>,
     env_index: NodeIndex,
     env_lossy: Lossy<EnvKey, u32>,
-    infer_cache: Map<(u32, u32, u32), (u32, bool)>,
+    infer_cache: Map<(u32, u32, u32), Inferred>,
     eq_ok: Lossy<(u32, u32), ()>,
-    val_index: Lossy<(u32, u32, u32, u32, u32), u32>,
-    cell_index: Lossy<(u32, u32, u32), u32>,
+    val_index: Lossy<Candidate<()>, u32>,
+    cell_index: Lossy<SequenceKey, u32>,
     syn_ok: Lossy<(u32, u32, u32, u32, u32, u32), ()>,
     args_fail: Map<(u32, u32), ()>,
     local_index: Map<(u32, u32), u32>,
@@ -742,10 +876,40 @@ enum OriginalBodyProbe {
     Confirmed,
 }
 
+#[derive(Clone, Copy)]
+struct StackRange {
+    low: usize,
+    width: usize,
+}
+
+impl StackRange {
+    fn from_base(base: usize) -> Self {
+        if base == 0 {
+            return Self {
+                low: 0,
+                width: usize::MAX,
+            };
+        }
+        let low = base.saturating_sub(STACK_BUDGET);
+        let high = base.saturating_add(STACK_BUDGET);
+        Self {
+            low,
+            width: high - low,
+        }
+    }
+
+    #[inline]
+    fn contains(self, address: usize) -> bool {
+        // A pointer below low wraps above width, including at either
+        // endpoint of the machine address space.
+        address.wrapping_sub(self.low) <= self.width
+    }
+}
+
 pub(crate) struct Kernel<'e, 'w> {
     body_probe: OriginalBodyProbe,
-    env: &'e Environment,
-    names: &'w Names,
+    env: &'e Environment<'e>,
+    names: &'w Names<'w>,
     exprs: &'w Expressions,
     levels: &'w mut Levels,
     b: &'w mut Budget,
@@ -766,7 +930,7 @@ pub(crate) struct Kernel<'e, 'w> {
     vals: Vec<Val>,
     meta: Vec<Meta>,
     type_cache: TypePages,
-    cells: Vec<Cell>,
+    cells: Spines,
     envs: Vec<EnvNode>,
     locals: Vec<u32>,
     consts: Vec<CInfo<'e>>,
@@ -786,18 +950,19 @@ pub(crate) struct Kernel<'e, 'w> {
     /// It only withholds an optional literal fold; no result,
     /// equality or failure is stored or concluded from it.
     let_marks: Vec<u64>,
+    // (starting environment, ancestor) for long de Bruijn walks only.
+    // Parents never change. A new attempt always starts with an empty cache.
+    distant: Vec<(u32, u32)>,
 
     /// Evaluation results and pending thunks by (expression, environment,
     /// level instance); closed expressions use environment 0.
     memo: Exact,
     /// Closures interned by (form, domain, body, level instance, read key).
-    clo_index: Lossy<(u32, u32, u32, u32, u32, u32), u32>,
+    clo_index: Lossy<Candidate<[u32; 2]>, u32>,
     /// Environment nodes interned by (parent, value, type).
     /// Exact: the inference cache is keyed by environment identity.
     env_index: NodeIndex,
     env_lossy: Lossy<EnvKey, u32>,
-    // Original lambda root and its exact application, valid only in this
-    // eligible attempt with the supplier's ordered universe parameters.
     equation_body: Option<(ExprId, ExprId)>,
     // Committed definition's original Pi root and terminal application. Valid
     // only in this attempt after checking the issuer's kind, scope and formals.
@@ -806,11 +971,8 @@ pub(crate) struct Kernel<'e, 'w> {
     source_judgments: Option<&'w mut SourceJudgments>,
     /// Exact: DAG-shared subterms must be checked once (losing an entry can
     /// make checking exponential), so this one is not lossy.
-    infer_cache: Map<(u32, u32, u32), (u32, bool)>,
-    // Exact constant and universe instance in this graph. The second word
-    // is zero or the last ordinary arity proven non-proof under an explicit
-    // Pi prefix. Only whole-graph transfer can preserve it.
-    const_type: Map<(u32, u32), (u32, u32)>,
+    infer_cache: Map<(u32, u32, u32), Inferred>,
+    const_type: Map<(u32, u32), u32>,
     const_body: Map<(u32, u32), u32>,
     /// Arguments a definition ignores (see `absent_args`), by constant.
     absent: Map<u32, u64>,
@@ -833,12 +995,14 @@ pub(crate) struct Kernel<'e, 'w> {
     succ_of: Map<u32, LevelId>,
     eq_ok: Lossy<(u32, u32), ()>,
     /// Structural interning of value forms and spine cells (hash-consing).
-    val_index: Lossy<(u32, u32, u32, u32, u32), u32>,
-    cell_index: Lossy<(u32, u32, u32), u32>,
+    val_index: Lossy<Candidate<()>, u32>,
+    cell_index: Lossy<SequenceKey, u32>,
     lexical: source_judgments::Lexical,
+    // Types of currently open binders, outermost first.
+    // Witnesses require the exact local value, never its type. Only the
+    // active prefix up to depth 128 is read for shallow local ranking.
+    binder_types: [u32; 128],
     binders: Vec<u32>,
-    markers: u32,
-    marker_vals: Map<u32, u32>,
     syn_ok: Lossy<(u32, u32, u32, u32, u32, u32), ()>,
     local_index: Map<(u32, u32), u32>,
     args_fail: Map<(u32, u32), ()>,
@@ -852,25 +1016,25 @@ pub(crate) struct Kernel<'e, 'w> {
     scratch: Vec<Scratch>,
 
     depth: u32,
-    /// The checking thread's stack base, read once per attempt (0: unknown).
+    /// Two-sided address interval of the checking stack for this attempt.
+    #[cfg(feature = "introspection")]
     stack_base: usize,
-    // Trial. Only this attempt, initialized before evaluating.
-    // Value IDs below this boundary belong to the installed positive graph.
-    restored_end: usize,
-    restored_hits: u64,
+    stack_range: StackRange,
     steps: u64,
+    prefer_ordinary: bool,
     charged: u64,
     reserved: u64,
     /// Cached min(bounds.total, bounds.arguments + span_work), saturated.
     /// steps_by uses only this total-step bound; no second clock in its hot path.
     limit: u64,
+    /// Largest step count that passes the current soft limit and needs no ledger flush.
+    fast_step_limit: u64,
     natural_probe_depth: u8,
     /// Native `Nat` folds currently reducing an operand (`nat_value_in`).
     /// Scheduling only: it decides when the open-term admission query runs,
     /// never whether a fold is correct. Saved and restored around each
     /// operand reduction, so it is balanced on every exit.
     nat_fold_nesting: u32,
-    ancestor_links: Vec<(u32, u32)>,
     // Active only during a single optional recovery, never retained.
     fold_recovery_end: u64,
     recovering_fold: bool,
@@ -878,6 +1042,8 @@ pub(crate) struct Kernel<'e, 'w> {
     /// Scheduling only, nested calls inherit it and no graph retains it.
     testing_nonzero: bool,
     fold_recovery_left: u64,
+    restored_end: usize,
+    restored_hits: u64,
     neutral_head_only: bool,
     /// Scheduling only, reset at every new attempt. A failed full comparison
     /// of captures has no bearing on equality of the source terms.
@@ -887,9 +1053,8 @@ pub(crate) struct Kernel<'e, 'w> {
     // Never retained with the graph or read by ordinary term comparison.
     capture_misses: [u64; 8],
     /// Scheduling of optional same-head probes in this attempt only.
-    full_argument_probe_after: u64,
-    // Scheduling evidence only. Never transferred with a retained graph.
     full_argument_overruns: u16,
+    full_argument_probe_after: u64,
     // An ordinary attempt that has settled an outer argument comparison
     // keeps full opportunities. This scheduling bit is never retained.
     ordinary_argument_success: bool,
@@ -898,6 +1063,17 @@ pub(crate) struct Kernel<'e, 'w> {
     span_work: u64,
     completed_value_keys: read_key_cache::ReadKeyCache,
     completed_type_keys: read_key_cache::ReadKeyCache,
+    bindings: eval::Bindings,
+    // Wide plans have four mask words. Keep their last environment
+    // separate so shallow recursive calls cannot displace it.
+    wide_bindings: Option<eval::Bindings<{ 4 * u64::BITS as usize }>>,
+    leaf_results: [(u32, u32, u32); 128],
+    // Last application or recipe per slot. Only the source, universe
+    // instance and bindings it can read determine its denotation.
+    nearby_thunks: [[u32; 4]; 128],
+    // Positive checks only. Like nearby_thunks this is fixed stack storage
+    // for one attempt, never part of the arena or the retained graph.
+    checked_arguments: [Option<(ExprId, u32, u32)>; 128],
     source_support: Map<u32, u64>,
     /// Bounded eval/thunk environment representatives.
     /// Exact raw values at complete source-fixed positions select an actual
@@ -915,6 +1091,7 @@ pub(crate) struct Kernel<'e, 'w> {
     // judgments. Retains these only with exact graph/context IDs and
     // the same immutable source/name origin; no Free or formation context.
     read_plans: Map<u32, Option<[u64; 4]>>,
+    read_bounds: Map<u32, u64>,
     large_read_nodes: Map<(u32, u32, u32), u32>,
     large_read_types: Map<read_large::LargeReadKey, u32>,
     alpha_types: Map<AlphaKey, (u32, [u32; 8])>,
@@ -927,8 +1104,8 @@ pub(crate) struct Kernel<'e, 'w> {
 impl<'e, 'w> Kernel<'e, 'w> {
     #[allow(clippy::too_many_arguments)]
     fn new_in(
-        env: &'e Environment,
-        names: &'w Names,
+        env: &'e Environment<'e>,
+        names: &'w Names<'w>,
         exprs: &'w Expressions,
         levels: &'w mut Levels,
         b: &'w mut Budget,
@@ -990,6 +1167,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             nats: Vec::new(),
             natural_store: Store::default(),
             let_marks: Vec::new(),
+            distant: Vec::new(),
             memo: a.memo,
             clo_index: a.clo_index,
             env_index: a.env_index,
@@ -997,6 +1175,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             body_probe: OriginalBodyProbe::Inactive,
             equation_body: None,
             equation_carrier: None,
+
             source_judgments: None,
             infer_cache: a.infer_cache,
             const_type: Map::default(),
@@ -1013,9 +1192,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
             val_index: a.val_index,
             cell_index: a.cell_index,
             lexical: Default::default(),
+            binder_types: [0; 128],
             binders: Vec::new(),
-            markers: 0,
-            marker_vals: Map::default(),
             syn_ok: a.syn_ok,
             local_index: a.local_index,
             args_fail: a.args_fail,
@@ -1027,25 +1205,28 @@ impl<'e, 'w> Kernel<'e, 'w> {
             nat_ctors: None,
             scratch: Vec::new(),
             depth: 0,
+            #[cfg(feature = "introspection")]
             stack_base: lane.stack_base,
-            restored_end: 0,
-            restored_hits: 0,
+            stack_range: StackRange::from_base(lane.stack_base),
             steps: 0,
+            prefer_ordinary: false,
             charged: 0,
             reserved: 0,
             limit: u64::MAX,
+            fast_step_limit: CHARGE_BLOCK - 1,
             natural_probe_depth: 0,
             nat_fold_nesting: 0,
-            ancestor_links: Vec::new(),
             fold_recovery_end: 0,
             recovering_fold: false,
             testing_nonzero: false,
             fold_recovery_left: 1 << 22,
+            restored_end: 0,
+            restored_hits: 0,
             neutral_head_only: false,
             full_capture_after: 0,
             capture_misses: [0; 8],
-            full_argument_probe_after: 0,
             full_argument_overruns: 0,
+            full_argument_probe_after: 0,
             ordinary_argument_success: false,
             ordinary_argument_overrun: false,
             bounds: ProbeBounds {
@@ -1060,10 +1241,16 @@ impl<'e, 'w> Kernel<'e, 'w> {
             renamed_envs: Map::default(),
             completed_value_keys: Default::default(),
             completed_type_keys: Default::default(),
+            bindings: eval::Bindings::default(),
+            wide_bindings: None,
+            leaf_results: [(0, 0, NONE); 128],
+            nearby_thunks: [[NONE; 4]; 128],
+            checked_arguments: [None; 128],
             source_support: Map::default(),
             read_environments: Map::default(),
             wide_read_environments: Map::default(),
             read_plans: Map::default(),
+            read_bounds: Map::default(),
             large_read_nodes: Map::default(),
             large_read_types: Map::default(),
         }
@@ -1081,18 +1268,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
             &mut self.reserved,
             64 * crate::resource::charged::bytes::<Scratch>(),
         )?;
-        room(self.b, &mut self.reserved, &mut self.cells, 1)?;
-        self.cells.push(Cell {
-            parent: 0,
-            item: 0,
-            payload: 0,
-            len: 0,
-        });
+        self.cells.init(self.b, &mut self.reserved)?;
         room(self.b, &mut self.reserved, &mut self.envs, 1)?;
         self.envs.push(EnvNode {
             parent: 0,
             val: NONE,
-            ty: NONE,
+            annotation: NONE,
         });
         room(self.b, &mut self.reserved, &mut self.linsts, 1)?;
         self.linsts.push(LInst {
@@ -1101,6 +1282,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
             next: NONE,
         });
         Ok(())
+    }
+    #[inline]
+    fn exhausted(&mut self) -> R<bool> {
+        if self.steps <= step_cap() {
+            return Ok(false);
+        }
+        Ok(over_step_cap(self.steps, self.natural_store.completions))
     }
 
     /// The late ceiling includes the ordinary shared-prefix margin. Each
@@ -1113,7 +1301,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
             ordinary
         }
     }
-
     fn argument_steps(&self) -> u64 {
         // Construction invariant: every installed span credit is also admitted
         // to total steps before returning, including when admission aborts.
@@ -1125,6 +1312,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
             .bounds
             .total
             .min(self.bounds.arguments.saturating_add(self.span_work));
+        self.fast_step_limit = self
+            .limit
+            .min(self.charged.saturating_add(CHARGE_BLOCK - 1));
     }
     fn limit_arguments(&mut self, end: u64) {
         self.bounds.arguments = self.bounds.arguments.min(end);
@@ -1160,7 +1350,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
 
     #[inline]
     fn step(&mut self) -> R<()> {
-        self.steps_by(1)
+        if self.steps < self.fast_step_limit {
+            self.steps = self.steps.wrapping_add(1);
+            Ok(())
+        } else {
+            self.advance_steps(1)
+        }
     }
     /// The original loop contains only unit steps. Between two charge flushes
     /// those steps only advance the counter. At any possible flush, local limit
@@ -1168,8 +1363,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     #[inline]
     fn precharge_congruence_spine(&mut self, count: u64) -> R<()> {
         if let Some(end) = self.steps.checked_add(count)
-            && end <= self.limit
-            && end - self.charged < CHARGE_BLOCK
+            && end <= self.fast_step_limit
         {
             self.steps = end;
             return Ok(());
@@ -1185,6 +1379,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// count this work even on the cheap Bound-thunk path.
     #[inline]
     fn steps_by(&mut self, count: u64) -> R<()> {
+        if let Some(end) = self.steps.checked_add(count)
+            && end <= self.fast_step_limit
+        {
+            self.steps = end;
+            Ok(())
+        } else {
+            self.advance_steps(count)
+        }
+    }
+    #[cold]
+    fn advance_steps(&mut self, count: u64) -> R<()> {
         self.steps = self
             .steps
             .checked_add(count)
@@ -1204,10 +1409,14 @@ impl<'e, 'w> Kernel<'e, 'w> {
     fn flush_steps(&mut self, pending: u64) -> R<()> {
         self.b.charge_work(pending)?;
         self.charged = self.steps;
+        self.fast_step_limit = self
+            .limit
+            .min(self.charged.saturating_add(CHARGE_BLOCK - 1));
         self.env_lossy.review();
         self.val_index.review();
         self.cell_index.review();
-        if over_step_cap(self.steps, self.natural_store.completions) {
+
+        if self.exhausted()? {
             return step_limit();
         }
         // A stall can abandon only speculative work. The flush and the
@@ -1220,10 +1429,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
     #[inline]
     fn enter(&mut self) -> R<()> {
         let probe = 0u8;
-        let used = self.stack_base.abs_diff(std::ptr::addr_of!(probe) as usize);
-        if self.depth >= MAX_DEPTH || (self.stack_base != 0 && used > STACK_BUDGET) {
+        let address = std::ptr::addr_of!(probe) as usize;
+        if self.depth >= MAX_DEPTH || !self.stack_range.contains(address) {
             #[cfg(feature = "introspection")]
-            self.probe_depth_guard(used);
+            self.probe_depth_guard(self.stack_base.abs_diff(address));
             return no();
         }
         // Count the frame only once the step is allowed, so an error here
@@ -1246,6 +1455,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         // these owners first; their existing logical charge stays in reserved
         // until the unchanged attempt cleanup releases it. No receipt survives.
         self.read_plans = Map::default();
+        self.read_bounds = Map::default();
         self.large_read_nodes = Map::default();
         self.large_read_types = Map::default();
         // Keep only small stores between attempts: their capacity is not
@@ -1273,7 +1483,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         fn lossy<K: LossyKey, V: Copy>(t: &mut Lossy<K, V>) -> Lossy<K, V>
         where
-            Option<(NonZeroU32, K, V)>: crate::resource::charged::Charged,
+            Option<(K::Stamp, V)>: crate::resource::charged::Charged,
         {
             let t = std::mem::take(t);
             if t.held() <= 2 * RETAIN {
@@ -1290,7 +1500,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 directory: vec(&mut self.type_cache.directory),
                 values: vec(&mut self.type_cache.values),
             },
-            cells: vec(&mut self.cells),
+            cells: self.cells.retire(),
             envs: vec(&mut self.envs),
             locals: vec(&mut self.locals),
             memo: {
@@ -1316,11 +1526,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
 
     // ---------- values ----------
 }
-
 /// Whether the kernel attempts this declaration at all: safe declarations in
 /// a safe scope outside formation phases.
 pub(crate) fn eligible(request: &Request<'_>, scope: &Scope<'_>) -> bool {
     request.safety == Safety::Safe && scope.mode == Mode::Safe && scope.formation.is_none()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Trial {
+    Checked,
+    Unconfirmed,
+    PreferOrdinary,
 }
 
 /// Positive-only attempt for one declaration; see the module comment.
@@ -1335,9 +1551,9 @@ pub(super) fn check(
     budget: &mut Budget,
     retention: Option<&mut Retention>,
     lane: &mut Lane,
-) -> Result<bool, super::normalization::HeadError> {
+) -> Result<Trial, super::normalization::HeadError> {
     if !eligible(request, scope) {
-        return Ok(false);
+        return Ok(Trial::Unconfirmed);
     }
     let checked = check_inner(
         environment,
@@ -1364,8 +1580,8 @@ fn check_inner(
     budget: &mut Budget,
     retention: Option<&mut Retention>,
     lane: &mut Lane,
-) -> Result<bool, super::normalization::HeadError> {
-    let (ok, wants_quot) = attempt(
+) -> Result<Trial, super::normalization::HeadError> {
+    let (trial, wants_quot) = attempt(
         environment,
         request,
         scope,
@@ -1376,9 +1592,10 @@ fn check_inner(
         None,
         retention,
         lane,
+        false,
     )?;
-    if ok || !wants_quot {
-        return Ok(ok);
+    if trial == Trial::Checked || !wants_quot {
+        return Ok(trial);
     }
     with_quotient_types(
         environment,
@@ -1398,11 +1615,12 @@ fn check_inner(
                 Some(types),
                 None, // private quotient-schema retry never sees the ordinary cache
                 lane,
+                false,
             )
             .map(|(ok, _)| ok)
         },
     )
-    .map(Option::unwrap_or_default)
+    .map(|result| result.unwrap_or(Trial::Unconfirmed))
 }
 
 /// Construct session-local types from the committed package and retire the
@@ -1591,6 +1809,45 @@ pub(crate) fn formation_check(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn frozen_declaration(
+    environment: &Environment,
+    request: &Request<'_>,
+    scope: &Scope<'_>,
+    names: &Names,
+    exprs: &Expressions,
+    levels: &mut Levels,
+    budget: &mut Budget,
+    retention: &mut Retention,
+    lane: &mut Lane,
+    formation_proven: bool,
+) -> Result<bool, super::normalization::HeadError> {
+    if !eligible(request, scope)
+        || !matches!(request.kind, Kind::Theorem | Kind::Definition)
+        || levels.has_raw_imax_rebuild()
+    {
+        return Ok(false);
+    }
+    environment.check_scope(scope.before, None, scope.expression_end, scope.level_end)?;
+    let (trial, _) = attempt(
+        environment,
+        request,
+        scope,
+        names,
+        exprs,
+        levels,
+        budget,
+        None,
+        Some(retention),
+        lane,
+        formation_proven,
+    )?;
+    // Only a completed positive check discharges a frozen job. A
+    // scheduling hint cannot cross to another worker or authorize
+    // publication. Repair checks the pending obligation independently.
+    Ok(trial == Trial::Checked)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attempt(
     environment: &Environment,
     request: &Request<'_>,
@@ -1602,7 +1859,8 @@ fn attempt(
     quot_types: Option<[ExprId; 4]>,
     mut retention: Option<&mut Retention>,
     lane: &mut Lane,
-) -> Result<(bool, bool), super::normalization::HeadError> {
+    formation_proven: bool,
+) -> Result<(Trial, bool), super::normalization::HeadError> {
     let mut k = Kernel::new_in(environment, names, exprs, levels, budget, scope, lane);
     k.quot_types = quot_types;
     let retain = retention.is_some() && Retention::eligible(&k, request, quot_types.is_some());
@@ -1646,7 +1904,21 @@ fn attempt(
         if checked_alias && request.kind == Kind::Definition {
             return Ok(());
         }
-        if !checked_alias {
+        if retain
+            && !formation_proven
+            && request.kind == Kind::Theorem
+            && alias_source.is_none()
+            && request.all == [request.name]
+            && let Some(value) = request.value
+            && let Some(level) = k.joint_telescope(request.ty, value, 0, 0)?
+        {
+            if !k.is_zero(level)? {
+                return no();
+            }
+            checked_original_judgment = true;
+            return Ok(());
+        }
+        if !checked_alias && !formation_proven {
             let tt = k.infer(request.ty, 0, 0, true)?;
             let s = k.sort_of(tt)?;
             if request.kind == Kind::Theorem && !k.is_zero(s)? {
@@ -1763,6 +2035,7 @@ fn attempt(
             ),
         ],
     );
+    let prefer_ordinary = k.prefer_ordinary;
     k.retire_into(&mut lane.arena);
     drop(k);
     let charge = budget.charge_work(steps);
@@ -1775,7 +2048,16 @@ fn attempt(
             owner.abandon_source_judgments();
         }
     }
-    finished
+    finished.map(|(checked, retry)| {
+        let trial = if checked {
+            Trial::Checked
+        } else if prefer_ordinary {
+            Trial::PreferOrdinary
+        } else {
+            Trial::Unconfirmed
+        };
+        (trial, retry)
+    })
 }
 
 /// All three operations have completed before selecting a failure. A cleanup
@@ -1793,8 +2075,10 @@ fn finish_attempt(
     let unsupported = matches!(result, Err(KErr::LiteralArithmetic))
         .then_some(UseError::LiteralArithmetic.into());
     if let Some(error) = super::normalization::full::select_failure([
-        operation,
+        // A storage retry is safe only if the final partial work block
+        // was charged. Internal errors still dominate both outcomes.
         charge.err().map(Into::into),
+        operation,
         release.err().map(Into::into),
         unsupported,
     ]) {
@@ -1825,19 +2109,27 @@ crate::resource::charged::charged! {
     ((u32, u32), LevelId) => 12,
     ((u64, [u32; 16]), u32) => 80,
     ((u32, u32), u32) => 12,
-    ((u32, u32), (u32, u32)) => 16,
     ((u32, u32, u32), (u32, bool)) => 20,
+    ((u32, u32, u32), Inferred) => 12 + 4 * INFERENCE_WORDS,
     ((u32, u32, u32), u32) => 16,
     EnvNode => 12,
     Cell => 16,
-    Meta => 12,
+    Meta => 8,
     Val => 20,
-    Option<(NonZeroU32, (u32, u32, u32, u32, u32, u32), u32)> => 32,
-    Option<(NonZeroU32, (u32, u32, u32, u32, u32, u32), ())> => 28,
-    Option<(NonZeroU32, (u32, u32, u32), u32)> => 20,
-    Option<(NonZeroU32, (u32, u32, u32, u32, u32), u32)> => 28,
-    Option<(NonZeroU32, (u32, u32), ())> => 12,
-    Option<(NonZeroU32, EnvKey, u32)> => 16,
-    CInfo<'_> => 144,
+    Option<(CandidateStamp<[u32; 2]>, u32)> => 16,
+    Option<((NonZeroU32, (u32, u32, u32, u32, u32, u32)), ())> => 28,
+    Option<((NonZeroU32, (u32, u32, u32)), u32)> => 20,
+    Option<(NonZeroU32, u32)> => 8,
+    Option<(CandidateStamp<()>, u32)> => 8,
+    Option<((NonZeroU32, (u32, u32)), ())> => 12,
+    Option<((NonZeroU32, EnvKey), u32)> => 16,
+    CInfo<'_> => 152,
     MemoSlot => 20,
+}
+
+struct KCandidate {
+    constructor: u32,
+    spine: u32,
+    constructor_type: u32,
+    major_type: u32,
 }

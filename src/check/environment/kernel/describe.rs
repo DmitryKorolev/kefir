@@ -42,9 +42,9 @@ impl Kernel<'_, '_> {
     fn describe_spine(&self, mut spine: u32, depth: u32) -> String {
         let mut items = Vec::new();
         while spine != 0 && items.len() < 12 {
-            let cell = self.cells[spine as usize];
-            items.push((cell.tag(), cell.item));
-            spine = cell.prev();
+            let cell = self.cells.get(spine);
+            items.push((cell.tag, cell.item));
+            spine = cell.prev;
         }
         items.reverse();
         items

@@ -205,7 +205,7 @@ fn same_parameters(
     Ok(())
 }
 
-impl Environment {
+impl<'source> Environment<'source> {
     fn staged_slot(
         &self,
         name: NameId,
@@ -244,7 +244,7 @@ impl Environment {
         metadata: NullaryMetadata<'_>,
         names: &Names,
         b: &mut Budget,
-    ) -> Result<PreparedCommit<'_>, ResourceError> {
+    ) -> Result<PreparedCommit<'_, 'source>, ResourceError> {
         self.prepare_inductive_commit(phase, std::slice::from_ref(&metadata), names, b)
     }
 
@@ -258,7 +258,7 @@ impl Environment {
         metadata: &[NullaryMetadata<'_>],
         names: &Names,
         b: &mut Budget,
-    ) -> Result<PreparedCommit<'_>, ResourceError> {
+    ) -> Result<PreparedCommit<'_, 'source>, ResourceError> {
         self.check_visibility(phase.before(), Some(phase))?;
         self.require_public_stage()?;
         let old = self.stage.ok_or(ResourceError::Invariant)?;
@@ -397,16 +397,16 @@ impl Environment {
         // Every span and primary index below fits before any logical append.
         span(self.rules.len(), count)?;
         u32::try_from(recursor_end).map_err(|_| ResourceError::Counter)?;
-        b.grow_vec(&mut self.constructors, constructor_end)?;
-        b.grow_vec(&mut self.recursors, recursor_end)?;
-        b.grow_vec(&mut self.rules, rule_end)?;
-        b.grow_vec(&mut self.families, family_end)?;
+        b.grow_vec(self.constructors.owned()?, constructor_end)?;
+        b.grow_vec(self.recursors.owned()?, recursor_end)?;
+        b.grow_vec(self.rules.owned()?, rule_end)?;
+        b.grow_vec(self.families.owned()?, family_end)?;
         // No fallible operation follows the first append. These rows remain
         // invisible if PreparedCommit is abandoned instead of publishing once.
         constructor_offset = 0;
         for (member, m) in metadata.iter().enumerate() {
             for index in 0..m.rules.len() {
-                self.constructors.push(ConstructorRecord {
+                self.constructors.owned()?.push(ConstructorRecord {
                     slot: (constructor_start + constructor_offset + index) as u32,
                     family: m.family,
                     index: index as u32,
@@ -416,9 +416,9 @@ impl Environment {
                 offset: self.rules.len() as u32,
                 len: m.rules.len() as u32,
             };
-            self.rules.extend_from_slice(m.rules);
+            self.rules.owned()?.extend_from_slice(m.rules);
             let primary = self.recursors.len() as u32;
-            self.recursors.push(RecursorRecord {
+            self.recursors.owned()?.push(RecursorRecord {
                 slot: (recursor_start + member) as u32,
                 family: m.family,
                 rules,
@@ -437,7 +437,7 @@ impl Environment {
                 common_prefix,
                 constructor_params: m.num_params,
             });
-            self.families.push(FamilyRecord {
+            self.families.owned()?.push(FamilyRecord {
                 slot: (family_start + member) as u32,
                 primary,
             });

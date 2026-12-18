@@ -364,37 +364,33 @@ impl Machine {
                             path = answer.path;
                             return Ok(None);
                         }
-                    }
-                    if exposure == Exposure::Full
-                        && scratch.applications.len() - scratch.base() == 2
-                        && (environment
+                        // A stuck right operand rules out the literal rule.
+                        // Try ordinary delta before forcing the left operand.
+                        if (environment
                             .natural_predicate_kind(&site, levels, names, b)?
                             .is_some()
                             || environment
                                 .natural_arithmetic_kind(&site, levels, names, b)?
                                 .is_some())
-                    {
-                        let operand = scratch
-                            .applications
-                            .last()
-                            .ok_or(ResourceError::Invariant)?
-                            .argument;
-                        scratch.suspend(
-                            Iota {
-                                recursor: expression,
-                                end: u32::try_from(scratch.applications.len())
-                                    .map_err(|_| ResourceError::Counter)?,
-                                payload: SuspensionPayload::Predicate {
-                                    incoming: path,
-                                    left_height: 0,
+                            && !predicate::local_head(right, expressions, levels, locals, b)?
+                        {
+                            scratch.suspend(
+                                Iota {
+                                    recursor: expression,
+                                    end: u32::try_from(scratch.applications.len())
+                                        .map_err(|_| ResourceError::Counter)?,
+                                    payload: SuspensionPayload::Predicate {
+                                        incoming: path,
+                                        left_height: 0,
+                                    },
+                                    kind: Suspension::PredicateLeft,
+                                    exposure,
                                 },
-                                kind: Suspension::PredicateLeft,
-                                exposure,
-                            },
-                            b,
-                        )?;
-                        expression = operand;
-                        return Ok(None);
+                                b,
+                            )?;
+                            expression = left;
+                            return Ok(None);
+                        }
                     }
                     if exposure == Exposure::Full
                         && scratch.arguments.is_empty()

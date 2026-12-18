@@ -65,7 +65,7 @@ const _: () = assert!(size_of::<Rendered>() <= MAX_OUTPUT + 16);
 pub(crate) struct Sources<'a> {
     pub expressions: &'a Expressions,
     pub levels: &'a Levels,
-    pub names: &'a Names,
+    pub names: &'a Names<'a>,
     pub locals: Option<&'a LocalContext>,
 }
 impl Rendered {
@@ -213,7 +213,7 @@ enum Node {
 struct Printer<'a> {
     expressions: &'a Expressions,
     levels: &'a Levels,
-    names: &'a Names,
+    names: &'a Names<'a>,
     locals: Option<&'a LocalContext>,
     environments: Option<&'a Environment>,
     limits: Limits,
@@ -232,7 +232,7 @@ impl<'a> Printer<'a> {
     fn new(
         expressions: &'a Expressions,
         levels: &'a Levels,
-        names: &'a Names,
+        names: &'a Names<'a>,
         locals: Option<&'a LocalContext>,
         environments: Option<&'a Environment>,
         limits: Limits,

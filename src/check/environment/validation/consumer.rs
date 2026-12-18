@@ -13,6 +13,7 @@ use crate::decode::primitive_decode::{Decoder, declarations, inductives, quotien
 use crate::resource::{Budget, ResourceError, failure::FailureReport};
 
 pub(crate) trait Consumer {
+    fn proof_environment(&self) -> &super::super::Environment<'_>;
     /// Check and install one axiom, definition, theorem or opaque.
     fn ordinary(
         &mut self,
@@ -21,6 +22,7 @@ pub(crate) trait Consumer {
         decoder: &mut Decoder,
         budget: &mut Budget,
         axiom_policy: crate::AxiomPolicy,
+        pending: Option<&mut super::super::frozen::Pending>,
     ) -> Result<Admission, FailureReport>;
     /// Validate and install one mutual inductive group.
     fn inductive(
@@ -51,6 +53,9 @@ pub(crate) trait Consumer {
 }
 
 impl Consumer for State {
+    fn proof_environment(&self) -> &super::super::Environment<'_> {
+        &self.environment
+    }
     fn ordinary(
         &mut self,
         request: &declarations::Request<'_>,
@@ -58,8 +63,9 @@ impl Consumer for State {
         decoder: &mut Decoder,
         budget: &mut Budget,
         axiom_policy: crate::AxiomPolicy,
+        pending: Option<&mut super::super::frozen::Pending>,
     ) -> Result<Admission, FailureReport> {
-        self.check_with_axiom_policy(request, ordinal, decoder, budget, axiom_policy)
+        self.check_pending(request, ordinal, decoder, budget, axiom_policy, pending)
     }
     fn inductive(
         &mut self,
