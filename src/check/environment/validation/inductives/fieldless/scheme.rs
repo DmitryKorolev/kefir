@@ -73,6 +73,10 @@ pub(super) struct Scratch {
     pub large_fields: bool,
     pub explicit_impredicativity: Option<bool>,
     pub renovation_field_mismatch: bool,
+    // Single derivation only. Set immediately before the corresponding
+    // failed family/constructor return, never inferred from failure alone.
+    pub disjoint_sorts: bool,
+    pub negative_domain: bool,
     pub parameters: usize,
     pub indices: usize,
     pub result: Option<LevelId>,
@@ -405,6 +409,11 @@ impl Scratch {
                     h.compare_universes(result, first.result)
                 })?;
                 if equal != crate::syntax::levels::UniverseComparison::Equal {
+                    let a = work.levels.get(first.result, work.budget)?;
+                    let b = work.levels.get(result, work.budget)?;
+                    self.disjoint_sorts = (a.zero() == LevelZero::Zero
+                        && b.positive() == LevelPositive::Proven)
+                        || (b.zero() == LevelZero::Zero && a.positive() == LevelPositive::Proven);
                     return Err(Stop::Unsupported);
                 }
             } else {
@@ -734,6 +743,14 @@ impl Scratch {
             let exposed = work.expose_checked(domain, path, scope, environment)?;
             path = exposed.path;
             if !no_block(work, exposed.expression, &self.family_set)? {
+                // A family directly to the left of this arrow is a completed
+                // positivity violation. Other occurrences retain the fallback.
+                if let ExprKind::Constant(name, _) = kind(work, exposed.expression)? {
+                    self.negative_domain = self
+                        .family_set
+                        .find(name, work.names, work.budget)?
+                        .is_some();
+                }
                 return Ok(None);
             }
             let generated_ty = generated_domain(work, environment, domain)?;

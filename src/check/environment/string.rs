@@ -39,6 +39,25 @@ const ROOTS: [usize; 7] = [34, 288, 23, 274, 100, 6, 290];
 const BYTE_PIN: usize = 3;
 const PIN_COUNT: usize = 4;
 
+// Only the byte pin uses these bits. Manifest dependency
+// and closure masks contain only referents and never inspect this tag.
+const BYTE_WORD: usize = manifest::MASK_WORDS - 1;
+const _: () = assert!(manifest::REFERENTS <= 32 * manifest::MASK_WORDS - 2);
+const _: () = assert!(manifest::BYTE_REVISIONS.len() == manifest::DECLARATIONS.len());
+
+fn select_byte_revision(word: &mut u32, index: usize) -> bool {
+    let revision = manifest::BYTE_REVISIONS[index];
+    if revision == 0 {
+        return true;
+    }
+    let current = *word >> 30;
+    if current != 0 && current != revision {
+        return false;
+    }
+    *word |= revision << 30;
+    true
+}
+
 impl Certificate {
     /// Exact whole original declaration facts only. Scope is this Environment's
     /// immutable originals, including a same-publication pending copy. This is
@@ -515,7 +534,10 @@ impl Environment<'_> {
                 .checked_add(1)
                 .ok_or(ResourceError::Counter)?;
             for pin in 0..PIN_COUNT {
-                if eligible & (1 << pin) != 0 {
+                if eligible & (1 << pin) != 0
+                    && (pin != BYTE_PIN
+                        || select_byte_revision(&mut next.masks[pin][BYTE_WORD], index))
+                {
                     next.insert(pin, referent, slot)?;
                 }
             }

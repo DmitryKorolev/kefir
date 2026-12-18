@@ -37,6 +37,14 @@ impl<const N: usize> Default for Bindings<N> {
 }
 
 impl<const N: usize> Bindings<N> {
+    pub(super) fn missing(&self, env: u32, end: u32) -> u32 {
+        if self.owner == env {
+            end.saturating_sub(self.count)
+        } else {
+            end
+        }
+    }
+
     #[inline(always)]
     pub(super) fn read(&mut self, envs: &[EnvNode], env: u32, end: u32) -> &[u32; N] {
         let same = self.owner == env;
@@ -642,6 +650,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 self.nat(lit)
             }
             ExprKind::String(_) => self.push(Val::Str(e)),
+            ExprKind::ByteArray(bytes) => self.expand_bytes(bytes),
             _ => no(),
         }
     }
@@ -692,6 +701,53 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let kind = node.kind(self.exprs, self.levels, self.b)?;
         self.eval_memoized(e, env, li, node, kind)
     }
+    pub(super) fn byte_symbols(&mut self) -> R<[NameId; 7]> {
+        self.env
+            .byte_symbols(self.before, self.formation, self.names, self.b)?
+            .ok_or(KErr::Abort)
+    }
+
+    /// The exact checked closure fixes every constructor, its
+    /// universe arguments, and UInt8.ofNat : Nat → UInt8. No observer
+    /// result is assumed. Evaluation is delayed by thunk_general and
+    /// memoized by the ordinary source memo. Only this expansion shares
+    /// element applications, keyed exactly by their closed byte value.
+    #[inline(never)]
+    fn expand_bytes(&mut self, bytes: &[u8]) -> R<u32> {
+        let [_, uint, convert, nil, cons, array, wrap] = self.byte_symbols()?;
+        let ty_ci = self.const_info(uint)?;
+        let of_nat = self.const_info(convert)?;
+        let nil = self.const_info(nil)?;
+        let cons = self.const_info(cons)?;
+        let array = self.const_info(array)?;
+        let wrap = self.const_info(wrap)?;
+        self.b.charge_work(256 + bytes.len() as u64)?;
+        let zero = self.canon_level(LevelId::ZERO)?;
+        let nil_li = self.intern_li(nil, &[zero])?;
+        let cons_li = self.intern_li(cons, &[zero])?;
+        let array_li = self.intern_li(array, &[zero])?;
+        let ty = self.push(Val::constant(ty_ci, 0, 0))?;
+        let type_arg = self.cell(0, ty, 0)?;
+        let mut tail = self.push(Val::constant(nil, nil_li, type_arg))?;
+        let mut elements = [NONE; 256];
+        for &byte in bytes.iter().rev() {
+            self.step()?;
+            let element = &mut elements[usize::from(byte)];
+            if *element == NONE {
+                let lit = self.nat(NatLit::Small(u64::from(byte)))?;
+                let spine = self.cell(0, lit, 0)?;
+                *element = self.push(Val::constant(of_nat, 0, spine))?;
+            }
+            let head = self.cell(type_arg, *element, 0)?;
+            let spine = self.cell(head, tail, 0)?;
+            tail = self.push(Val::constant(cons, cons_li, spine))?;
+        }
+        let spine = self.cell(type_arg, tail, 0)?;
+        let field = self.push(Val::constant(array, array_li, spine))?;
+        let spine = self.cell(0, field, 0)?;
+        self.push(Val::constant(wrap, 0, spine))
+    }
+
     /// Expand a string literal to `String.ofList [Char.ofNat c₁, …]` under the
     /// committed String certificate, as the existing route does.
     pub(super) fn expand_str(&mut self, e: ExprId) -> R<u32> {

@@ -212,9 +212,53 @@ pub(crate) const CHECK_STACK: usize = crate::resource::wasm_layout::STACK_BYTES 
 /// Stack the kernel may use below its thread's base before an attempt ends:
 /// the reservation less a margin for the frames between checks.
 const STACK_BUDGET: usize = CHECK_STACK - (64 << 20);
-/// Steps one value attempt may take. An abandoned attempt is paid in full
-/// before the ordinary route starts, so this bounds the work it can waste; it
-/// sits well above the largest completed attempt measured.
+// Attempt-local scheduling only. Both maps can start with retained rows.
+// Even infer-only entries count. Only growth between two samples
+// counts, and no row is reused by this policy. Enabled at theorem attempt
+// entry and kept until this attempt retires.
+#[derive(Default)]
+struct InferenceProgress {
+    next: u64,
+    keys: usize,
+    evaluations: usize,
+    blocks: u64,
+}
+
+impl InferenceProgress {
+    const WINDOW: u64 = 1 << 24;
+    const MIN_KEYS: usize = (Self::WINDOW / CHARGE_BLOCK) as usize;
+    const CEILING: u64 = 1 << 32;
+
+    fn start(&mut self, steps: u64, keys: usize, evaluations: usize) {
+        self.next = steps
+            .saturating_add(Self::WINDOW)
+            .max(MAX_STEPS - 2 * Self::WINDOW);
+        // The first sample must establish a fresh baseline near the cap.
+        (self.keys, self.evaluations) = if self.next == steps.saturating_add(Self::WINDOW) {
+            (keys, evaluations)
+        } else {
+            (usize::MAX, usize::MAX)
+        };
+    }
+
+    fn sample(&mut self, steps: u64, keys: usize, evaluations: usize) {
+        if self.next == 0 || steps < self.next || steps >= Self::CEILING {
+            return;
+        }
+        if keys.saturating_sub(self.keys) >= Self::MIN_KEYS
+            || evaluations.saturating_sub(self.evaluations) >= Self::MIN_KEYS
+        {
+            let end = (steps + 2 * Self::WINDOW).min(Self::CEILING);
+            self.blocks = end.saturating_sub(MAX_STEPS) / CHARGE_BLOCK;
+        }
+        self.evaluations = evaluations;
+        self.keys = keys;
+        self.next = steps + Self::WINDOW;
+    }
+}
+
+/// Base steps per attempt before progress extensions. Abandoned work
+/// is paid in full before the ordinary route starts.
 const MAX_STEPS: u64 = 1 << 28;
 #[inline(always)]
 fn step_cap() -> u64 {
@@ -223,7 +267,7 @@ fn step_cap() -> u64 {
 /// Work is charged to the mandatory budget in blocks of this many steps.
 const CHARGE_BLOCK: u64 = 4096;
 
-/// Only completed wide results installed in this attempt earn progress.
+/// Arithmetic completions and theorem progress grant overlapping extensions.
 /// Test the common case first. Nested limits are always checked separately.
 #[inline]
 fn over_step_cap(steps: u64, completed: u64) -> bool {
@@ -941,6 +985,7 @@ pub(crate) struct Kernel<'e, 'w> {
     linst_levels: Vec<LevelId>,
     linst_index: Map<u64, u32>,
     nats: Vec<NatLit>,
+    inference_progress: InferenceProgress,
     natural_store: Store,
     /// Let-bound fold restriction: two bits per value ID, set
     /// only for let-bound thunks. Bit `2v` marks a let-bound value; bit
@@ -1165,6 +1210,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             linst_levels: Vec::new(),
             linst_index: Map::default(),
             nats: Vec::new(),
+            inference_progress: InferenceProgress::default(),
             natural_store: Store::default(),
             let_marks: Vec::new(),
             distant: Vec::new(),
@@ -1284,11 +1330,18 @@ impl<'e, 'w> Kernel<'e, 'w> {
         Ok(())
     }
     #[inline]
+    fn progress_blocks(&self) -> u64 {
+        self.natural_store
+            .completions
+            .max(self.inference_progress.blocks)
+    }
+
+    #[inline]
     fn exhausted(&mut self) -> R<bool> {
         if self.steps <= step_cap() {
             return Ok(false);
         }
-        Ok(over_step_cap(self.steps, self.natural_store.completions))
+        Ok(over_step_cap(self.steps, self.progress_blocks()))
     }
 
     /// The late ceiling includes the ordinary shared-prefix margin. Each
@@ -1419,6 +1472,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if self.exhausted()? {
             return step_limit();
         }
+        // Sample after checking the old deadline. Leaf lookups do not
+        // extend the attempt. Only growth of the dense rows counts here.
+        self.inference_progress
+            .sample(self.steps, self.infer_cache.len(), self.memo.entries.len());
         // A stall can abandon only speculative work. The flush and the
         // mandatory attempt limit always take precedence.
         if self.recovering_fold && self.steps > self.fold_recovery_end {
@@ -1900,6 +1957,11 @@ fn attempt(
         } else {
             None
         };
+        // The joint telescope can finish the body before check_expr.
+        if request.kind == Kind::Theorem && request.value.is_some() {
+            k.inference_progress
+                .start(k.steps, k.infer_cache.len(), k.memo.entries.len());
+        }
         let checked_alias = alias_source == Some(true);
         if checked_alias && request.kind == Kind::Definition {
             return Ok(());

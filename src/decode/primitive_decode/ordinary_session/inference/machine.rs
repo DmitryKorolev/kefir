@@ -241,7 +241,12 @@ impl Machine {
                                     crate::decode::primitive_decode::ordinary_session::inference::machine::probe(
                                         "natural-type-missing",
                                     );
-                                    return Err(Stop::Unsupported);
+                                    return Err(missing_literal_type(
+                                        "Nat",
+                                        scope,
+                                        environment,
+                                        work,
+                                    )?);
                                 }
                             };
                             *pending = Some(Inferred { ty, path: incoming });
@@ -267,7 +272,12 @@ impl Machine {
                                     crate::decode::primitive_decode::ordinary_session::inference::machine::probe(
                                         "string-type-missing",
                                     );
-                                    return Err(Stop::Unsupported);
+                                    return Err(missing_literal_type(
+                                        "String",
+                                        scope,
+                                        environment,
+                                        work,
+                                    )?);
                                 }
                             };
                             *pending = Some(Inferred { ty, path: incoming });
@@ -1041,6 +1051,31 @@ impl Machine {
             None => Ok(()),
         }
     }
+}
+
+// A literal in safe input requires the corresponding safe root constant.
+// Missing certification alone is inconclusive. Only inspect committed names
+// on this cold path, leaving auxiliary and unsafe judgments unchanged.
+fn missing_literal_type(
+    name: &str,
+    scope: &Scope<'_>,
+    environment: &Environment,
+    work: &mut Working<'_>,
+) -> Result<Stop, ResourceError> {
+    use crate::check::environment::normalization::UseError;
+    use crate::decode::primitive_decode::declarations::Safety;
+    use crate::syntax::names::Component;
+    if scope.mode == Mode::Safe
+        && scope.formation.is_none()
+        && let Some(id) =
+            work.names
+                .find_component(NameId::ANONYMOUS, Component::String(name), work.budget)?
+        && let Some(entry) = environment.lookup(id, scope.before, work.names, work.budget)?
+        && entry.safety == Safety::Unsafe
+    {
+        return Ok(Stop::Inference(HeadError::Use(UseError::UnsafeUse)));
+    }
+    Ok(Stop::Unsupported)
 }
 
 fn take_head(response: &mut Option<Response>) -> Result<Head, Stop> {

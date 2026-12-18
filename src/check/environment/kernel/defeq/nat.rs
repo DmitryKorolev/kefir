@@ -36,9 +36,44 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         Ok((n, count))
     }
+    // Both operands are forced heads. A positive literal
+    // raised to any natural literal is positive, including exponent zero.
+    pub(in super::super) fn positive_power_vs_zero(&mut self, a: u32, b: u32) -> R<bool> {
+        let (ci, spine, z) = match (self.vals[a as usize], self.vals[b as usize]) {
+            (Val::Const { ci, spine, .. }, Val::Nat(z))
+            | (Val::Nat(z), Val::Const { ci, spine, .. }) => (ci, spine, z),
+            _ => return Ok(false),
+        };
+        if !matches!(self.nats[z as usize], NatLit::Small(0))
+            || self.cells.get(spine).len != 2
+            || self.natop(ci)? != Some(Operation::Pow)
+        {
+            return Ok(false);
+        }
+        let (Some(base), Some(exponent)) = (
+            self.arg_item(self.cells.get(spine).prev),
+            self.arg_item(spine),
+        ) else {
+            return Ok(false);
+        };
+        let base = self.force(base)?;
+        let Val::Nat(x) = self.vals[base as usize] else {
+            return Ok(false);
+        };
+        if !matches!(self.nats[x as usize], NatLit::Small(1..)) {
+            return Ok(false);
+        }
+        let exponent = self.force(exponent)?;
+        Ok(matches!(self.vals[exponent as usize], Val::Nat(n)
+            if matches!(self.nats[n as usize], NatLit::Small(_) | NatLit::Big(_))))
+    }
+
     /// None resumes reduction. Some(false) retires this positive pair
     /// only. Neither result is authority to reject a declaration.
     pub(super) fn compare_before_natural_reduction(&mut self, a: u32, c: u32) -> R<Option<bool>> {
+        if self.positive_power_vs_zero(a, c)? {
+            return Ok(Some(false));
+        }
         let (
             Val::Const {
                 ci: ca, spine: sa, ..
@@ -191,7 +226,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         match outcome {
             Err(e @ (KErr::Resource(_) | KErr::LiteralArithmetic | KErr::StepLimit)) => Err(e),
             Err(KErr::Abort) if self.steps > self.limit => Err(KErr::Abort),
-            _ if over_step_cap(self.steps, self.natural_store.completions) => step_limit(),
+            _ if over_step_cap(self.steps, self.progress_blocks()) => step_limit(),
             Err(KErr::Unsupported | KErr::Abort) => Ok(None),
             r => r,
         }

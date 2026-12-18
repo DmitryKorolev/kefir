@@ -403,7 +403,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             result.map(|w| (w != v).then_some(w)),
             self.steps,
             self.limit,
-            self.natural_store.completions,
+            self.progress_blocks(),
         ) {
             Err(KErr::Unsupported) => Ok(None),
             other => other,
@@ -450,12 +450,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if !matches!(result, Ok(Some(_))) {
             self.fold_recovery_left = self.fold_recovery_left.saturating_sub(self.steps - start);
         }
-        recovery_result(
-            result,
-            self.steps,
-            self.limit,
-            self.natural_store.completions,
-        )
+        recovery_result(result, self.steps, self.limit, self.progress_blocks())
     }
 
     fn binary_fold(

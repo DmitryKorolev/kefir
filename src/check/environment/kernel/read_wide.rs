@@ -267,9 +267,14 @@ impl Kernel<'_, '_> {
             .rev()
             .find(|(_, word)| **word != 0)
             .map_or(0, |(i, word)| i as u32 * 64 + 64 - word.leading_zeros());
-        // One upfront charge covers a single streaming parent walk and value
+        // Only the current immutable owner can supply links already read.
+        // Charge the remaining walk and every selected value before
         // collection, even on a miss or failed capture. No per-hop Budget calls.
-        self.steps_by(u64::from(highest + reads))?;
+        let missing = self
+            .wide_bindings
+            .as_ref()
+            .map_or(highest, |b| b.missing(env, highest));
+        self.steps_by(u64::from(missing + reads))?;
         let bindings = self.wide_bindings.get_or_insert_default();
         let Some(values) = bindings.gather(&self.envs, env, mask, highest) else {
             return Ok(original);

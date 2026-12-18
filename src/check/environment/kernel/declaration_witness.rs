@@ -187,10 +187,20 @@ impl Kernel<'_, '_> {
             }
             return Ok(different);
         }
-        let observe = |k: &mut Self| Ok((k.whnf(a)?, k.whnf(b)?));
-        let (mut a, mut b) = if schedule.bound_naturals
-            && self.nat_ctors()?.is_some_and(|(nat, _, _)| nat == family)
-        {
+        let natural = self.nat_ctors()?.is_some_and(|(nat, _, _)| nat == family);
+        // Include all forcing in the bounded natural observation. None
+        // denotes only the completed power/zero distinction, never failure.
+        let observe = |k: &mut Self| -> R<Option<(u32, u32)>> {
+            if natural {
+                let left = k.force(a)?;
+                let right = k.force(b)?;
+                if k.positive_power_vs_zero(left, right)? {
+                    return Ok(None);
+                }
+            }
+            Ok(Some((k.whnf(a)?, k.whnf(b)?)))
+        };
+        let observed = if schedule.bound_naturals && natural {
             let saved = self.bounds;
             self.limit_total(self.steps.saturating_add(NATURAL_OBSERVATION_STEPS));
             let result = observe(self);
@@ -201,6 +211,10 @@ impl Kernel<'_, '_> {
             result?
         } else {
             observe(self)?
+        };
+        let Some((mut a, mut b)) = observed else {
+            let nat = self.nat_type()?;
+            return self.defeq(ty, nat);
         };
         // Typed expansion uses the profile's original String.ofList/rules.
         // It changes the descent allowance, not the authority of a completed leaf.

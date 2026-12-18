@@ -790,6 +790,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             ExprKind::Natural(_) => self.nat_type(),
             ExprKind::String(_) => self.str_type(),
+            ExprKind::ByteArray(_) => {
+                let [family, ..] = self.byte_symbols()?;
+                let ci = self.const_info(family)?;
+                self.push(Val::constant(ci, 0, 0))
+            }
             _ => no(),
         }
     }

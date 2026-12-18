@@ -152,6 +152,7 @@ impl Queue {
         {
             return Err(Stop::Unsupported);
         }
+        let mut recursive_signature = false;
         let mut parameters = parameters::Parameters::default();
         let scope = Scope {
             parameters: list(request.names, first.parameters)?,
@@ -204,6 +205,13 @@ impl Queue {
                 {
                     return Err(ResourceError::Invariant.into());
                 }
+                // Specialization has consumed the container parameters. Any
+                // remaining reference in its family type would need a member
+                // of this very block to be visible before signature formation.
+                if self.occurs(f.ty, request, work)? {
+                    recursive_signature = true;
+                    return Ok(());
+                }
                 // The whole prior mutual block was registered before these visits.
                 for c in f.constructors
                     ..f.constructors
@@ -245,7 +253,13 @@ impl Queue {
             Stop::Judgment(_) => Stop::Unsupported,
             Stop::Inference(error) => Stop::Observation(error),
             other => other,
-        })
+        })?;
+        // Only the completed occurrence check is a negative. In particular
+        // no generated typing failure or failed retirement can reach it.
+        if recursive_signature {
+            return Err(Stop::Judgment(Negative::TypeMismatch));
+        }
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     fn visit(

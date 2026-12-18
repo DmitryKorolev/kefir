@@ -328,6 +328,8 @@ impl Environment<'_> {
                 {
                     continue;
                 }
+                // Discard even the revision selection on an incomplete group.
+                let mut pending_word = next.masks[pin][BYTE_WORD];
                 let mut complete = true;
                 for (member, expected) in members(request).zip(expected_names.clone()) {
                     let referent = expected_referent(expected)?;
@@ -351,7 +353,9 @@ impl Environment<'_> {
                         {
                             continue;
                         }
-                        if member.matches(pin, row, request, n, l, e, b)? {
+                        if member.matches(pin, row, request, n, l, e, b)?
+                            && (pin != BYTE_PIN || select_byte_revision(&mut pending_word, index))
+                        {
                             matched = true;
                             break;
                         }
@@ -364,6 +368,7 @@ impl Environment<'_> {
                 if !complete {
                     continue;
                 }
+                next.masks[pin][BYTE_WORD] = pending_word;
                 // Exact staged slots, not input-array offsets: mutual validation
                 // may stage constructors/recursors in derived ownership order.
                 // No staged row contributes authority before the whole pin matches.

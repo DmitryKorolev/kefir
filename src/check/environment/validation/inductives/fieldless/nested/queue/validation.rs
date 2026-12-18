@@ -63,13 +63,20 @@ impl Queue {
                     .map_err(generated_failure)?;
             }
         }
-        // Originals already passed family type formation against the committed
-        // prefix. Helpers are independently rechecked while only those original
-        // signatures are visible; no helper can justify another helper's type.
-        for family in &self.families {
-            check_type(family.ty, scope(phase), work, environment)?;
-        }
+        // Dropped applications may refer to the original signatures.
+        // The helper types themselves must form without those signatures.
         environment.retire_signature_stage(checkpoint, phase, work.names, work.budget)?;
+        let prior = Scope {
+            parameters,
+            before: environment.len(),
+            mode: Mode::Safe,
+            expression_end: ends.0,
+            level_end: ends.1,
+            formation: None,
+        };
+        for family in &self.families {
+            check_type(family.ty, prior, work, environment)?;
+        }
         let checkpoint = environment.signature_stage_checkpoint()?;
         let mut members = Vec::new();
         let mut derived = recursors::Derived::default();
@@ -138,7 +145,12 @@ impl Queue {
             with_scratch(work, |work, scratch| {
                 scratch
                     .family(work, &expanded, scope(phase), environment)
-                    .map_err(generated_derivation_failure)?;
+                    .map_err(|error| match error {
+                        Stop::Unsupported if scratch.disjoint_sorts => {
+                            Stop::Judgment(Negative::TypeMismatch)
+                        }
+                        other => generated_derivation_failure(other),
+                    })?;
                 if let Some(flags) = first.renovation {
                     let level = scratch.result.ok_or(ResourceError::Invariant)?;
                     let result = work.levels.get(level, work.budget)?;
@@ -181,6 +193,9 @@ impl Queue {
                     .constructors(work, &expanded, scope(phase), environment)
                     .map_err(generated_derivation_failure)?
                 {
+                    if scratch.negative_domain {
+                        return Err(Stop::Judgment(Negative::TypeMismatch));
+                    }
                     return Err(Stop::Unsupported);
                 }
                 if first.renovation.is_some() {
