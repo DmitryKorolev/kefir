@@ -43,6 +43,7 @@ impl Authorities {
 }
 #[derive(Clone, Copy)]
 struct Job {
+    reflection: Option<std::num::NonZeroU32>,
     formed_by: Option<std::num::NonZeroU32>,
     ordinal: u64,
     mark: crate::syntax::expressions::Watermark,
@@ -63,7 +64,7 @@ struct Job {
 type WorkerResult = (crate::resource::Snapshot, Vec<u32>);
 type WorkerHandle<'scope> = std::thread::ScopedJoinHandle<'scope, Option<WorkerResult>>;
 charged! {
-    Job => 104,
+    Job => 112,
     Authorities => 936,
     OriginalUniverseScope => 2064,
     WorkerResult => 48,
@@ -102,6 +103,7 @@ pub(crate) struct Pending {
     // declaration kind and ordered universe parameters to match.
     statements: Vec<u32>,
     jobs: Vec<Job>,
+    reflections: Vec<u32>,
     authorities: Vec<Authorities>,
     universes: Vec<OriginalUniverseScope>,
 }
@@ -128,6 +130,70 @@ fn snapshot<T: crate::resource::charged::Charged + PartialEq>(
 fn u32len(n: usize) -> Result<u32, ResourceError> {
     u32::try_from(n).map_err(|_| ResourceError::Storage)
 }
+// A very small body can ask the kernel to compute the answer to a
+// decision procedure. Its input may live in much earlier definitions.
+// A head name is only a scheduling hint. Every job still checks in full.
+fn reflection(
+    request: &Request<'_>,
+    names: &Names,
+    levels: &Levels,
+    expressions: &Expressions,
+    b: &mut Budget,
+) -> Result<bool, ResourceError> {
+    if request.kind != Kind::Theorem || !request.parameters.is_empty() {
+        return Ok(false);
+    }
+    b.charge_work(4)?;
+    let mut id = request.value.ok_or(ResourceError::Invariant)?;
+    for _ in 0..3 {
+        let Some((head, _)) = expressions.get(id, b)?.application_operands(b) else {
+            return Ok(false);
+        };
+        id = head;
+    }
+    let crate::syntax::expressions::ExprKind::Constant(name, _) =
+        expressions.get(id, b)?.kind(expressions, levels, b)?
+    else {
+        return Ok(false);
+    };
+    Ok(
+        names.prefix_with_string(name, "of_decide_eq_true", b)? == Some(NameId::ANONYMOUS)
+            || names.prefix_with_string(name, "of_decide_eq_false", b)? == Some(NameId::ANONYMOUS),
+    )
+}
+
+// Merge the lane's contiguous ranges with a sparse, strided list in
+// source order. This keeps every worker's declaration frontier monotone.
+fn assigned(
+    ranges: [std::ops::Range<usize>; 2],
+    reflections: &[u32],
+    lane: usize,
+    workers: usize,
+    is_reflection: impl Fn(usize) -> bool,
+) -> impl Iterator<Item = usize> {
+    let mut regular = ranges
+        .into_iter()
+        .flatten()
+        .filter(move |&i| !is_reflection(i))
+        .peekable();
+    let mut extra = reflections
+        .iter()
+        .skip(lane)
+        .step_by(workers)
+        .map(|&i| i as usize)
+        .peekable();
+    std::iter::from_fn(move || {
+        if extra
+            .peek()
+            .is_some_and(|&i| regular.peek().is_none_or(|&j| i < j))
+        {
+            extra.next()
+        } else {
+            regular.next()
+        }
+    })
+}
+
 impl Pending {
     pub(super) fn submit(
         &mut self,
@@ -175,6 +241,12 @@ impl Pending {
             }
         }
         b.charge_work(bytes::<Authorities>() as u64)?;
+        let reflection = if reflection(request, names, levels, work.expressions, b)? {
+            append(&mut self.reflections, u32len(self.jobs.len())?, b)?;
+            std::num::NonZeroU32::new(u32len(self.reflections.len())?)
+        } else {
+            None
+        };
         let authority = snapshot(&mut self.authorities, Authorities::from(env), b)?;
         let universes = if let Some(last) = self.jobs.last()
             && last.level_end as usize == levels.len()
@@ -190,6 +262,7 @@ impl Pending {
         append(
             &mut self.jobs,
             Job {
+                reflection,
                 formed_by,
                 mark,
                 ordinal,
@@ -229,6 +302,7 @@ impl Pending {
             return false;
         }
         let allocation = self.statements.capacity() as u64 * bytes::<u32>() as u64
+            + self.reflections.capacity() as u64 * bytes::<u32>() as u64
             + self.jobs.capacity() as u64 * bytes::<Job>() as u64
             + self.authorities.capacity() as u64 * bytes::<Authorities>() as u64
             + self.universes.capacity() as u64 * bytes::<OriginalUniverseScope>() as u64;
@@ -313,10 +387,16 @@ impl Pending {
                     .spawn_scoped(scope, move || {
                         let late = parts - 1 - id;
                         self.worker(
-                            [
-                                boundaries[id]..boundaries[id + 1],
-                                boundaries[late]..boundaries[late + 1],
-                            ],
+                            assigned(
+                                [
+                                    boundaries[id]..boundaries[id + 1],
+                                    boundaries[late]..boundaries[late + 1],
+                                ],
+                                &self.reflections,
+                                id,
+                                n,
+                                |i| self.jobs[i].reflection.is_some(),
+                            ),
                             env,
                             syntax,
                             budget,
@@ -377,7 +457,10 @@ impl Pending {
             while part > 0 && index < boundaries[part] {
                 part -= 1;
             }
-            let owner = part.min(last_part - part);
+            let owner = job.reflection.map_or_else(
+                || part.min(last_part - part),
+                |slot| (slot.get() as usize - 1) % workers.len(),
+            );
             let last = &mut workers[owner].1;
             if last.last().copied() != Some(u32::try_from(index).ok()?) {
                 continue;
@@ -412,9 +495,11 @@ impl Pending {
         env.retire(b).ok()?;
         Some(workers.iter().all(|(_, v)| v.is_empty()))
     }
+    // The readback release peeks at the next index only on Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::while_let_on_iterator))]
     fn worker(
         &self,
-        ranges: [std::ops::Range<usize>; 2],
+        indices: impl Iterator<Item = usize>,
         source: &Environment,
         syntax: (&Names, &Levels, &Expressions),
         mut b: Budget,
@@ -428,98 +513,103 @@ impl Pending {
         let mut lane = kernel::Lane::default();
         lane.set_stack_base(&anchor);
         let mut missed = Vec::new();
-        for range in ranges {
+        let mut indices = indices.peekable();
+        #[cfg(target_os = "linux")]
+        let mut first: Option<usize> = None;
+        while let Some(index) = indices.next() {
             #[cfg(target_os = "linux")]
-            let mut first = range.start;
-            for index in range.clone() {
-                let job = &self.jobs[index];
-                let authority = self.authorities.get(job.authority as usize)?;
-                let universes = self.universes.get(job.universes as usize)?;
-                let names = Names::try_from((syntax.0, job.name_end as usize)).ok()?;
-                let change = (last_universes != Some(job.universes)).then_some(universes);
-                // The private no-rule memo can still grow with the name index.
-                // Retire the optional graph before retrying the same frontier.
-                let mut previous_graph = retention.has_published_graph();
-                loop {
-                    let advance = levels
-                        .advance_original(job.level_end as usize, syntax.1, change, &mut b)
-                        .and_then(|()| {
-                            env.borrow_prefix(
-                                source,
-                                job,
-                                (last_authority != Some(job.authority)).then_some(authority),
-                                &mut b,
-                            )
-                        });
-                    match advance {
-                        Ok(()) => break,
-                        Err(ResourceError::Storage) if previous_graph => {
-                            retention.retire(&mut b).ok()?;
-                            previous_graph = false;
-                        }
-                        Err(_) => return None,
+            let run_start = *first.get_or_insert(index);
+            let job = &self.jobs[index];
+            let authority = self.authorities.get(job.authority as usize)?;
+            let universes = self.universes.get(job.universes as usize)?;
+            let names = Names::try_from((syntax.0, job.name_end as usize)).ok()?;
+            let change = (last_universes != Some(job.universes)).then_some(universes);
+            // The private no-rule memo can still grow with the name index.
+            // Retire the optional graph before retrying the same frontier.
+            let mut previous_graph = retention.has_published_graph();
+            loop {
+                let advance = levels
+                    .advance_original(job.level_end as usize, syntax.1, change, &mut b)
+                    .and_then(|()| {
+                        env.borrow_prefix(
+                            source,
+                            job,
+                            (last_authority != Some(job.authority)).then_some(authority),
+                            &mut b,
+                        )
+                    });
+                match advance {
+                    Ok(()) => break,
+                    Err(ResourceError::Storage) if previous_graph => {
+                        retention.retire(&mut b).ok()?;
+                        previous_graph = false;
                     }
+                    Err(_) => return None,
                 }
-                last_universes = Some(job.universes);
-                last_authority = Some(job.authority);
-                let request = job.request(source)?;
-                let scope = Scope {
-                    formation: None,
-                    parameters: request.parameters,
-                    before: env.len(),
-                    mode: Mode::Safe,
-                    expression_end: job.expr_end as usize,
-                    level_end: job.level_end as usize,
-                };
-                if job.formed_by.is_some_and(|v| v.get() as usize > index) {
-                    return None;
-                }
-                // Optional results from earlier jobs can exhaust this worker's
-                // private allowance. Retry this exact declaration once with the
-                // graph retired. The source, scope and remaining work are identical.
-                let mut retry_cold = retention.has_published_graph();
-                let checked = loop {
-                    let result = kernel::frozen_declaration(
-                        &env,
-                        &request,
-                        &scope,
-                        &names,
-                        syntax.2,
-                        &mut levels,
-                        &mut b,
-                        &mut retention,
-                        &mut lane,
-                        job.formed_by.is_some(),
-                    );
-                    // Upstream keeps generated levels until attempt rollback,
-                    // including on storage failure before a cold retry.
-                    finish_levels(&mut levels, job.level_end as usize, &mut b).ok()?;
-                    match result {
-                        Ok(checked) => break checked,
-                        Err(e) if e == ResourceError::Storage.into() && retry_cold => {
-                            retention.retire(&mut b).ok()?;
-                            retry_cold = false;
-                        }
-                        Err(e) if e == ResourceError::Storage.into() => break false,
-                        Err(_) => return None,
+            }
+            last_universes = Some(job.universes);
+            last_authority = Some(job.authority);
+            let request = job.request(source)?;
+            let scope = Scope {
+                formation: None,
+                parameters: request.parameters,
+                before: env.len(),
+                mode: Mode::Safe,
+                expression_end: job.expr_end as usize,
+                level_end: job.level_end as usize,
+            };
+            if job.formed_by.is_some_and(|v| v.get() as usize > index) {
+                return None;
+            }
+            // Optional results from earlier jobs can exhaust this worker's
+            // private allowance. Retry this exact declaration once with the
+            // graph retired. The source, scope and remaining work are identical.
+            let mut retry_cold = retention.has_published_graph();
+            let checked = loop {
+                let result = kernel::frozen_declaration(
+                    &env,
+                    &request,
+                    &scope,
+                    &names,
+                    syntax.2,
+                    &mut levels,
+                    &mut b,
+                    &mut retention,
+                    &mut lane,
+                    job.formed_by.is_some(),
+                );
+                // Upstream keeps generated levels until attempt rollback,
+                // including on storage failure before a cold retry.
+                finish_levels(&mut levels, job.level_end as usize, &mut b).ok()?;
+                match result {
+                    Ok(checked) => break checked,
+                    Err(e) if e == ResourceError::Storage.into() && retry_cold => {
+                        retention.retire(&mut b).ok()?;
+                        retry_cold = false;
                     }
-                };
-                if checked {
-                    retention.take_checked_judgment();
-                    retention.publish();
-                } else {
-                    retention.retire(&mut b).ok()?;
-                    append(&mut missed, u32::try_from(index).ok()?, &mut b).ok()?;
+                    Err(e) if e == ResourceError::Storage.into() => break false,
+                    Err(_) => return None,
                 }
-                #[cfg(target_os = "linux")]
-                if index + 1 == range.end || index + 1 - first == 256 {
-                    let start = if first == 0 {
+            };
+            if checked {
+                retention.take_checked_judgment();
+                retention.publish();
+            } else {
+                retention.retire(&mut b).ok()?;
+                append(&mut missed, u32::try_from(index).ok()?, &mut b).ok()?;
+            }
+            // Release at the end of each contiguous run: reflection jobs
+            // owned by other workers break this worker's index sequence.
+            #[cfg(target_os = "linux")]
+            {
+                if indices.peek() != Some(&(index + 1)) || index + 1 - run_start == 256 {
+                    let start = if run_start == 0 {
                         0
                     } else {
-                        self.jobs[first - 1].scheduling_rows
+                        self.jobs[run_start - 1].scheduling_rows
                     };
                     syntax.2.forget_readback(start, job.scheduling_rows);
-                    first = index + 1;
+                    first = None;
                 }
             }
         }

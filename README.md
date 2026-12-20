@@ -226,6 +226,12 @@ code through. A trap, an engine-stack overflow or any other host failure exits 3
 never a verdict. The wasm build can address at most 4 GiB of memory. An input
 that needs more ends with an internal failure (exit 3), never a verdict.
 
+The optional CLI flag `--reject-malformed-literals` supports Arena scoring
+on native and WASM. A confirmed malformed Unicode string (including a name
+component) or byte array in a format 3.2.0 record of at most 4096 bytes
+exits 1 while retaining the `input_error` report. Without the flag it exits
+3. Other input errors and internal failures still exit 3.
+
 ## Resource limits
 
 Resource budgets are part of checking and are fixed in this release. Exhausting a budget

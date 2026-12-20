@@ -34,12 +34,62 @@ impl Levels {
         roots: &[LevelId],
         b: &mut Budget,
     ) -> Result<(), ScopeError> {
+        // A four-word array covers the same short signatures as the
+        // kernel's direct parameter substitution. Bigger and composite
+        // shapes still use the ordered graph traversal below.
+        if parameters.len() <= 4
+            && roots.len() <= 4
+            && self.direct_scope(names, parameters, roots, b)?
+        {
+            return Ok(());
+        }
         run_scope(self, names, parameters, b, |scope| {
             for &root in roots {
                 scope.root(root)?;
             }
             Ok(())
         })
+    }
+
+    // No semantic equality or source ownership is inferred. The same
+    // immutable levels carry an exact has_param flag. A parameter root
+    // is discharged by canonical structured name equality only. Check
+    // declaration uniqueness even when the level list is empty and scan
+    // in the caller's order, preserving the first scope error.
+    fn direct_scope(
+        &self,
+        names: &impl LevelNames,
+        parameters: &[NameId],
+        roots: &[LevelId],
+        b: &mut Budget,
+    ) -> Result<bool, ScopeError> {
+        let n = parameters.len() as u64;
+        b.charge_work(4 + n + n * n.saturating_sub(1) / 2)?;
+        let mut seen = [0; 4];
+        for (i, &formal) in parameters.iter().enumerate() {
+            let key = names.summary(formal, b)?.canonical;
+            if seen[..i].contains(&key) {
+                return Err(ScopeError::DuplicateParameter(formal));
+            }
+            seen[i] = key;
+        }
+        for &root in roots {
+            b.charge_work(1)?;
+            let level = self.get(root, b)?;
+            if !level.has_param() {
+                continue;
+            }
+            let LevelKind::Param(name) = level.kind() else {
+                return Ok(false);
+            };
+            b.charge_work(1 + n)?;
+            b.observe(crate::resource::Event::MachineSteps, 1);
+            let key = names.summary(name, b)?.canonical;
+            if !seen[..parameters.len()].contains(&key) {
+                return Err(ScopeError::UnknownParameter(name));
+            }
+        }
+        Ok(true)
     }
 }
 

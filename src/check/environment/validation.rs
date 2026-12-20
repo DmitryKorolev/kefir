@@ -313,7 +313,18 @@ impl Ordinary<'_> {
         };
         // Original decoded roots only. This State is paired with the stream's
         // single Decoder throughout; generated/staged requests never enter here.
-        let raw_imax_rebuild = levels.has_raw_imax_rebuild();
+        // Only a declaration that can observe a decoded raw imax
+        // reconstruction keeps the ordinary route.
+        let raw_imax_rebuild = super::raw_universe::reaches(
+            self.environment,
+            before,
+            &[request.ty, request.value.unwrap_or(request.ty)],
+            decoder.syntax().0,
+            expressions,
+            levels,
+            budget,
+        )
+        .map_err(ResourceError::failure_report)?;
         let root_key = if raw_imax_rebuild {
             None
         } else {
@@ -777,7 +788,7 @@ impl State {
                     .last_mut()
                     .expect("installed declaration");
                 debug_assert_eq!(entry.name, request.name);
-                entry.checked_original_judgment = true;
+                entry.marks |= super::CHECKED_ORIGINAL_JUDGMENT;
             }
             self.retention.publish();
         } else if let Err(cleanup) = self.retention.retire(budget) {
@@ -937,9 +948,24 @@ impl State {
         } else {
             None
         };
+        let raw_universe = super::raw_universe::reaches(
+            &self.environment,
+            self.environment.len(),
+            &[request.ty, request.value.unwrap_or(request.ty)],
+            names,
+            decoder.syntax().2,
+            decoder.syntax().1,
+            budget,
+        )
+        .map_err(ResourceError::failure_report)?;
         self.environment
             .publish_validated(request, names, budget)
             .map_err(ResourceError::failure_report)?;
+        if raw_universe {
+            self.environment
+                .mark_published_raw_universe()
+                .map_err(ResourceError::failure_report)?;
+        }
         self.environment.commit_annotation(certificate);
         self.environment.commit_predicates(predicates);
         self.environment.native_natural = native_natural;

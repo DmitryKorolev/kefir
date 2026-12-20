@@ -303,10 +303,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 Val::Const { ci, li, spine, .. } => {
                     Val::constant(ci, li, self.rename_spine(spine, rn, old, new, len)?)
                 }
-                Val::Proj { x, idx, sci } => Val::Proj {
+                Val::Proj { x, idx, sci, .. } => Val::Proj {
                     x: self.rename_value(x, rn, old, new, len)?,
                     idx,
                     sci,
+                    core: NONE,
                 },
             };
             self.push(v)

@@ -171,6 +171,7 @@ pub(crate) struct Decoder {
     failure: Option<Failure>,
     // Current-record observation retained even if later parsing exhausts a budget.
     metadata_seen: bool,
+    pub(crate) malformed_literal: bool,
 }
 pub(crate) enum Item<'a> {
     #[allow(
@@ -238,6 +239,7 @@ impl Decoder {
             expression_ids: IdIndex::new(false),
             failure: None,
             metadata_seen: false,
+            malformed_literal: false,
         })
     }
     /// Number expression rows from a pre-scan hint, before any

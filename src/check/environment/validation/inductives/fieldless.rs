@@ -1219,6 +1219,12 @@ impl State {
                 budget,
             )
             .map_err(resource)?;
+        {
+            let (names, levels, exprs) = decoder.syntax();
+            self.environment
+                .mark_stage_raw_universe(names, exprs, levels, budget)
+                .map_err(resource)?;
+        }
         let token = self
             .environment
             .prepare_nullary_commit(

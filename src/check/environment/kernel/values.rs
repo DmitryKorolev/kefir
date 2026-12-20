@@ -193,7 +193,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             Val::Sort(l) => (1, l.slot(), 0, 0, 0),
             Val::Const { ci, li, spine, .. } => (2, ci, li, spine, 0),
             Val::Local { id, spine } => (3, id, spine, 0, 0),
-            Val::Proj { x, idx, sci } => (4, x, idx, sci, 0),
+            Val::Proj { x, idx, sci, .. } => (4, x, idx, sci, 0),
 
             Val::Arrow { dom, cod } => (8, dom, cod, 0, 0),
             Val::Str(e) => (10, e.slot(), 0, 0, 0),
@@ -245,25 +245,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
             self.val_index
                 .insert_hashed(k, id, hash, self.b, &mut self.reserved)?;
         }
-        // At every semantic boundary vals.len() == meta.len(): new clears both,
-        // retention moves the pair without intervening semantic use, and only
-        // the paired pushes below grow them. Both fallible rooms precede either
-        // push, so a failed reservation/allocation leaves both lengths unchanged.
-        // Arena retirement may discard capacities independently; new clears the
-        // retained lengths before either vector becomes a Kernel again.
-        debug_assert_eq!(n, self.meta.len());
-        let ready = n != 0
-            && (n < 4 || !n.is_power_of_two())
-            && self.vals.capacity() > n
-            && self.meta.capacity() > n;
-        if !ready {
-            room(self.b, &mut self.reserved, &mut self.vals, 1)?;
-            room(self.b, &mut self.reserved, &mut self.meta, 1)?;
-        }
-        self.vals.push(v);
-        self.meta.push(Meta {
-            head_or_peer: NONE,
-            core: NONE,
+        room(self.b, &mut self.reserved, &mut self.vals.rows, 1)?;
+        self.vals.rows.push(ValueRow {
+            value: v,
+            meta: Meta::EMPTY,
         });
         Ok(id)
     }

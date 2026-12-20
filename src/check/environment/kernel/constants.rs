@@ -27,7 +27,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(None);
         };
         if sig.kind != StoredKind::Ordinary(Kind::Definition)
-            || !self.env.entries[slot as usize].checked_original_judgment
+            || !self.env.entries[slot as usize].checked_original_judgment()
             || sig.parameters.len() != self.params.len()
         {
             return Ok(None);
@@ -130,7 +130,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         Ok(Some(
             request.kind == Kind::Definition
-                || self.env.entries[slot as usize].checked_original_judgment,
+                || self.env.entries[slot as usize].checked_original_judgment(),
         ))
     }
 

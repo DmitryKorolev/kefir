@@ -22,18 +22,18 @@ impl NodeIndex {
     // every hit checks the complete key against its original graph node.
     #[inline]
     pub(super) fn hash_three(a: u32, b: u32, c: u32) -> u32 {
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse4.2"),
+            all(target_arch = "aarch64", target_feature = "crc")
+        ))]
         {
-            use std::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
-            // SAFETY: this build requires SSE4.2.
-            unsafe {
-                _mm_crc32_u32(
-                    _mm_crc32_u64(0, u64::from(a) | (u64::from(b) << 32)) as u32,
-                    c,
-                )
-            }
+            use super::table::crc;
+            crc::u32(crc::u64(0, u64::from(a) | (u64::from(b) << 32)), c)
         }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse4.2"),
+            all(target_arch = "aarch64", target_feature = "crc")
+        )))]
         {
             Lossy::<(u32, u32, u32), u32>::key_hash(&(a, b, c)) as u32
         }
@@ -41,18 +41,20 @@ impl NodeIndex {
 
     #[inline]
     pub(super) fn hash_neutral(key: ValueKey) -> u32 {
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse4.2"),
+            all(target_arch = "aarch64", target_feature = "crc")
+        ))]
         {
-            use std::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
-            // SAFETY: this build requires SSE4.2.
-            unsafe {
-                let first = u64::from(key.0) | (u64::from(key.1) << 32);
-                let second = u64::from(key.2) | (u64::from(key.3) << 32);
-                let hash = _mm_crc32_u64(_mm_crc32_u64(0, first), second);
-                _mm_crc32_u32(hash as u32, key.4)
-            }
+            use super::table::crc;
+            let first = u64::from(key.0) | (u64::from(key.1) << 32);
+            let second = u64::from(key.2) | (u64::from(key.3) << 32);
+            crc::u32(crc::u64(crc::u64(0, first), second), key.4)
         }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse4.2"),
+            all(target_arch = "aarch64", target_feature = "crc")
+        )))]
         {
             Lossy::<ValueKey, u32>::key_hash(&key) as u32
         }

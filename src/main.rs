@@ -12,6 +12,7 @@ fn exit_code(outcome: Outcome) -> i32 {
 #[derive(Default)]
 struct Arguments {
     declarations: bool,
+    reject_malformed_literals: bool,
     policy: AxiomPolicy,
     proof_threads: Option<usize>,
     file: Option<std::ffi::OsString>,
@@ -21,6 +22,7 @@ fn arguments_from(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<Arguments, InputError> {
     let mut declarations = false;
+    let mut reject_malformed_literals = false;
     let mut policy = None;
     let mut proof_threads = None;
     let mut file = None;
@@ -41,7 +43,9 @@ fn arguments_from(
             }
             continue;
         }
-        if cfg!(feature = "introspection") && arg == "--declarations" && !declarations {
+        if arg == "--reject-malformed-literals" && !reject_malformed_literals {
+            reject_malformed_literals = true;
+        } else if cfg!(feature = "introspection") && arg == "--declarations" && !declarations {
             declarations = true;
         } else if let Some(value) = arg
             .to_str()
@@ -68,6 +72,7 @@ fn arguments_from(
         return Err(InputError::Arguments);
     }
     Ok(Arguments {
+        reject_malformed_literals,
         declarations,
         policy: policy.unwrap_or_default(),
         proof_threads,
@@ -127,6 +132,9 @@ fn run_main() -> i32 {
     };
     // `Run::check` checks on its own thread, so the writer must be `Send`;
     // the unlocked handle is.
+    let reject_literals = arguments
+        .as_ref()
+        .is_ok_and(|a| a.reject_malformed_literals);
     let mut output = std::io::stdout();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let arguments = match arguments {
@@ -157,5 +165,8 @@ fn run_main() -> i32 {
             .unwrap_or(Outcome::InternalError)
     });
     // Reports have been flushed. Do not run session destructors after publication.
+    if reject_literals && outcome == Outcome::InputError && run.malformed_literal() {
+        std::process::exit(1);
+    }
     std::process::exit(exit_code(outcome));
 }

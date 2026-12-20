@@ -33,6 +33,7 @@ mod native_natural;
 pub(crate) mod natural;
 mod predicates;
 mod quotient;
+mod raw_universe;
 mod string;
 mod unsafe_candidate;
 use crate::decode::primitive_decode::quotients::Role as QuotientRole;
@@ -155,9 +156,11 @@ enum StoredHint {
 }
 #[derive(Clone, Copy)]
 struct Template {
-    // A definition certifies its checked open application body. A theorem
-    // certifies completed original proposition formation. Readers match kind.
-    checked_original_judgment: bool,
+    // CHECKED_ORIGINAL_JUDGMENT: a definition certifies its checked open
+    // application body; a theorem certifies completed original proposition
+    // formation. Readers match kind. RAW_UNIVERSE: the mark of
+    // `raw_universe`, set at publication.
+    marks: u8,
     name: NameId,
     // Interpreted only with kind: original slot, or inert quotient payload.
     type_slot: u32,
@@ -170,6 +173,16 @@ struct Template {
 }
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Template>() == 48);
+const CHECKED_ORIGINAL_JUDGMENT: u8 = 1;
+const RAW_UNIVERSE: u8 = 2;
+impl Template {
+    fn checked_original_judgment(&self) -> bool {
+        self.marks & CHECKED_ORIGINAL_JUDGMENT != 0
+    }
+    fn raw_universe(&self) -> bool {
+        self.marks & RAW_UNIVERSE != 0
+    }
+}
 
 /// Every usable entry must have completed all semantic obligations before
 /// publication. `publish_validated` is private to this module and its validator child;
@@ -416,7 +429,7 @@ impl<'source> Environment<'source> {
             _ => return Err(ResourceError::Invariant),
         };
         let entry = Template {
-            checked_original_judgment: false,
+            marks: 0,
             name: request.name,
             type_slot,
             value: request.value,

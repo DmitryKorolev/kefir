@@ -381,8 +381,22 @@ impl<'e, 'w> Kernel<'e, 'w> {
         node: Expression<'w>,
         key: (u32, u32, u32),
     ) -> R<u32> {
-        let key_admitted = self.steps >= ALPHA_MIN_STEPS
+        let enough_work = self.steps >= ALPHA_MIN_STEPS
             && (self.formation.is_none() || self.steps >= FORMATION_CONTEXT_KEY_MIN_STEPS);
+        // A 4096-bit presence filter defers the large-context key until a
+        // source recurs within this attempt. It decides only whether to build
+        // a key: a collision builds one early, and every reuse still compares
+        // the complete scoped key. Alpha keys are not deferred: a source
+        // checked in exactly two renamed contexts would lose its only reuse.
+        let key_admitted = enough_work && node.depth() != 0 && node.loose_range() != 0 && {
+            let bit = (e.slot().wrapping_mul(0x9e37_79b1) >> 20) as usize;
+            let mask = 1u64 << (bit % 64);
+            let row = &mut self.context_sources[bit / 64];
+            let seen = *row & mask != 0;
+            *row |= mask;
+            // Tests that watch one source's large-key query treat it as recurring.
+            seen
+        };
         let large_key =
             if key_admitted && node.depth() != 0 && (9..=256).contains(&node.loose_range()) {
                 self.large_type_key(e, env, li, check)?
@@ -394,7 +408,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         {
             return Ok(t);
         }
-        let alpha = if check && key_admitted && node.depth() != 0 {
+        let alpha = if check && enough_work && node.depth() != 0 {
             self.alpha_key(e, env, li, node.loose_range())?
         } else {
             None
@@ -580,6 +594,15 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             let bound = match body_node.plain_binding_mask() {
                 Some(0) => 0,
+                // The codomain never reads the new binding, so no argument
+                // value is built. Value 0 holds the place of the outer
+                // bindings' offsets; it exists because the Pi closure being
+                // applied is a value. Invariant: everything built from
+                // `bound` evaluates a subterm of `pi.body`, whose reads are a
+                // subset of this mask, so no evaluation reads the
+                // placeholder. Whole-environment walkers (comparison, keys)
+                // see an ordinary value: they can miss a share, never make one.
+                Some(mask) if mask & 1 == 0 => self.env_push(pi.env, 0, NONE)?,
                 _ => {
                     let av = match checked_value {
                         Some(value) => value,
@@ -983,6 +1006,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 x: xv,
                 idx: skipped,
                 sci,
+                core: NONE,
             })?;
             c = Clo {
                 dom,
@@ -1060,12 +1084,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 }
                 // The constructor telescope takes the preceding field itself.
                 // Its type may never demand the field's normal form.
-                let f = if self.meta[xv as usize].head() != NONE
+                let f = if self.vals.rows[xv as usize].meta.head() != NONE
                     || matches!(self.vals[xv as usize], Val::Local { .. })
                 {
                     self.proj(xv, j, sci)?
                 } else {
-                    self.push(Val::Proj { x: xv, idx: j, sci })?
+                    self.push(Val::Proj {
+                        x: xv,
+                        idx: j,
+                        sci,
+                        core: NONE,
+                    })?
                 };
                 t = self.instantiate(pw, f)?;
             }
@@ -1316,7 +1345,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     None => return Ok(None),
                 }
             }
-            Val::Proj { x, idx, sci } => {
+            Val::Proj { x, idx, sci, .. } => {
                 let Some(xt) = self.infer_value(x)? else {
                     return Ok(None);
                 };

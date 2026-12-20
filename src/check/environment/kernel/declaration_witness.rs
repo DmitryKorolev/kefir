@@ -386,7 +386,7 @@ impl Kernel<'_, '_> {
                     ci: succ,
                     li: 0,
                     spine: 0,
-                    delta: NONE,
+                    reduction: NONE,
                 })?;
                 return self.apply(f, local);
             }
@@ -428,7 +428,7 @@ impl Kernel<'_, '_> {
             ci,
             li: 0,
             spine: 0,
-            delta: NONE,
+            reduction: NONE,
         })
     }
 

@@ -10,8 +10,7 @@ struct Owned {
     // fails. Restored positive caches may bypass the lookup that first set it.
     wants_quot: bool,
     const_by_canon: Map<u32, u32>,
-    vals: Vec<Val>,
-    meta: Vec<Meta>,
+    vals: Values,
     type_cache: TypePages,
     cells: Spines,
     envs: Vec<EnvNode>,
@@ -24,7 +23,6 @@ struct Owned {
     memo: Exact,
     clo_index: Lossy<Candidate<[u32; 2]>, u32>,
     env_index: NodeIndex,
-    env_lossy: Lossy<EnvKey, u32>,
     infer_cache: Map<(u32, u32, u32), Inferred>,
     const_type: Map<(u32, u32), u32>,
     const_body: Map<(u32, u32), u32>,
@@ -65,7 +63,6 @@ impl Owned {
             wants_quot: k.wants_quot,
             const_by_canon: std::mem::take(&mut k.const_by_canon),
             vals: std::mem::take(&mut k.vals),
-            meta: std::mem::take(&mut k.meta),
             type_cache: std::mem::take(&mut k.type_cache),
             cells: std::mem::take(&mut k.cells),
             envs: std::mem::take(&mut k.envs),
@@ -78,7 +75,6 @@ impl Owned {
             memo: std::mem::take(&mut k.memo),
             clo_index: std::mem::take(&mut k.clo_index),
             env_index: std::mem::take(&mut k.env_index),
-            env_lossy: std::mem::take(&mut k.env_lossy),
             infer_cache: std::mem::take(&mut k.infer_cache),
             const_type: std::mem::take(&mut k.const_type),
             const_body: std::mem::take(&mut k.const_body),
@@ -119,7 +115,6 @@ impl Owned {
         k.wants_quot |= self.wants_quot;
         k.const_by_canon = self.const_by_canon;
         k.vals = self.vals;
-        k.meta = self.meta;
         k.type_cache = self.type_cache;
         k.cells = self.cells;
         k.envs = self.envs;
@@ -134,7 +129,6 @@ impl Owned {
         k.memo = self.memo;
         k.clo_index = self.clo_index;
         k.env_index = self.env_index;
-        k.env_lossy = self.env_lossy;
         k.infer_cache = self.infer_cache;
         k.const_type = self.const_type;
         k.const_body = self.const_body;
@@ -506,6 +500,11 @@ impl GraphRetention {
         let replacement = replacement.max(leaf_bytes);
         let footprint = k
             .reserved
+            .saturating_add(if EXTRA_CORE == 0 && !k.vals.rows.is_empty() {
+                4 * logical(k.vals.len()) as u64
+            } else {
+                0
+            })
             .saturating_add(inference_padding(k.infer_cache.len()))
             .saturating_add(replacement)
             .saturating_add(level_bytes as u64)
@@ -525,7 +524,6 @@ impl GraphRetention {
                 index_charge(&k.val_index),
                 index_charge(&k.cell_index),
                 index_charge(&k.clo_index),
-                index_charge(&k.env_lossy),
             ];
             let single = sizes
                 .iter()
@@ -543,13 +541,11 @@ impl GraphRetention {
                 Some(0) => discard!(val_index),
                 Some(1) => discard!(cell_index),
                 Some(2) => discard!(clo_index),
-                Some(3) => discard!(env_lossy),
                 Some(_) => return Err(ResourceError::Invariant.into()),
                 None if sizes.iter().map(|&size| size as u64).sum::<u64>() >= need => {
                     discard!(val_index);
                     discard!(cell_index);
                     discard!(clo_index);
-                    discard!(env_lossy);
                 }
                 None => {
                     return Ok(());
@@ -609,5 +605,5 @@ impl GraphRetention {
 
 // Charged sizes (64-bit layout) of this module's stored types.
 crate::resource::charged::charged! {
-    Snapshot => 1984,
+    Snapshot => 1776,
 }

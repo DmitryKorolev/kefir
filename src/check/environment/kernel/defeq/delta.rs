@@ -7,38 +7,54 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// step at a time, trying cheap decisions after each step.
     pub(in super::super) fn lazy_delta(
         &mut self,
+        a: u32,
+        c: u32,
+        arguments: bool,
+        types: bool,
+    ) -> R<Lazy> {
+        self.lazy_delta_from(a, c, arguments, types, None)
+    }
+    pub(super) fn lazy_delta_from(
+        &mut self,
         mut a: u32,
         mut c: u32,
         arguments: bool,
         types: bool,
+        mut heads: Option<(CoreHead, CoreHead)>,
     ) -> R<Lazy> {
         loop {
-            if !types {
-                if let Some(equal) = self.compare_before_natural_reduction(a, c)? {
-                    return Ok(Lazy::Decided(equal));
-                }
-                let mut reduced = false;
-                if let Some(n) = self.nat_reduce_in(a, true)? {
-                    a = self.whnf_core(n)?;
-                    reduced = true;
-                }
-                if let Some(n) = self.nat_reduce_in(c, true)? {
-                    c = self.whnf_core(n)?;
-                    reduced = true;
-                }
-                // A literal reduction can settle the comparison by itself.
-                if reduced {
-                    if a == c {
-                        return Ok(Lazy::Decided(true));
+            // The first iteration may reuse defeq_slow's head classification:
+            // both heads are in core form and rule out recursor, quotient and
+            // natural-number reductions, so none of the steps below applies.
+            let priorities = if let Some((left, right)) = heads.take() {
+                (left.priority, right.priority)
+            } else {
+                if !types {
+                    if let Some(equal) = self.compare_before_natural_reduction(a, c)? {
+                        return Ok(Lazy::Decided(equal));
                     }
-                    if let Some(r) = self.quick(a, c)? {
-                        return Ok(Lazy::Decided(r));
+                    let mut reduced = false;
+                    if let Some(n) = self.nat_reduce_in(a, true)? {
+                        a = self.whnf_core(n)?;
+                        reduced = true;
+                    }
+                    if let Some(n) = self.nat_reduce_in(c, true)? {
+                        c = self.whnf_core(n)?;
+                        reduced = true;
+                    }
+                    // A literal reduction can settle the comparison by itself.
+                    if reduced {
+                        if a == c {
+                            return Ok(Lazy::Decided(true));
+                        }
+                        if let Some(r) = self.quick(a, c)? {
+                            return Ok(Lazy::Decided(r));
+                        }
                     }
                 }
-            }
-            let pa = self.delta_of(a)?;
-            let pc = self.delta_of(c)?;
-            match (pa, pc) {
+                (self.delta_of(a)?, self.delta_of(c)?)
+            };
+            match priorities {
                 (None, None) => return Ok(Lazy::Stuck(a, c)),
                 (Some(_), None) => {
                     if let Some(exposed) = self.expose_stuck_projection(c)? {
@@ -198,7 +214,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if self.cells.get(arg).len != 1
             || self.cells.get(arg).tag != 0
             || self.cells.get(args).len < 2
-            || matches!(self.vals[first as usize], Val::Const{delta,..} if delta!=NONE)
+            || matches!(self.vals[first as usize], Val::Const { reduction: delta, .. } if delta!=NONE)
         {
             return Ok(false);
         }
@@ -339,7 +355,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// Alternative exposure and abbreviation argument comparison re-enter
     /// defeq/lazy_delta, so their one-sided projection pairs use this route too.
     pub(in super::super) fn expose_stuck_projection(&mut self, v: u32) -> R<Option<u32>> {
-        let Val::Proj { x, idx, sci } = self.vals[v as usize] else {
+        let Val::Proj { x, idx, sci, .. } = self.vals[v as usize] else {
             return Ok(None);
         };
         self.step()?;
@@ -469,11 +485,14 @@ impl<'e, 'w> Kernel<'e, 'w> {
             ci,
             li,
             spine,
-            delta: cached,
+            reduction: cached,
         } = self.vals[v as usize]
         else {
             return no();
         };
+        if self.vals.rows[v as usize].meta.moved() {
+            return Err(ResourceError::Invariant.into());
+        }
         if cached != NONE {
             // Meter a chain of cached reductions; flushes use existing blocks.
             self.step()?;
@@ -490,7 +509,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
             self.whnf_core(n)?
         };
         // Reduction may grow the graph. Reacquire this exact row by ID.
-        let Val::Const { delta, .. } = &mut self.vals[v as usize] else {
+        if self.vals.rows[v as usize].meta.moved() {
+            return Err(ResourceError::Invariant.into());
+        }
+        let Val::Const {
+            reduction: delta, ..
+        } = &mut self.vals[v as usize]
+        else {
             return Err(ResourceError::Invariant.into());
         };
         *delta = reduced;

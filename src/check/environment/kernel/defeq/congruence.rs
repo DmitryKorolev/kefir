@@ -278,11 +278,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 x: xa,
                 idx: ia,
                 sci: sa,
+                ..
             },
             Val::Proj {
                 x: xc,
                 idx: ic,
                 sci: sc,
+                ..
             },
         ) = (self.vals[a as usize], self.vals[c as usize])
         else {

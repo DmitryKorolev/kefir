@@ -77,6 +77,12 @@ pub(crate) enum LevelKind {
 const HAS_PARAM: u32 = 1;
 const POSITIVE: u32 = 2;
 const ZERO: u32 = 4;
+/// Raw universe reconstruction: this level is, or contains, a decoded
+/// parameter-bearing `imax` whose right argument is provably positive or a raw
+/// `max`. Set only on such decoded rows by `observe_input_imax`; every level
+/// appended with such a child inherits it. Generated levels may inherit it
+/// too; that only widens the set of declarations kept off the value kernel.
+const RAW_IMAX: u32 = 8;
 
 /// The total identically-zero decision, named in the type
 /// : `Zero` means zero under every assignment, `NonZero` means not
@@ -126,6 +132,12 @@ impl Level {
 
     pub(crate) fn has_param(self) -> bool {
         self.flags & HAS_PARAM != 0
+    }
+
+    /// See `RAW_IMAX`. A clear bit is meaningful only for levels whose
+    /// children were all appended before this one (the store's invariant).
+    pub(crate) fn has_raw_imax(self) -> bool {
+        self.flags & RAW_IMAX != 0
     }
 
     /// The one-sided positivity probe: `Proven` means positive under
@@ -256,9 +268,14 @@ impl Levels {
         let LevelKind::IMax(_, right) = row.kind() else {
             return Err(ResourceError::Invariant);
         };
-        if row.has_param() && !self.raw_imax_rebuild {
-            self.raw_imax_rebuild = row.positive() == LevelPositive::Proven
-                || matches!(self.raw_get(right)?.kind(), LevelKind::Max(_, _));
+        if row.has_param()
+            && (row.positive() == LevelPositive::Proven
+                || matches!(self.raw_get(right)?.kind(), LevelKind::Max(_, _)))
+        {
+            self.raw_imax_rebuild = true;
+            // The row was appended just now and has no parent yet, so every
+            // later level built on it inherits the bit at construction.
+            self.nodes[id.0 as usize].flags |= RAW_IMAX;
         }
         Ok(())
     }
@@ -421,7 +438,11 @@ impl Levels {
             }
             LevelKind::Succ(a) => {
                 let a = self.get(a, budget)?;
-                (mix(1, a.hash, 0), a.depth, (a.flags & HAS_PARAM) | POSITIVE)
+                (
+                    mix(1, a.hash, 0),
+                    a.depth,
+                    (a.flags & (HAS_PARAM | RAW_IMAX)) | POSITIVE,
+                )
             }
             LevelKind::Max(a, b) | LevelKind::IMax(a, b) => {
                 let (a, b) = (self.get(a, budget)?, self.get(b, budget)?);
@@ -442,7 +463,7 @@ impl Levels {
                 (
                     mix(if is_max { 2 } else { 3 }, a.hash, b.hash),
                     a.depth.max(b.depth),
-                    ((a.flags | b.flags) & HAS_PARAM)
+                    ((a.flags | b.flags) & (HAS_PARAM | RAW_IMAX))
                         | if positive { POSITIVE } else { 0 }
                         | if zero { ZERO } else { 0 },
                 )

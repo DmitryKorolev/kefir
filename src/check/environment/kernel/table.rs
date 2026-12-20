@@ -2,8 +2,64 @@
 
 use super::*;
 
+/// Native CRC32C, on builds whose target guarantees the instruction:
+/// SSE4.2 on x86-64, the CRC extension on AArch64. Hashes only choose
+/// probes; every hit still compares the complete key.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse4.2"),
+    all(target_arch = "aarch64", target_feature = "crc")
+))]
+pub(super) mod crc {
+    #[inline(always)]
+    #[allow(unused_unsafe)]
+    pub(in super::super) fn u64(hash: u32, word: u64) -> u32 {
+        // SAFETY: the enclosing cfg requires the instruction on this target.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_crc32_u64(u64::from(hash), word) as u32
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            std::arch::aarch64::__crc32cd(hash, word)
+        }
+    }
+    #[inline(always)]
+    #[allow(unused_unsafe)]
+    pub(in super::super) fn u32(hash: u32, word: u32) -> u32 {
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_crc32_u32(hash, word)
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            std::arch::aarch64::__crc32cw(hash, word)
+        }
+    }
+}
+
 #[inline]
 fn hash_words<const N: usize>(words: [u32; N]) -> u64 {
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse4.2"),
+        all(target_arch = "aarch64", target_feature = "crc")
+    ))]
+    {
+        // One instruction per pair of words, as arena-minute 9a2324c9f.
+        let (pairs, last) = words.as_chunks::<2>();
+        let mut hash = 0x243f_6a88u32;
+        for &[lo, hi] in pairs {
+            hash = crc::u64(hash, u64::from(lo) | (u64::from(hi) << 32));
+        }
+        if let &[word] = last {
+            hash = crc::u32(hash, word);
+        }
+        u64::from(hash)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse4.2"),
+        all(target_arch = "aarch64", target_feature = "crc")
+    )))]
     {
         words.into_iter().fold(0x243f_6a88u64, |h, x| {
             (h ^ u64::from(x))
@@ -117,14 +173,6 @@ impl Stamp<SequenceKey> for NonZeroU32 {
         SequenceKey(self.get() & !(Self::MAX_EPOCH << SEQUENCE_BITS))
     }
 }
-impl LossyKey for EnvKey {
-    type Stamp = (NonZeroU32, Self);
-
-    #[inline]
-    fn mix(&self) -> u64 {
-        hash_words([self.parent, self.val, NONE])
-    }
-}
 impl LossyKey for SequenceKey {
     type Stamp = NonZeroU32;
 
@@ -169,7 +217,6 @@ impl<K: LossyKey, V: Copy> Default for Lossy<K, V> {
     fn default() -> Self {
         Self {
             slots: Vec::new(),
-            spare: Vec::new(),
             size: 0,
             used: 0,
             lookups: 0,
@@ -243,7 +290,6 @@ where
             // Before reusing epoch one, clear every physically held bucket.
             // This is also the old generation-wrap rule; zero is never live.
             self.slots.iter_mut().for_each(|s| *s = None);
-            self.spare.iter_mut().for_each(|s| *s = None);
             self.generation = NonZeroU32::MIN;
         }
     }
@@ -337,7 +383,7 @@ where
     }
     /// Physical capacity held for reuse.
     pub(super) fn held(&self) -> usize {
-        (self.slots.capacity() + self.spare.capacity()) * Self::SLOT
+        self.slots.capacity() * Self::SLOT
     }
 }
 
@@ -539,6 +585,20 @@ impl Exact {
         [x ^ (x >> 16), instance, first, second]
     }
 
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse4.2"),
+        all(target_arch = "aarch64", target_feature = "crc")
+    ))]
+    #[inline]
+    fn salt(instance: u32, first: u32, second: u32) -> u32 {
+        // The instance seeds the CRC; both binding words form one operand.
+        // The expression permutation below still keeps the complete key.
+        crc::u64(instance, u64::from(first) | (u64::from(second) << 32))
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse4.2"),
+        all(target_arch = "aarch64", target_feature = "crc")
+    )))]
     #[inline]
     fn salt(instance: u32, first: u32, second: u32) -> u32 {
         let bindings = (u64::from(second) << 32) | u64::from(first);

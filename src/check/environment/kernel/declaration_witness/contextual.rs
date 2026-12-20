@@ -100,7 +100,7 @@ impl Kernel<'_, '_> {
             ci,
             li: 0,
             spine: 0,
-            delta: NONE,
+            reduction: NONE,
         } = self.vals[ty as usize]
         {
             self.nat_ctors()?.is_some_and(|(nat, _, _)| nat == ci)

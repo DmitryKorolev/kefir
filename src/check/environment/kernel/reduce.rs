@@ -80,7 +80,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         // Already reduced by another route: folding costs nothing more.
         if !matches!(self.vals[w as usize], Val::Delayed { .. })
-            && self.meta[w as usize].head() != NONE
+            && self.vals.rows[w as usize].meta.head() != NONE
         {
             return Ok(true);
         }
@@ -422,7 +422,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             Val::Ind(v) => v,
             _ => rhs,
         };
-        let whnf = self.meta[rhs as usize].head();
+        let whnf = self.vals.rows[rhs as usize].meta.head();
         let value = if whnf == NONE { rhs } else { whnf };
         matches!(self.vals[value as usize], Val::Nat(id)
             if matches!(nat_literal(&self.nats, id), NatLit::Small(1)))
@@ -507,7 +507,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             };
             let bci = self.const_info(name)?;
             return Ok(Some(self.push(Val::Const {
-                delta: NONE,
+                reduction: NONE,
                 ci: bci,
                 li: 0,
                 spine: 0,
@@ -661,8 +661,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 // a miss requests no new normalization and proves nothing.
                 if !renovation {
                     for cached in [
-                        self.meta[original as usize].head(),
-                        self.meta[original as usize].core,
+                        self.vals.rows[original as usize].meta.head(),
+                        self.core_result(original),
                     ] {
                         if cached != NONE {
                             ctor = self.ctor_app(cached, rec.family)?;
@@ -689,8 +689,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
             // requests no normalization and proves nothing.
             if !renovation {
                 for cached in [
-                    self.meta[original as usize].head(),
-                    self.meta[original as usize].core,
+                    self.vals.rows[original as usize].meta.head(),
+                    self.core_result(original),
                 ] {
                     if ctor.is_none() && cached != NONE {
                         ctor = self.ctor_app(cached, rec.family)?;
@@ -727,7 +727,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         ci: zero,
                         li: 0,
                         spine: 0,
-                        delta: NONE,
+                        reduction: NONE,
                     })?,
                     _ => {
                         let pred = self.predecessor_value(n)?;
@@ -736,7 +736,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                             ci: succ,
                             li: 0,
                             spine,
-                            delta: NONE,
+                            reduction: NONE,
                         })?
                     }
                 };
@@ -854,7 +854,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 ci: cci,
                 li: cli,
                 spine: 0,
-                delta: NONE,
+                reduction: NONE,
             })?;
             let mut cspine = 0;
             for &p in &args[..info.nparams as usize] {
@@ -868,7 +868,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 ci: cci,
                 li: cli,
                 spine: cspine,
-                delta: NONE,
+                reduction: NONE,
             })?;
         }
         let Some(cty) = self.infer_value(c)? else {
@@ -969,6 +969,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     x: major,
                     idx: i,
                     sci: fci,
+                    core: NONE,
                 })?;
                 self.cache_type(field, field_type)?;
                 cspine = self.cell(cspine, field, 0)?;

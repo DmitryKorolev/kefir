@@ -94,11 +94,15 @@ impl State {
                         .checked_add(publication.constructors.len())
                         .and_then(|n| n.checked_add(publication.recursors.len()))
                         .ok_or_else(|| resource(ResourceError::Counter))?;
+                    let before = publication.before;
                     let plan = std::mem::take(&mut publication);
                     let prepared = plan.prepare(request, &mut self.environment, decoder, budget);
                     plan.retire(budget).map_err(resource)?;
                     let prepared = prepared.map_err(resource)?;
                     prepared.commit();
+                    self.environment
+                        .mark_all_raw_universe(before, decoder.syntax().1)
+                        .map_err(resource)?;
                     self.checked = ordinal;
                     budget.checked_declarations(ordinal);
                     budget.observe(Event::DeclarationsInstalled, count as u64);

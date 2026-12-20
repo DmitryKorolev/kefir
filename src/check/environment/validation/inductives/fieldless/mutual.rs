@@ -713,6 +713,12 @@ impl State {
                 });
                 offset += count;
             }
+            {
+                let (names, levels, exprs) = decoder.syntax();
+                self.environment
+                    .mark_stage_raw_universe(names, exprs, levels, budget)
+                    .map_err(resource)?;
+            }
             self.environment
                 .prepare_inductive_commit(phase, &metadata, decoder.syntax().0, budget)
                 .map_err(resource)?

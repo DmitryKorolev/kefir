@@ -83,3 +83,57 @@ impl<const FOLD: bool> Hasher for WordHasher<FOLD> {
         x ^ (x >> 33)
     }
 }
+
+/// Shorter mixing for the evaluator's exact maps, whose placement is
+/// unobservable (see the module comment): each integer handle is added after
+/// a small rotation and multiplied, and `finish` only rotates the mixed bits
+/// into the bucket index and the control tag.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GraphHasher(u64);
+
+impl GraphHasher {
+    fn absorb(&mut self, word: u64) {
+        self.0 = self
+            .0
+            .rotate_left(5)
+            .wrapping_add(word)
+            .wrapping_mul(MULTIPLY);
+    }
+}
+
+impl Hasher for GraphHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.absorb(u64::from_le_bytes(*chunk));
+        }
+        let mut last = [0u8; 8];
+        last[..tail.len()].copy_from_slice(tail);
+        last[7] ^= tail.len() as u8;
+        self.absorb(u64::from_le_bytes(last));
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.absorb(u64::from(value));
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.absorb(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.absorb(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.absorb(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.absorb(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(23)
+    }
+}

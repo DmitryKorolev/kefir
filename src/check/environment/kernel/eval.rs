@@ -643,7 +643,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
             ExprKind::Projection(s, idx, x) => {
                 let sci = self.const_info(s)?;
                 let x = self.thunk(x, env, li)?;
-                self.push(Val::Proj { x, idx, sci })
+                self.push(Val::Proj {
+                    x,
+                    idx,
+                    sci,
+                    core: NONE,
+                })
             }
             ExprKind::Natural(bytes) => {
                 let lit = parse_nat(bytes, self.b, &mut self.reserved)?;
@@ -881,7 +886,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 }
                 // Project without unfolding the field: a certified head such
                 // as `Nat.sub` must meet its arguments before any delta.
-                Val::Proj { x, idx, sci } => {
+                Val::Proj { x, idx, sci, .. } => {
                     let w = self.proj(x, idx, sci)?;
                     let w = self.force(w)?;
                     // The field may itself be another delayed projection.
@@ -931,7 +936,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 Val::Const { ci, li, spine, .. } => {
                     return self.extend_neutral(NeutralHead::Constant(ci, li), spine, a, 0);
                 }
-                Val::Proj { x, idx, sci } => {
+                Val::Proj { x, idx, sci, .. } => {
                     // As in apply_many, a reduced field may be another
                     // projection. Iterate rather than consuming Rust stack.
                     let w = self.proj(x, idx, sci)?;
@@ -1021,11 +1026,60 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
     }
 
+    // The common completion is the owner itself. A changed core can
+    // only result from a projection, a recursor or quotient reduction.
+    // The latter two cannot unfold a definition. Reuse the fourth word
+    // and use a separate state to distinguish its interpretation.
+    #[inline(always)]
+    pub(super) fn core_result(&self, v: u32) -> u32 {
+        let m = self.vals.rows[v as usize].meta;
+        if let Some(&result) = m.wide.first() {
+            return result;
+        }
+        if m.moved() {
+            match self.vals[v as usize] {
+                Val::Proj { core, .. }
+                | Val::Const {
+                    reduction: core, ..
+                } => core,
+                _ => unreachable!(),
+            }
+        } else if m.head_or_peer & Meta::SELF_CORE == 0 {
+            v
+        } else {
+            NONE
+        }
+    }
+
+    #[inline]
+    pub(super) fn publish_core(&mut self, v: u32, r: u32) -> R<()> {
+        let ValueRow { value, meta: m } = &mut self.vals.rows[v as usize];
+        if let Some(old) = m.wide.first_mut() {
+            *old = r;
+        } else if v == r {
+            m.head_or_peer &= !Meta::SELF_CORE;
+        } else {
+            let slot = match value {
+                Val::Proj { core, .. }
+                | Val::Const {
+                    reduction: core, ..
+                } => core,
+                _ => return Err(ResourceError::Invariant.into()),
+            };
+            if *slot != NONE && !m.moved() {
+                return Err(ResourceError::Invariant.into());
+            }
+            *slot = r;
+            m.head_or_peer &= !Meta::OTHER_CORE;
+        }
+        Ok(())
+    }
+
     // ---------- weak head normalisation ----------
 
     pub(super) fn whnf_core(&mut self, v: u32) -> R<u32> {
         let v = self.force(v)?;
-        let cached = self.meta[v as usize].core;
+        let cached = self.core_result(v);
 
         if cached != NONE {
             return Ok(cached);
@@ -1044,7 +1098,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         None
                     }
                 }
-                Val::Proj { x, idx, sci } => {
+                Val::Proj { x, idx, sci, .. } => {
                     let xs = self.whnf_core(x)?;
                     self.ctor_field(xs, idx, sci)?
                 }
@@ -1056,7 +1110,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             cur = self.force(next)?;
             // Continue a chain at a completed core head. Only the
             // original caller publishes a new result after success.
-            let cached = self.meta[cur as usize].core;
+            let cached = self.core_result(cur);
 
             if cached != NONE {
                 break Ok(cached);
@@ -1064,12 +1118,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
         })();
         self.leave();
         let r = r?;
-        self.meta[v as usize].core = r;
+        self.publish_core(v, r)?;
         Ok(r)
     }
     pub(super) fn whnf(&mut self, v: u32) -> R<u32> {
         let v = self.force(v)?;
-        let cached = self.meta[v as usize].head();
+        let cached = self.vals.rows[v as usize].meta.head();
 
         if cached != NONE {
             return Ok(cached);
@@ -1093,7 +1147,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                             links += 1;
                             self.unfold_value(cur)?
                         }
-                        Val::Proj { x, idx, sci } => {
+                        Val::Proj { x, idx, sci, .. } => {
                             let next = self.proj(x, idx, sci)?;
                             first = self.whnf_core(next)?;
                             links = 0;
@@ -1102,7 +1156,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         _ => break cur,
                     }
                 };
-                let cached = self.meta[cur as usize].head();
+                let cached = self.vals.rows[cur as usize].meta.head();
 
                 if cached != NONE {
                     break cached;
@@ -1112,11 +1166,15 @@ impl<'e, 'w> Kernel<'e, 'w> {
             // Replay only the final uninterrupted run after success. Numeric
             // and projection reductions take other edges and reset the run.
             for _ in 1..links {
-                let Val::Const { delta, .. } = self.vals[first as usize] else {
+                debug_assert!(!self.vals.rows[first as usize].meta.moved());
+                let Val::Const {
+                    reduction: delta, ..
+                } = self.vals[first as usize]
+                else {
                     return Err(ResourceError::Invariant.into());
                 };
                 first = delta;
-                self.meta[first as usize].publish_head(result);
+                self.vals.rows[first as usize].meta.publish_head(result);
             }
             Ok(result)
         })();
@@ -1124,7 +1182,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         super::probe::whnf_leave();
         self.leave();
         let r = r?;
-        self.meta[v as usize].publish_head(r);
+        self.vals.rows[v as usize].meta.publish_head(r);
         Ok(r)
     }
     /// Applying a projection of a bound variable substitutes exactly one
@@ -1175,7 +1233,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
         debug_assert_ne!(x, NONE);
         self.application_span(u64::from(arity) + u64::from(len == arity))?;
         let sci = self.const_info(name)?;
-        let field = self.push(Val::Proj { x, idx, sci })?;
+        let field = self.push(Val::Proj {
+            x,
+            idx,
+            sci,
+            core: NONE,
+        })?;
         if len == arity {
             return Ok(Some(field));
         }

@@ -171,7 +171,7 @@ impl Kernel<'_, '_> {
                         ci,
                         li,
                         spine: p.prev,
-                        delta: NONE,
+                        reduction: NONE,
                     })?;
                     if !self.data_family(prefix, st.canon, false)? {
                         return Ok(false);
@@ -249,7 +249,7 @@ impl Kernel<'_, '_> {
             ci,
             li,
             spine: p.prev,
-            delta: NONE,
+            reduction: NONE,
         })?;
         let fam = self.const_view(p.item)?.canon;
         if !self.data_family(src, fam, false)? {

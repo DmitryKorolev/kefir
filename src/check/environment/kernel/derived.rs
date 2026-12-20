@@ -401,7 +401,12 @@ impl Kernel<'_, '_> {
                     self.step()?;
                     let x = self.materialize(args[j as usize])?;
                     self.step()?;
-                    let v = self.push(Val::Proj { x, idx, sci })?;
+                    let v = self.push(Val::Proj {
+                        x,
+                        idx,
+                        sci,
+                        core: NONE,
+                    })?;
                     return Ok(Some(self.apply_extra(v, &extra[..ne])?));
                 }
                 Leaf::EnumHandler(packed) | Leaf::Template(packed) => {
@@ -557,6 +562,7 @@ impl Kernel<'_, '_> {
                         x: at(x, &out),
                         idx,
                         sci,
+                        core: NONE,
                     })?,
                     TNode::Env { parent, val, ty } => {
                         let ty = ty.map_or(NONE, |t| at(t, &out));
@@ -1350,7 +1356,7 @@ impl Kernel<'_, '_> {
                         Self::read_node(rb, TNode::Arrow { dom: d, cod: c })?
                     }
                 }
-                Val::Proj { x, idx, sci } => match self.read_value(rb, x, depth + 1, splits)? {
+                Val::Proj { x, idx, sci, .. } => match self.read_value(rb, x, depth + 1, splits)? {
                     None => None,
                     Some(TRef::Closed(_)) => Some(TRef::Closed(v)),
                     Some(x) => Self::read_node(rb, TNode::Proj { x, idx, sci })?,
@@ -1738,11 +1744,12 @@ impl Kernel<'_, '_> {
                     todo.push(Pair::Value(cod, c2));
                 }
                 (
-                    Val::Proj { x: p, idx, sci },
+                    Val::Proj { x: p, idx, sci, .. },
                     Val::Proj {
                         x: q,
                         idx: i2,
                         sci: s2,
+                        ..
                     },
                 ) if idx == i2 && sci == s2 => {
                     todo.push(Pair::Value(p, q));

@@ -5,6 +5,7 @@ use serde::de::{DeserializeSeed, Deserializer, MapAccess, Visitor, value::MapAcc
 use std::{fmt, marker::PhantomData};
 mod fast;
 mod integrity;
+mod literal_error;
 use crate::decode::record_schema::Table;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -1596,6 +1597,16 @@ impl Decoder {
             Err(Cause::Resource(e)) => Err(resource(e)),
             Err(cause) => Err(integrity::failure(input, Some(self), cause, b)),
         };
+        // Inspect terminal input only while parser scratch is still reserved.
+        // A malformed string is invalid independently of its name prefix.
+        // A reference failure alone never supplies literal evidence.
+        if let Err(error) = &result {
+            self.malformed_literal = matches!(
+                self.levels.profile(),
+                crate::check::rules::RuleProfile::LeanExport320
+            ) && !error.observed.shape.duplicate
+                && literal_error::confirmed(input, error.cause);
+        }
         let released = b.release(reservation).map_err(resource);
         released.and(result)
     }

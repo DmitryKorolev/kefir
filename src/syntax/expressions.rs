@@ -149,8 +149,13 @@ const STORED_ORDINAL_MASK: u32 = 15 << STORED_ORDINAL_SHIFT;
 const STORED_BITS: u32 = STORED_ESCAPE | STORED_ORDINAL_MASK;
 const OPERAND_BLOCK: usize = 16;
 /// Below this frontier the source-based graph allowance cannot expand.
-/// Smaller rows need no construction hint and remain lazy on later use.
 pub(crate) const CONSTRUCTION_FRONTIER: usize = (20 << 20) / 16;
+/// Applications appended below this many rows carry no construction hint
+/// and stay lazy on later use. The hint is scheduling only: the evaluator
+/// still checks the live graph and reuse allowance on every candidate miss.
+/// 256 KiB of rows keeps the smallest inputs lazy, where eager construction
+/// cost more than it saved (screened 0, 64 KiB, 256 KiB, 1 MiB, 4 MiB, 20 MiB).
+const CONSTRUCTION_HINT_FRONTIER: usize = (256 << 10) / 16;
 const _: () = assert!(STRUCTURE_DEPTH < (1 << 17));
 
 #[derive(Clone, Copy)]
@@ -1457,7 +1462,7 @@ impl Expressions {
         )?;
         // App's logical third field is always zero, so this cannot
         // alias a block-local escape or change allocation planning.
-        if self.nodes.len() >= CONSTRUCTION_FRONTIER {
+        if self.nodes.len() >= CONSTRUCTION_HINT_FRONTIER {
             plan.node.header |= x.construction_bound(y) << STORED_ORDINAL_SHIFT;
         }
         self.publish_node::<EXPORT>(plan);

@@ -69,6 +69,7 @@ pub struct Run {
     requested: bool,
     axiom_policy: AxiomPolicy,
     release: bool,
+    malformed_literal: bool,
 }
 impl Run {
     fn identities() -> Identities {
@@ -92,6 +93,7 @@ impl Run {
             requested: declarations,
             axiom_policy,
             release: false,
+            malformed_literal: false,
         }
     }
     /// Opt in to releasing checked proof rows in `check_file`.
@@ -112,6 +114,12 @@ impl Run {
     /// Whether `check_file` may release checked proof rows.
     pub fn releases_proof_rows(&self) -> bool {
         self.release
+    }
+    /// Binary bridge for the optional exit policy. Only a successfully
+    /// reported terminal input error can set this bit.
+    #[doc(hidden)]
+    pub fn malformed_literal(&self) -> bool {
+        self.malformed_literal
     }
     fn detail(&self) -> Detail {
         if cfg!(feature = "introspection") && self.requested {
@@ -424,6 +432,7 @@ impl Run {
             || (proof_threads > 1 && !matches!(&result, Ok(c) if c.rejection().is_none()));
         // A failed writeback could have let a released proof row read back
         // stale: publish an internal failure, never the result.
+        let malformed_literal = decoder.malformed_literal;
         let intact = decoder.backing_intact();
         drop(decoder); // remaining completion owns only report bytes and flat retirement
         if !intact {
@@ -465,12 +474,17 @@ impl Run {
                     record,
                     declaration: stopped.declaration,
                 });
-                self.emit(
-                    stopped.selected(),
+                let failure = stopped.selected();
+                let outcome = self.emit(
+                    failure,
                     location,
                     stopped.kind.map(|kind| kind.wire()),
                     output,
-                )
+                );
+                self.malformed_literal = malformed_literal
+                    && outcome == Outcome::InputError
+                    && matches!(failure.code, "input.framing" | "input.field");
+                outcome
             }
         })
     }
