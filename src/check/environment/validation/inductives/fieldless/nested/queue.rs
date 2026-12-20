@@ -257,7 +257,11 @@ impl Queue {
         // Only the completed occurrence check is a negative. In particular
         // no generated typing failure or failed retirement can reach it.
         if recursive_signature {
-            return Err(Stop::Judgment(Negative::TypeMismatch));
+            return Err(Stop::Judgment(if first.renovation.is_some() {
+                Negative::RenovationInductiveMismatch
+            } else {
+                Negative::TypeMismatch
+            }));
         }
         Ok(())
     }

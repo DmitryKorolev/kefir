@@ -18,7 +18,21 @@ impl Queue {
         let motives = u32::try_from(derived.types.len()).map_err(|_| ResourceError::Counter)?;
         let minors = u32::try_from(derived.rules.len()).map_err(|_| ResourceError::Counter)?;
         let nested = u32::try_from(self.families.len()).map_err(|_| ResourceError::Counter)?;
-        if request.recursors.len() != derived.types.len() || !derived.exported.is_empty() {
+        if !derived.exported.is_empty() {
+            return Err(Stop::Unsupported);
+        }
+        // Restoration and generated rechecking have finished. Erased
+        // annotations cannot create distinct auxiliaries in exported syntax.
+        if first.renovation.is_some()
+            && request.types.len() == 1
+            && first.num_params == 0
+            && first.num_nested > nested
+            && nested.checked_add(1) == Some(motives)
+            && request.recursors.len().checked_sub(1) == Some(first.num_nested as usize)
+        {
+            return Err(Stop::Judgment(Negative::RenovationInductiveMismatch));
+        }
+        if request.recursors.len() != derived.types.len() {
             return Err(Stop::Unsupported);
         }
         for (member, &index) in order.families.iter().enumerate() {

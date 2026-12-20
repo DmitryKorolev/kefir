@@ -23,6 +23,8 @@ pub(super) struct Publication {
     // and checked field counts, with no generated expression handles.
     pub small_layouts: Vec<[u32; 2]>,
     pub renovation_mismatch: bool,
+    // Never set by a generated or restored constructor.
+    pub original_constructor_failure: bool,
     pub before: usize,
     pub recursive: bool,
     pub elimination: EliminationPermissions,

@@ -31,6 +31,8 @@ pub(crate) enum Negative {
     UniverseArity,
     InvalidProjection,
     TypeMismatch,
+    /// Exact block contradiction, consumed only by inductive validation.
+    RenovationInductiveMismatch,
     RenovationSortMismatch,
     RenovationConcreteMismatch,
     RenovationProjectionForbidden,

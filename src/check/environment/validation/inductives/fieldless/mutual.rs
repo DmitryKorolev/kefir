@@ -154,6 +154,9 @@ impl Plan {
                 }
                 let all = list(request.names, family.all)?;
                 if all.len() != request.types.len() {
+                    if family.renovation.is_some() {
+                        return Err(Stop::Judgment(Negative::RenovationInductiveMismatch));
+                    }
                     return Err(mismatch());
                 }
                 for (&name, expected) in all.iter().zip(request.types) {
@@ -297,12 +300,15 @@ impl State {
                 return Ok(Admission::RenovationMismatch);
             }
         }
-        if decoder
+        match decoder
             .declaration_session(budget, |work| plan.fill(work, request))
             .map_err(|e| e.failure_report())?
-            .is_some()
         {
-            return Admission::profile_dependent_mismatch(decoder);
+            Some(Negative::RenovationInductiveMismatch) => {
+                return Ok(Admission::RenovationMismatch);
+            }
+            Some(_) => return Admission::profile_dependent_mismatch(decoder),
+            None => {}
         }
         let parameters = list(request.names, first.parameters).map_err(resource)?;
         let rec_parameters = list(
@@ -425,6 +431,10 @@ impl State {
             })
             .map_err(|e| e.failure_report())?;
         if renovation_mismatch {
+            return Ok(Admission::RenovationMismatch);
+        }
+        // No member is visible while forming the original signatures.
+        if flags.is_some() && negative == Some(Negative::MissingConstant) {
             return Ok(Admission::RenovationMismatch);
         }
         if negative.is_some() || !valid {

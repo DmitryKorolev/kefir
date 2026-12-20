@@ -147,7 +147,11 @@ impl Queue {
                     .family(work, &expanded, scope(phase), environment)
                     .map_err(|error| match error {
                         Stop::Unsupported if scratch.disjoint_sorts => {
-                            Stop::Judgment(Negative::TypeMismatch)
+                            Stop::Judgment(if first.renovation.is_some() {
+                                Negative::RenovationInductiveMismatch
+                            } else {
+                                Negative::TypeMismatch
+                            })
                         }
                         other => generated_derivation_failure(other),
                     })?;
@@ -194,7 +198,11 @@ impl Queue {
                     .map_err(generated_derivation_failure)?
                 {
                     if scratch.negative_domain {
-                        return Err(Stop::Judgment(Negative::TypeMismatch));
+                        return Err(Stop::Judgment(if first.renovation.is_some() {
+                            Negative::RenovationInductiveMismatch
+                        } else {
+                            Negative::TypeMismatch
+                        }));
                     }
                     return Err(Stop::Unsupported);
                 }

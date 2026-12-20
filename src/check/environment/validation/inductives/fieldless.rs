@@ -328,10 +328,37 @@ impl RawFamilies for [Inductive] {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RawConstructor {
+    NonuniformParameter,
     Valid,
     FieldMismatch,
     RecursiveIndexMismatch,
     ResultMismatch,
+}
+
+// The raw parameter rule uses syntax, not conversion. Each raw
+// recursive occurrence must supply the original parameter binders, in order.
+// Check only a full parameter spine here. Other shapes retain the fallback.
+fn nonuniform_parameters(
+    work: &mut Working<'_>,
+    family: RawFamily,
+    mut root: ExprId,
+    depth: u32,
+) -> Result<bool, Stop> {
+    if family.num_params == 0 || depth < family.num_params {
+        return Ok(false);
+    }
+    let mut different = false;
+    for i in (0..family.num_params).rev() {
+        let ExprKind::App(head, arg) = raw_kind(work, root)? else {
+            return Ok(false);
+        };
+        different |= !matches!(raw_kind(work,arg)?,ExprKind::Bound(n) if n==depth-1-i);
+        root = head;
+    }
+    let ExprKind::Constant(name, _) = raw_kind(work, root)? else {
+        return Ok(false);
+    };
+    Ok(different && same(work.names, name, family.name, work.budget)?)
 }
 
 fn raw_constructor(
@@ -378,7 +405,11 @@ fn raw_constructor_template<T: RawFamilies + ?Sized>(
             .num_params
             .checked_add(fields)
             .ok_or(ResourceError::Counter)?;
-        if !raw_uniform_block(work, block, members, parameters, domain, depth)? {
+        let shape = raw_uniform_block(work, block, members, parameters, domain, depth)?;
+        if shape != RawConstructor::Valid {
+            if shape == RawConstructor::NonuniformParameter {
+                return Ok(shape);
+            }
             if family.num_params == 0
                 && matches!(
                     work.levels.profile(),
@@ -440,7 +471,7 @@ fn raw_uniform_block<T: RawFamilies + ?Sized>(
     parameters: &[NameId],
     root: ExprId,
     depth: u32,
-) -> Result<bool, Stop> {
+) -> Result<RawConstructor, Stop> {
     let mut todo = Vec::new();
     let mut completed = memo::Memo::default();
     let push =
@@ -494,7 +525,16 @@ fn raw_uniform_block<T: RawFamilies + ?Sized>(
                             depth,
                         )?
                     {
-                        return Ok(false);
+                        // Inspect the failing occurrence itself, even under a
+                        // container. An incomplete spine supplies no witness.
+                        if matches!(
+                            work.levels.profile(),
+                            crate::check::rules::RuleProfile::LeanExport320
+                        ) && nonuniform_parameters(work, block.raw_family(member)?, root, depth)?
+                        {
+                            return Ok(RawConstructor::NonuniformParameter);
+                        }
+                        return Ok(RawConstructor::FieldMismatch);
                     }
                 }
                 ExprKind::Pi(_, domain, body, _) | ExprKind::Lambda(_, domain, body, _) => {
@@ -531,7 +571,7 @@ fn raw_uniform_block<T: RawFamilies + ?Sized>(
                 _ => {}
             }
         }
-        Ok(true)
+        Ok(RawConstructor::Valid)
     })();
     let frames = todo.len();
     let bytes = todo.capacity() * 12;
@@ -841,13 +881,32 @@ impl State {
             .map_err(|e| e.failure_report())?;
         if matches!(
             raw,
-            RawConstructor::ResultMismatch | RawConstructor::RecursiveIndexMismatch
+            RawConstructor::ResultMismatch
+                | RawConstructor::RecursiveIndexMismatch
+                | RawConstructor::NonuniformParameter
         ) {
             // The exact syntactic contradiction is complete and all scratch has retired.
             return Ok(Admission::TypeMismatch);
         }
         if negative == Some(crate::decode::primitive_decode::ordinary_session::Negative::UnknownUniverseParameter) {
             return Ok(Admission::TypeMismatch);
+        }
+        // A lambda expecting Sort u cannot take Sort u itself, whose
+        // inferred type is Sort (u+1). Inspect only the original family root.
+        if family.renovation.is_some()
+            && negative
+                == Some(crate::decode::primitive_decode::ordinary_session::Negative::TypeMismatch)
+        {
+            let (_, levels, expressions) = decoder.syntax();
+            let kind = |id, b: &mut Budget| expressions.get(id, b)?.kind(expressions, levels, b);
+            if let ExprKind::App(function, argument) = kind(family.ty, budget).map_err(resource)?
+                && let ExprKind::Lambda(_, domain, _, _) =
+                    kind(function, budget).map_err(resource)?
+                && domain == argument
+                && matches!(kind(domain, budget).map_err(resource)?, ExprKind::Sort(_))
+            {
+                return Ok(Admission::RenovationMismatch);
+            }
         }
         if negative.is_some() || raw == RawConstructor::FieldMismatch {
             return Admission::profile_dependent_mismatch(decoder);
@@ -1072,6 +1131,9 @@ impl State {
                     // relation above permits only a fresh elimination universe here.
                     checking_generated = true;
                     let recursor_scope = scope(Some(phase), rec_parameters);
+                    if family.renovation.is_some() {
+                        s.select_ih_domain(work, recursor.ty, recursor_scope, &self.environment)?;
+                    }
                     s.add_motives(work, universe, recursor_scope, &self.environment)?;
                     s.with_rule_domains(work, |work, domains| {
                         let generated = domains.recursor(work, family.name)?;

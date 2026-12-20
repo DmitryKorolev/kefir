@@ -84,6 +84,14 @@ impl State {
                 Ok(Some(Negative::TypeMismatch)) if publication.renovation_mismatch => {
                     Ok(Admission::RenovationMismatch)
                 }
+                Ok(Some(Negative::RenovationInductiveMismatch)) => {
+                    Ok(Admission::RenovationMismatch)
+                }
+                Ok(Some(Negative::MissingConstant | Negative::ExpectedPi))
+                    if publication.original_constructor_failure =>
+                {
+                    Ok(Admission::RenovationMismatch)
+                }
                 Ok(Some(_)) => Admission::profile_dependent_mismatch(decoder),
                 Ok(None) if duplicate => Ok(Admission::Duplicate),
                 Ok(None) if publication.renovation_mismatch => Ok(Admission::RenovationMismatch),
@@ -211,7 +219,15 @@ impl State {
                     ReductionPath::start(),
                     scope(parameters, Some(phase)),
                     &self.environment,
-                )?;
+                )
+                .inspect_err(|_| {
+                    // Only original inputs here. The session still has to
+                    // return a completed negative after retiring the stage.
+                    publication.original_constructor_failure = request
+                        .types
+                        .first()
+                        .is_some_and(|f| f.renovation.is_some());
+                })?;
             }
             // Reference-kernel raw uniformity (inductive.cpp
             // check_uniform_ind_occs): every occurrence of a block family in a
@@ -221,7 +237,7 @@ impl State {
             // occurrences; a completed non-uniform observation here rejects the
             // block instead of translating it. Scan failures that cannot
             // classify stay declines through the ordinary Stop mapping.
-            let mut uniform = true;
+            let mut shape = RawConstructor::Valid;
             families::with_set(
                 work,
                 request.types.iter().map(|family| family.name),
@@ -233,15 +249,15 @@ impl State {
                             if !same(work.names, constructor.inductive, family.name, work.budget)? {
                                 continue;
                             }
-                            if raw_constructor(
+                            shape = raw_constructor(
                                 work,
                                 family,
                                 members,
                                 request.types,
                                 level_parameters,
                                 constructor.ty,
-                            )? != RawConstructor::Valid
-                            {
+                            )?;
+                            if shape != RawConstructor::Valid {
                                 #[cfg(feature = "introspection")]
                                 capture_work(
                                     work,
@@ -258,7 +274,6 @@ impl State {
                                         ),
                                     ],
                                 );
-                                uniform = false;
                                 return Ok(());
                             }
                         }
@@ -266,7 +281,10 @@ impl State {
                     Ok(())
                 },
             )?;
-            if !uniform {
+            if shape == RawConstructor::NonuniformParameter {
+                return Err(Stop::Judgment(Negative::RenovationInductiveMismatch));
+            }
+            if shape != RawConstructor::Valid {
                 return Err(Stop::Judgment(Negative::TypeMismatch));
             }
             order.build(request, work)?;

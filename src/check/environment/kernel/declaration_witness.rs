@@ -214,7 +214,11 @@ impl Kernel<'_, '_> {
         };
         let Some((mut a, mut b)) = observed else {
             let nat = self.nat_type()?;
-            return self.defeq(ty, nat);
+            // The only None above is a positive literal power against zero.
+            // A failed observation or an unconfirmed type never reaches this return.
+            let different = self.defeq(ty, nat)?;
+            schedule.renovation_difference = different && schedule.renovation_concrete;
+            return Ok(different);
         };
         // Typed expansion uses the profile's original String.ofList/rules.
         // It changes the descent allowance, not the authority of a completed leaf.
@@ -241,7 +245,13 @@ impl Kernel<'_, '_> {
             schedule.renovation_difference = different;
             return Ok(different);
         }
-        let mut expanded = false;
+        // Computed strings can expose the whole constructor chain without
+        // visiting a literal. The spelling schedules extra depth only. All
+        // constructor, proof-field and concrete-leaf checks still apply.
+        let mut expanded = expand_literals
+            && qualify_concrete
+            && self.names.prefix_with_string(info.name, "String", self.b)?
+                == Some(NameId::ANONYMOUS);
         if expand_literals {
             for value in [&mut a, &mut b] {
                 if let Val::Str(literal) = self.vals[*value as usize] {

@@ -232,6 +232,83 @@ fn application_binders(
     Ok(f)
 }
 impl Scratch {
+    // Only the IH telescope changes. The original field has already passed
+    // raw uniformity, typing and positivity. The export selects between two
+    // derived spellings, both subject to full recursor and rule matching.
+    pub(super) fn select_ih_domain(
+        &mut self,
+        work: &mut Working<'_>,
+        recursor: ExprId,
+        scope: Scope<'_>,
+        environment: &Environment,
+    ) -> Result<(), Stop> {
+        use crate::check::environment::constant_use::{ConstantUse, UseError};
+        let [binder] = self.recursive_binders.as_mut_slice() else {
+            return Ok(());
+        };
+        if self.parameters != 0
+            || self.indices != 0
+            || self.constructors.len() != 1
+            || self.fields.len() != 1
+            || self.fields[0].telescope.len != 1
+            || binder.ty != binder.generated_ty
+        {
+            return Ok(());
+        }
+        let ExprKind::App(partial, _) = kind(work, binder.ty)? else {
+            return Ok(());
+        };
+        let ExprKind::App(head, first) = kind(work, partial)? else {
+            return Ok(());
+        };
+        let ExprKind::Constant(name, []) = kind(work, head)? else {
+            return Ok(());
+        };
+        let ExprKind::Pi(_, _, after_motive, _) = kind(work, recursor)? else {
+            return Ok(());
+        };
+        let ExprKind::Pi(_, minor, _, _) = kind(work, after_motive)? else {
+            return Ok(());
+        };
+        let ExprKind::Pi(_, _, after_field, _) = kind(work, minor)? else {
+            return Ok(());
+        };
+        let ExprKind::Pi(_, ih, _, _) = kind(work, after_field)? else {
+            return Ok(());
+        };
+        let ExprKind::Pi(_, domain, _, _) = kind(work, ih)? else {
+            return Ok(());
+        };
+        if !matches(work, first, domain)? {
+            return Ok(());
+        }
+        let site = ConstantUse {
+            name,
+            arguments: &[],
+            parameters: scope.parameters,
+            before: scope.before,
+            formation: scope.formation,
+            mode: scope.mode,
+            expression_end: scope.expression_end,
+            level_end: scope.level_end,
+        };
+        let body = match environment.delta_candidate(site, work.levels, work.names, work.budget) {
+            Ok(Some(candidate)) => candidate.body,
+            Err(UseError::Resource(error)) => return Err(error.into()),
+            _ => return Ok(()),
+        };
+        // With no outer locals, two beta steps on this closed definition
+        // return the first argument unchanged, without substitution.
+        if let ExprKind::Lambda(_, _, inner, _) = kind(work, body)?
+            && let ExprKind::Lambda(_, _, result, _) = kind(work, inner)?
+            && matches!(kind(work, result)?, ExprKind::Bound(1))
+            && no_block(work, first, &self.family_set)?
+        {
+            binder.generated_ty = first;
+        }
+        Ok(())
+    }
+
     pub(super) fn retire(mut self, work: &mut Working<'_>, success: bool) -> Result<(), Stop> {
         // Allocation order is family parameters/indices, all constructor fields,
         // then motive/minors. Every successful exit leaves that order in reverse.

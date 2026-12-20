@@ -62,6 +62,7 @@ fn capture_ordinary(
         return;
     }
     let rules: &[Rule] = match error {
+        Stop::Judgment(Negative::RenovationInductiveMismatch) => &[Rule::ConstructorValidation],
         Stop::Judgment(
             Negative::ExpectedSort
             | Negative::ExpectedPi
@@ -260,6 +261,11 @@ fn original_type_contradiction(
             };
             if domain != lambda_domain || !matches!(kind(body, work.budget)?, ExprKind::Bound(0)) {
                 return Ok(false);
+            }
+            // Under x : Sort u, the identity body has type Sort u.
+            // The rigid local x cannot be definitionally equal to Sort u.
+            if matches!(kind(codomain, work.budget)?, ExprKind::Bound(0)) {
+                return Ok(matches!(kind(domain, work.budget)?, ExprKind::Sort(_)));
             }
             let (ExprKind::Sort(a), ExprKind::Sort(b)) =
                 (kind(domain, work.budget)?, kind(codomain, work.budget)?)
@@ -681,6 +687,9 @@ impl Ordinary<'_> {
                 }
             }
             return match negative {
+                Negative::RenovationInductiveMismatch => {
+                    Err(ResourceError::Invariant.failure_report())
+                }
                 Negative::RenovationSortMismatch
                 | Negative::RenovationRigidTypeMismatch
                 | Negative::RenovationConcreteMismatch
