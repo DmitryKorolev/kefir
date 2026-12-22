@@ -40,6 +40,7 @@ pub(crate) enum Negative {
     RenovationProjectionField,
     RenovationRigidNonSort,
     RenovationRigidTypeMismatch,
+    RenovationLiteralCarrier,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Stop {

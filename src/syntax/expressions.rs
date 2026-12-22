@@ -432,6 +432,12 @@ impl Expression<'_> {
     pub(crate) fn alpha_fingerprint(self) -> u32 {
         self.stored.alpha_fingerprint()
     }
+    /// A packed binding mask and a range both encode absence as zero.
+    /// Neither needs decoding when we only ask whether to capture a scope.
+    #[inline]
+    pub(crate) fn has_loose_bvars(self) -> bool {
+        self.stored.loose != 0
+    }
     pub(crate) fn loose_range(self) -> u32 {
         self.stored.reads().range()
     }

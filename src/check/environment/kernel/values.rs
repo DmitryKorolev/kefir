@@ -65,7 +65,7 @@ fn capture<const N: usize>(envs: &[EnvNode], mut env: u32, mut bits: u64) -> Opt
 }
 
 #[inline]
-fn binder_rank(active: &[u32], ty: u32) -> u32 {
+pub(super) fn binder_rank(active: &[u32], ty: u32) -> u32 {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     let (count, rest) = {
         use std::arch::x86_64::{

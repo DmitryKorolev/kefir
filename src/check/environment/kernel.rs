@@ -41,8 +41,20 @@ use std::mem::size_of;
 use std::num::NonZeroU32;
 
 mod constants;
+mod dag;
 mod declaration_witness;
 mod defeq;
+
+// Only the frozen worker entry may construct this after both original
+// roots are scoped against the captured export.
+#[derive(Clone, Copy)]
+struct ScopedRequest<'a, 'b>(&'a Request<'b>);
+impl<'a, 'b> ScopedRequest<'a, 'b> {
+    fn request(self) -> &'a Request<'b> {
+        self.0
+    }
+}
+
 mod derived;
 mod eval;
 mod infer;
@@ -1022,6 +1034,7 @@ pub(crate) struct Kernel<'e, 'w> {
     envs: Vec<EnvNode>,
     locals: Vec<u32>,
     consts: Vec<CInfo<'e>>,
+    dag_graph: dag::Stored,
     constant_slots: Vec<ConstantSlot>,
     constant_epoch: u32,
     const_by_canon: Map<u32, u32>,
@@ -1245,6 +1258,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             envs: a.envs,
             locals: a.locals,
             consts: Vec::new(),
+            dag_graph: dag::Stored::default(),
             constant_slots: Vec::new(),
             constant_epoch: 1,
             const_by_canon: Map::default(),
@@ -1690,6 +1704,7 @@ fn check_inner(
         None,
         retention,
         lane,
+        None,
         false,
     )?;
     if trial == Trial::Checked || !wants_quot {
@@ -1713,6 +1728,7 @@ fn check_inner(
                 Some(types),
                 None, // private quotient-schema retry never sees the ordinary cache
                 lane,
+                None,
                 false,
             )
             .map(|(ok, _)| ok)
@@ -1945,6 +1961,7 @@ pub(super) fn frozen_declaration(
         None,
         Some(retention),
         lane,
+        Some(ScopedRequest(request)),
         formation_proven,
     )?;
     // Only a completed positive check discharges a frozen job. A
@@ -1965,6 +1982,7 @@ fn attempt(
     quot_types: Option<[ExprId; 4]>,
     mut retention: Option<&mut Retention>,
     lane: &mut Lane,
+    frozen: Option<ScopedRequest<'_, '_>>,
     formation_proven: bool,
 ) -> Result<(Trial, bool), super::normalization::HeadError> {
     let mut k = Kernel::new_in(environment, names, exprs, levels, budget, scope, lane);
@@ -1997,6 +2015,12 @@ fn attempt(
         restored_graph = restored;
         if !restored {
             k.init()?;
+        }
+        if retain
+            && let Some(scoped) = frozen
+            && dag::run(&mut k, scoped, formation_proven)?
+        {
+            return Ok(());
         }
         if retain && request.kind == Kind::Theorem {
             k.equation_body = k.checked_equation_body(request.name)?;
@@ -2105,10 +2129,12 @@ fn attempt(
         // Only completed cold checking can earn initial admission. Copy work
         // starts inside capture below; an already earned graph may survive a
         // cheap consumer. A failed restore leaves restored_graph false.
-        Ok(()) if retain && (restored_graph || k.steps >= CHARGE_BLOCK) => graph
-            .ok_or(ResourceError::Invariant)
-            .map_err(KErr::from)
-            .and_then(|owner| owner.capture(&mut k)),
+        Ok(()) if retain && (restored_graph || frozen.is_some() || k.steps >= CHARGE_BLOCK) => {
+            graph
+                .ok_or(ResourceError::Invariant)
+                .map_err(KErr::from)
+                .and_then(|owner| owner.capture(&mut k))
+        }
         other => other,
     };
     let wants_quot = k.wants_quot && quot_types.is_none();

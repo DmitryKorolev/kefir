@@ -1,0 +1,142 @@
+//! Append-only index for the value graph. A group fits eight full hashes
+//! and eight one-based IDs into one cache line. Linear probing advances by
+//! whole groups. With no deletion, a vacancy rules out all later groups.
+//! IDs still come from the arenas. Only the caller's exact match can return one.
+use super::*;
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Default)]
+struct Group {
+    hashes: [u32; 8],
+    ids: [u32; 8],
+}
+crate::resource::charged::charged! { Group => 64 }
+const BYTES: usize = crate::resource::charged::bytes::<Group>();
+
+#[inline(always)]
+fn find_eight(keys: &[u32; 8], target: u32) -> u32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: x86-64 AVX2 build and eight initialized words, no alignment constraint.
+        unsafe {
+            let values = _mm256_loadu_si256(keys.as_ptr().cast());
+            let bits = _mm256_cmpeq_epi32(values, _mm256_set1_epi32(target as i32));
+            _mm256_movemask_ps(_mm256_castsi256_ps(bits)) as u32
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        let mut mask = 0;
+        for (i, &v) in keys.iter().enumerate() {
+            mask |= u32::from(v == target) << i;
+        }
+        mask
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Directory {
+    groups: Vec<Group>,
+    used: usize,
+}
+
+impl Directory {
+    pub(super) fn replacement_bytes(&self) -> u64 {
+        self.groups.len() as u64 * 2 * BYTES as u64
+    }
+
+    #[inline]
+    pub(super) fn probe(&self, hash: u32, same: impl Fn(u32) -> bool) -> Probe {
+        if self.groups.is_empty() {
+            return Probe::Vacant(0);
+        }
+        let mask = self.groups.len() - 1;
+        let mut group = hash as usize & mask;
+        loop {
+            let g = &self.groups[group];
+            let mut candidates = find_eight(&g.hashes, hash);
+            while candidates != 0 {
+                let i = candidates.trailing_zeros() as usize & 7;
+                let id = g.ids[i];
+                // Hash zero also matches the cleared tail of a group.
+                if id != 0 && same(id) {
+                    return Probe::Found(id);
+                }
+                candidates &= candidates - 1;
+            }
+            let free = find_eight(&g.ids, 0);
+            if free != 0 {
+                return Probe::Vacant(group * 8 + free.trailing_zeros() as usize);
+            }
+            group = (group + 1) & mask;
+        }
+    }
+
+    /// The caller has reserved the arena row and made no index changes
+    /// since the vacant probe. Grow at the same 3/4 load as NodeIndex.
+    #[inline]
+    pub(super) fn insert(
+        &mut self,
+        mut at: usize,
+        hash: u32,
+        id: u32,
+        b: &mut Budget,
+        reserved: &mut u64,
+    ) -> R<()> {
+        if self.used >= self.groups.len() * 6 {
+            self.grow(b, reserved)?;
+            at = Self::empty(&self.groups, hash);
+        }
+        let g = &mut self.groups[at / 8];
+        debug_assert_ne!(id, 0);
+        debug_assert_eq!(g.ids[at % 8], 0);
+        g.hashes[at % 8] = hash;
+        g.ids[at % 8] = id;
+        self.used += 1;
+        Ok(())
+    }
+
+    fn empty(groups: &[Group], hash: u32) -> usize {
+        let mask = groups.len() - 1;
+        let mut j = hash as usize & mask;
+        loop {
+            let free = find_eight(&groups[j].ids, 0);
+            if free != 0 {
+                return 8 * j + free.trailing_zeros() as usize;
+            }
+            j = (j + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, b: &mut Budget, reserved: &mut u64) -> R<()> {
+        let old = self.groups.len();
+        let size = old.checked_mul(2).ok_or(ResourceError::Counter)?.max(2);
+        charge_bytes(
+            b,
+            reserved,
+            size.checked_mul(BYTES).ok_or(ResourceError::Counter)?,
+        )?;
+        let mut next = Vec::new();
+        next.try_reserve_exact(size).map_err(|_| alloc_failed())?;
+        next.resize(size, Group::default());
+        for g in &self.groups {
+            for (&id, &hash) in g.ids.iter().zip(&g.hashes) {
+                if id == 0 {
+                    break;
+                }
+                let i = Self::empty(&next, hash);
+                next[i / 8].hashes[i % 8] = hash;
+                next[i / 8].ids[i % 8] = id;
+            }
+        }
+        self.groups = next;
+        let freed = old as u64 * BYTES as u64;
+        b.release(freed)?;
+        *reserved = reserved
+            .checked_sub(freed)
+            .ok_or(ResourceError::Invariant)?;
+        Ok(())
+    }
+}

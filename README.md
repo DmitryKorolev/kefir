@@ -10,7 +10,9 @@ declarations exported by [lean4export](https://github.com/leanprover/lean4export
 and their recursors, which it re-derives rather than taking from the export.
 
 For large files, kefir checks independent proofs in parallel and shares
-repeated computations within each worker. The parallel checker and evaluator
+checked types, reductions and successful comparisons within each worker.
+When the value graph cannot finish a proof, the ordinary checker can retry it.
+The parallel checker and evaluator
 build on [Alexey Ivanov’s work](https://github.com/SaveTheRbtz/kefir/tree/codex/arena-minute).
 
 ## Proof checks

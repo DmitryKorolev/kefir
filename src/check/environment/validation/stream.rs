@@ -379,3 +379,5 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
         rejection,
     })
 }
+
+// A consumer must explicitly choose which proof checker to exercise.

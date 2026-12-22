@@ -689,6 +689,12 @@ impl Exact {
     }
 
     #[inline]
+    pub(super) fn dag_source(&self, e: u32, capture: u32, li: u32) -> MemoProbe {
+        // This table belongs exclusively to the graph. Store both high
+        // universe ID bits in the tag so NONE remains distinct from zero.
+        self.probe(&(e, li & 0x3fff_ffff, li >> 30, capture, 0))
+    }
+
     pub(super) fn probe(&self, k: &MemoKey) -> MemoProbe {
         self.probe_where(k, &|a, b| a == b)
     }

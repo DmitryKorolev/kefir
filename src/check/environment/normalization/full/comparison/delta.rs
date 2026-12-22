@@ -28,6 +28,42 @@ struct Candidate {
     regular_head: Option<(crate::syntax::levels::NameId, ExprId, usize)>,
 }
 
+fn constant_nat_binary(
+    mut body: ExprId,
+    nat: crate::syntax::levels::NameId,
+    expressions: &Expressions,
+    levels: &Levels,
+    names: &Names,
+    budget: &mut Budget,
+) -> Result<bool, ResourceError> {
+    for _ in 0..2 {
+        let ExprKind::Lambda(_, domain, next, _) =
+            expressions
+                .get(body, budget)?
+                .kind(expressions, levels, budget)?
+        else {
+            return Ok(false);
+        };
+        let ExprKind::Constant(ty, []) =
+            expressions
+                .get(domain, budget)?
+                .kind(expressions, levels, budget)?
+        else {
+            return Ok(false);
+        };
+        if names.summary(ty, budget)?.canonical != names.summary(nat, budget)?.canonical {
+            return Ok(false);
+        }
+        body = next;
+    }
+    Ok(matches!(
+        expressions
+            .get(body, budget)?
+            .kind(expressions, levels, budget)?,
+        ExprKind::Natural(_)
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect(
     mut root: ExprId,
@@ -52,9 +88,10 @@ fn inspect(
             ExprKind::Constant(name, arguments) => {
                 let kind = spine::intrinsic_kind(name, names, budget)?;
                 let mut intrinsic = kind == 1;
+                let mut certified_nat = None;
                 if intrinsic
                     && arguments.is_empty()
-                    && let Some((_, zero, succ)) = environment.natural_constructors(
+                    && let Some((nat, zero, succ)) = environment.natural_constructors(
                         scope.before,
                         scope.formation,
                         scope.expression_end,
@@ -62,6 +99,7 @@ fn inspect(
                         budget,
                     )?
                 {
+                    certified_nat = Some(nat);
                     let identity = names.summary(name, budget)?.canonical;
                     // Only certified, exactly saturated representations are
                     // exempt from arithmetic applicability checks. Names alone
@@ -76,6 +114,23 @@ fn inspect(
                         UseError::Unavailable => HeadError::Unsupported,
                         other => other.into(),
                     })?;
+                // The checked body and both domains establish ordinary
+                // delta/beta reduction to a natural literal. The spelling
+                // grants no operation, comparison result or type judgment.
+                if intrinsic
+                    && arity == 2
+                    && scope.mode == crate::check::environment::normalization::Mode::Safe
+                    && scope.formation.is_none()
+                    && matches!(
+                        levels.profile(),
+                        crate::check::rules::RuleProfile::LeanExport320
+                    )
+                    && let (Some(nat), Some(def)) = (certified_nat, candidate)
+                    && def.priority.0 != 0
+                    && constant_nat_binary(def.body, nat, expressions, levels, names, budget)?
+                {
+                    intrinsic = false;
+                }
                 let priority = candidate.map(|candidate| candidate.priority);
                 return Ok(Candidate {
                     priority,

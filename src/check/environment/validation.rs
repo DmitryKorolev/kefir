@@ -83,6 +83,7 @@ fn capture_ordinary(
         | Stop::Scope(_) => &[Rule::DeclarationPolicy],
         Stop::Judgment(
             Negative::MissingConstant
+            | Negative::RenovationLiteralCarrier
             | Negative::UnsafeReference
             | Negative::UniverseArity
             | Negative::InvalidProjection
@@ -696,6 +697,7 @@ impl Ordinary<'_> {
                 | Negative::RenovationProjectionForbidden
                 | Negative::RenovationProjectionFamily
                 | Negative::RenovationProjectionField
+                | Negative::RenovationLiteralCarrier
                 | Negative::RenovationRigidNonSort => Ok(Some(Admission::RenovationMismatch)),
                 Negative::ExpectedProposition
                 | Negative::DuplicateUniverseParameter
