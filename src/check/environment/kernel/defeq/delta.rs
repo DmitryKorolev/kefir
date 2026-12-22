@@ -218,7 +218,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         {
             return Ok(false);
         }
-        let Some(body) = self.const_view(wrapper)?.value else {
+        let Some(body) = self.const_view(wrapper)?.value() else {
             return Ok(false);
         };
         let ExprKind::Lambda(_, _, body, _) =
@@ -252,7 +252,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         // Two lambda arguments suggest multiple branches. Never traverse
         // their bodies or an unbounded telescope to make this decision.
-        let Some(mut body) = self.const_view(head)?.value else {
+        let Some(mut body) = self.const_view(head)?.value() else {
             return Ok(false);
         };
         for _ in 0..4 {
@@ -325,7 +325,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 let Val::Const { ci, spine, .. } = self.vals[exposed as usize] else {
                     break;
                 };
-                if spine == 0 || self.const_view(ci)?.delta.is_none() {
+                if spine == 0 || self.const_view(ci)?.delta().is_none() {
                     break;
                 }
                 self.steps_by(1 + u64::from(self.cells.get(spine).len))?;
@@ -382,8 +382,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(false);
         };
         if ca == cc
-            || !matches!(self.const_view(ca)?.delta, Some((2, _)))
-            || !matches!(self.const_view(cc)?.delta, Some((2, _)))
+            || !matches!(self.const_view(ca)?.delta(), Some((2, _)))
+            || !matches!(self.const_view(cc)?.delta(), Some((2, _)))
         {
             return Ok(false);
         }
@@ -475,7 +475,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     fn delta_of(&mut self, v: u32) -> R<Option<(u8, u32)>> {
         Ok(match self.vals[v as usize] {
-            Val::Const { ci, .. } => self.const_view(ci)?.delta,
+            Val::Const { ci, .. } => self.const_view(ci)?.delta(),
             _ => None,
         })
     }

@@ -346,7 +346,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 .arg_item(spine)
                 .is_some_and(|c| matches!(self.vals[c as usize], Val::Local { spine: 0, .. }))
             && self.cells.get(self.cells.get(spine).prev).tag == 0
-            && self.const_view(ci)?.delta.is_some()
+            && self.const_view(ci)?.delta().is_some()
         {
             let exposed = self.neutral_equality(v)?;
             self.prefer_ordinary |= exposed.is_some();
@@ -546,9 +546,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
         };
         Ok(Some(self.nat(r)?))
     }
-    /// `Quot.lift f h (Quot.mk r a) ↦ f a` and `Quot.ind h (Quot.mk r a) ↦ h a`.
+    /// `Quot.lift f h (Quot.mk r a) ↦ f a` and `Quot.ind() h (Quot.mk r a) ↦ h a`.
     pub(super) fn quot_reduce(&mut self, ci: u32, spine: u32) -> R<Option<u32>> {
-        let (major_at, f_at) = match self.const_view(ci)?.quot {
+        let (major_at, f_at) = match self.const_view(ci)?.quot() {
             Some(QuotientRole::Lift) => (5usize, 3usize),
             Some(QuotientRole::Induction) => (4, 3),
             _ => return Ok(None),
@@ -567,7 +567,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             else {
                 return Ok(None);
             };
-            if self.const_view(mk)?.quot != Some(QuotientRole::Constructor)
+            if self.const_view(mk)?.quot() != Some(QuotientRole::Constructor)
                 || self.cells.get(ms).len != 3
             {
                 return Ok(None);
@@ -588,7 +588,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.scratch_finish(res, [args])
     }
     pub(super) fn iota(&mut self, ci: u32, li: u32, spine: u32) -> R<Option<u32>> {
-        let Some(rec) = self.const_view(ci)?.rec else {
+        let Some(rec) = self.const_view(ci)?.rec() else {
             return Ok(None);
         };
         let major_at = (rec.common + rec.nidx) as usize;
@@ -631,14 +631,15 @@ impl<'e, 'w> Kernel<'e, 'w> {
             held = self.spine_args(spine)?;
             &held[..]
         };
-        let r = self.iota_args(ci, li, rec, args, major_at);
+        let r = self.iota_args(ci, li, spine, rec, args, major_at);
         self.scratch_finish(r, [held])
     }
     fn iota_args(
         &mut self,
         ci: u32,
         li: u32,
-        rec: Rec<'e>,
+        spine: u32,
+        rec: Rec,
         args: &[u32],
         major_at: usize,
     ) -> R<Option<u32>> {
@@ -754,7 +755,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         };
         let ccanon = self.const_view(cci)?.canon;
         let mut found = None;
-        for (i, rule) in rec.rules.iter().enumerate() {
+        for (i, rule) in rec.rules.rule_slice(self.env)?.iter().enumerate() {
             if self.canon(rule.constructor)? == ccanon {
                 found = Some((i as u32, *rule));
                 break;
@@ -763,7 +764,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let Some((index, rule)) = found else {
             return Ok(None);
         };
-        let Some(cargs) = self.spine_args_opt(cspine)? else {
+        let Some(mut cargs) = self.spine_args_opt(cspine)? else {
             return Ok(None);
         };
         if cargs.len() != (rec.cparams + rule.num_fields) as usize {
@@ -771,6 +772,46 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(None);
         }
         let res = (|| {
+            if let Some(inputs) = rule.inputs
+                && inputs.minor.get() < rec.common
+                && inputs
+                    .self_field
+                    .is_none_or(|f| rec.nidx == 0 && f.get() <= rule.num_fields)
+            {
+                let extra = &args[major_at + 1..];
+                let extra_slots = extra
+                    .len()
+                    .checked_add(usize::from(inputs.self_field.is_some()))
+                    .ok_or(ResourceError::Counter)?;
+                self.scratch_room(&mut cargs, extra_slots)?;
+                if let Some(field) = inputs.self_field {
+                    // The outer immutable spine already holds the exact common
+                    // arguments. Replace the major by this real constructor
+                    // field and leave the recursive call in neutral form.
+                    let child = cargs[rec.cparams as usize..][field.get() as usize - 1];
+                    self.steps_by(extra.len() as u64 + 1)?;
+                    let mut prefix = spine;
+                    for _ in 0..=extra.len() {
+                        prefix = self.cells.get(prefix).prev;
+                    }
+                    let ih = self.extend_neutral(
+                        values::NeutralHead::Constant(ci, li),
+                        prefix,
+                        child,
+                        0,
+                    )?;
+                    cargs.push(ih);
+                }
+                cargs.extend_from_slice(extra);
+                let operands = &cargs[rec.cparams as usize..];
+                let minor = args[inputs.minor.get() as usize];
+                return if operands.is_empty() {
+                    self.force(minor)
+                } else {
+                    self.apply_many(minor, operands)
+                }
+                .map(Some);
+            }
             let key = (ci, li, index);
             let rhs = match self.rule_rhs.get(&key) {
                 Some(&v) => v,
@@ -795,7 +836,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
     fn ctor_app(&mut self, v: u32, family: u32) -> R<Option<(u32, u32)>> {
         if let Val::Const { ci, spine, .. } = self.vals[v as usize]
-            && let Some((fam, _)) = self.const_view(ci)?.ctor
+            && let Some((fam, _)) = self.const_view(ci)?.ctor()
             && fam == family
         {
             return Ok(Some((ci, spine)));
@@ -803,7 +844,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         Ok(None)
     }
     /// K: a major of the right type is replaced by the unique field-free constructor.
-    fn k_ctor(&mut self, major: u32, rec: Rec<'e>, _li: u32) -> R<Option<(u32, u32)>> {
+    fn k_ctor(&mut self, major: u32, rec: Rec, _li: u32) -> R<Option<(u32, u32)>> {
         let Some(candidate) = self.k_candidate(major, rec)? else {
             return Ok(None);
         };
@@ -814,8 +855,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
     }
 
     /// Derive the same major and constructor types for either K judgment.
-    pub(super) fn k_candidate(&mut self, major: u32, rec: Rec<'e>) -> R<Option<KCandidate>> {
-        let Some(rule) = rec.rules.first().copied() else {
+    pub(super) fn k_candidate(&mut self, major: u32, rec: Rec) -> R<Option<KCandidate>> {
+        let Some(rule) = rec.rules.rule_slice(self.env)?.first().copied() else {
             return Ok(None);
         };
         if rule.num_fields != 0 {
@@ -834,7 +875,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         else {
             return Ok(None);
         };
-        let Some(info) = self.const_view(ind)?.ind else {
+        let Some(info) = self.const_view(ind)?.ind() else {
             return Ok(None);
         };
         if self.const_view(ind)?.canon != rec.family {
@@ -904,7 +945,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if let Some(&fci) = self.const_by_canon.get(&family)
             && !self
                 .const_view(fci)?
-                .ind
+                .ind()
                 .is_some_and(|info| info.permissions.has_eta())
         {
             return Ok(None);
@@ -928,7 +969,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if self.const_view(fci)?.canon != family {
             return Ok(None);
         }
-        let Some(info) = self.const_view(fci)?.ind else {
+        let Some(info) = self.const_view(fci)?.ind() else {
             return Ok(None);
         };
         if !info.permissions.has_eta() {
@@ -945,7 +986,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(None);
         }
         let result = (|| {
-            let rule = info.ctors[0];
+            let rule = info.ctors.rule_slice(self.env)?[0];
             let cci = self.const_info(rule.constructor)?;
             let cli = self.rebind_instance(cci, ind_li)?;
             let mut telescope = self.const_type(cci, cli)?;

@@ -340,6 +340,47 @@ impl Memo {
         }
         Err(ResourceError::Invariant)
     }
+    pub(super) fn get_exact(
+        &mut self,
+        view: View,
+        context: u32,
+        incoming: ReductionPath,
+        work: &mut Working<'_>,
+    ) -> Result<Option<Inferred>, ResourceError> {
+        work.budget.charge_work(1)?;
+        let key = Self::key(view, context);
+        if self.entries.is_empty() {
+            return Ok(None);
+        }
+        let entry = self.entries[Self::position(&self.entries, key, work.budget)?];
+        if entry.hash == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Inferred {
+            ty: work.expressions.resolve_slot(entry.result, work.budget)?,
+            path: incoming.after_height(entry.height)?,
+        }))
+    }
+    pub(super) fn insert_exact(
+        &mut self,
+        view: View,
+        context: u32,
+        result: Inferred,
+        incoming: ReductionPath,
+        work: &mut Working<'_>,
+    ) -> Result<(), ResourceError> {
+        work.budget.charge_work(1)?;
+        let mut key = Self::key(view, context);
+        key.result = result.ty.slot();
+        key.height = result.path.height_since(incoming)?;
+        if !self.entries.is_empty()
+            && self.entries[Self::position(&self.entries, key, work.budget)?].hash != 0
+        {
+            return Ok(());
+        }
+        self.save(key, work)?;
+        Ok(())
+    }
     pub(super) fn get(
         &mut self,
         view: View,

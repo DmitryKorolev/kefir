@@ -431,13 +431,13 @@ impl Dag<'_, '_, '_> {
         if ci != sci {
             return no();
         }
-        let Some(ind) = self.k.const_view(ci)?.ind else {
+        let Some(ind) = self.k.const_view(ci)?.ind() else {
             return no();
         };
         if !ind.permissions.has_projections() || ind.nidx != 0 || args.len != ind.nparams {
             return no();
         }
-        let [rule] = ind.ctors else {
+        let [rule] = ind.ctors.rule_slice(self.k.env)? else {
             return no();
         };
         if index >= rule.num_fields {

@@ -121,6 +121,7 @@ impl Publication {
                         // Stored as constructor layout only. The committed
                         // recursor view omits all such rows from reduction.
                         rules.push(NullaryRule {
+                            inputs: None,
                             constructor: NameId(constructor),
                             rhs: recursor.ty,
                             num_fields,
@@ -138,6 +139,7 @@ impl Publication {
                         .ok_or(ResourceError::Invariant)?
                     {
                         rules.push(NullaryRule {
+                            inputs: None,
                             constructor: rule.constructor,
                             rhs: rule.rhs,
                             num_fields: rule.num_fields,

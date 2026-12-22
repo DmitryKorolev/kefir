@@ -107,6 +107,25 @@ impl Kernel<'_, '_> {
         } else {
             false
         };
+        if self.refute_body {
+            // Rejection inside theorem inference uses only two distinct bare
+            // binders at a fully applied, positive, non-eta data family.
+            let (a, b) = (self.whnf(a)?, self.whnf(b)?);
+            if a == b
+                || !self.binders.contains(&a)
+                || !self.binders.contains(&b)
+                || !matches!(self.vals[ty as usize], Val::Const { .. })
+            {
+                return Ok(false);
+            }
+            let app = self.witness_application(ty)?;
+            let Some(ind) = self.const_view(app.ci)?.ind() else {
+                return Ok(false);
+            };
+            return Ok(
+                !ind.permissions.has_eta() && app.len == ind.nparams as usize + ind.nidx as usize
+            );
+        }
         if known_nat && self.unequal_value_offsets(a, b, false)? {
             return Ok(true);
         }
@@ -135,7 +154,7 @@ impl Kernel<'_, '_> {
         }
         let application = self.witness_application(ty)?;
         let family = *self.const_view(application.ci)?;
-        if family.quot == Some(QuotientRole::Type) && application.len == 2 {
+        if family.quot() == Some(QuotientRole::Type) && application.len == 2 {
             if a_head.is_none() && b_head.is_none() {
                 return Ok(false);
             }
@@ -148,9 +167,9 @@ impl Kernel<'_, '_> {
             }
             let other = self.witness_application(other)?;
             return Ok(other.len == 3
-                && self.const_view(other.ci)?.quot == Some(QuotientRole::Constructor));
+                && self.const_view(other.ci)?.quot() == Some(QuotientRole::Constructor));
         }
-        let Some(ind) = family.ind else {
+        let Some(ind) = family.ind() else {
             return Ok(false);
         };
         let arity = ind
@@ -169,7 +188,7 @@ impl Kernel<'_, '_> {
                 b,
                 ty,
                 application.ci,
-                ind.ctors[0].num_fields,
+                ind.ctors.rule_slice(self.env)?[0].num_fields,
                 (a_head, b_head),
             );
         }
@@ -193,12 +212,17 @@ impl Kernel<'_, '_> {
         Ok(false)
     }
 
-    fn contextual_constructor(&mut self, value: u32, family: u32, ind: Ind<'_>) -> R<Option<u32>> {
+    pub(super) fn contextual_constructor(
+        &mut self,
+        value: u32,
+        family: u32,
+        ind: Ind,
+    ) -> R<Option<u32>> {
         if !matches!(self.vals[value as usize], Val::Const { .. }) {
             return Ok(None);
         }
         let value = self.witness_application(value)?;
-        let Some((of, index)) = self.const_view(value.ci)?.ctor else {
+        let Some((of, index)) = self.const_view(value.ci)?.ctor() else {
             return Ok(None);
         };
         if of != family {
@@ -206,6 +230,7 @@ impl Kernel<'_, '_> {
         }
         let rule = ind
             .ctors
+            .rule_slice(self.env)?
             .get(index as usize)
             .ok_or(ResourceError::Invariant)?;
         let arity = ind
@@ -277,17 +302,36 @@ impl Kernel<'_, '_> {
         Ok(false)
     }
 
+    pub(in super::super) fn blocked_sort(&mut self, value: u32) -> R<bool> {
+        let value = self.whnf(value)?;
+        let Val::Const { ci, .. } = self.vals[value as usize] else {
+            return Ok(false);
+        };
+        let Some(rec) = self.const_view(ci)?.rec() else {
+            return Ok(false);
+        };
+        if !rec.k
+            || self.witness_application(value)?.len != rec.common as usize + rec.nidx as usize + 1
+        {
+            return Ok(false);
+        }
+        self.contextual_stuck_eliminator(value, true)
+    }
+
     fn contextual_stuck_eliminator(&mut self, value: u32, allow_k: bool) -> R<bool> {
         let Val::Const { ci, .. } = self.vals[value as usize] else {
             return Ok(false);
         };
         let view = *self.const_view(ci)?;
-        let (major_index, recursor) = if view.quot == Some(QuotientRole::Lift) {
+        let (major_index, recursor) = if view.quot() == Some(QuotientRole::Lift) {
             (5, None)
-        } else if let Some(rec) = view.rec
+        } else if let Some(rec) = view.rec()
             && !rec.eta
             && ((!rec.k && rec.data_major && !rec.rules.is_empty())
-                || (allow_k && rec.k && rec.rules.len() == 1 && rec.rules[0].num_fields == 0))
+                || (allow_k
+                    && rec.k
+                    && rec.rules.len() == 1
+                    && rec.rules.rule_slice(self.env)?[0].num_fields == 0))
         {
             let slot = rec
                 .common
@@ -302,7 +346,9 @@ impl Kernel<'_, '_> {
             return Ok(false);
         };
         let major = self.whnf(major)?;
-        if !self.binders.contains(&major) {
+        if !self.binders.contains(&major)
+            && !(self.refute_body && self.contextual_head(major)?.is_some())
+        {
             return Ok(false);
         }
         let Some(ty) = self.infer_value(major)? else {
@@ -315,7 +361,7 @@ impl Kernel<'_, '_> {
         let app = self.witness_application(ty)?;
         let view = *self.const_view(app.ci)?;
         if let Some(rec) = recursor {
-            let Some(ind) = view.ind else {
+            let Some(ind) = view.ind() else {
                 return Ok(false);
             };
             let arity = ind
@@ -325,7 +371,7 @@ impl Kernel<'_, '_> {
             if view.canon != rec.family || app.len != arity as usize {
                 return Ok(false);
             }
-        } else if app.len != 2 || view.quot != Some(QuotientRole::Type) {
+        } else if app.len != 2 || view.quot() != Some(QuotientRole::Type) {
             return Ok(false);
         }
         let Some(sort) = self.infer_value(ty)? else {
@@ -376,7 +422,7 @@ impl Kernel<'_, '_> {
                 continue;
             }
             let app = self.witness_application(left)?;
-            let Some(ind) = self.const_view(app.ci)?.ind else {
+            let Some(ind) = self.const_view(app.ci)?.ind() else {
                 continue;
             };
             let arity = ind

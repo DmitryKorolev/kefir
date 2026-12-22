@@ -315,9 +315,11 @@ struct RawFamily {
     num_params: u32,
 }
 trait RawFamilies {
+    const ORIGINAL: bool = false;
     fn raw_family(&self, index: usize) -> Result<RawFamily, ResourceError>;
 }
 impl RawFamilies for [Inductive] {
+    const ORIGINAL: bool = true;
     fn raw_family(&self, index: usize) -> Result<RawFamily, ResourceError> {
         let family = self.get(index).ok_or(ResourceError::Invariant)?;
         Ok(RawFamily {
@@ -328,6 +330,7 @@ impl RawFamilies for [Inductive] {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RawConstructor {
+    LambdaParameter,
     NonuniformParameter,
     Valid,
     FieldMismatch,
@@ -391,8 +394,12 @@ fn raw_constructor_template<T: RawFamilies + ?Sized>(
 ) -> Result<RawConstructor, Stop> {
     let mut current = ty;
     for _ in 0..family.num_params {
-        let ExprKind::Pi(_, domain, body, _) = raw_kind(work, current)? else {
-            return Err(Stop::Unsupported);
+        let (domain, body) = match raw_kind(work, current)? {
+            ExprKind::Pi(_, domain, body, _) => (domain, body),
+            // At a type position a lambda can only infer a Pi, never a Sort.
+            // A generated auxiliary is not evidence about the original input.
+            ExprKind::Lambda(..) if T::ORIGINAL => return Ok(RawConstructor::LambdaParameter),
+            _ => return Err(Stop::Unsupported),
         };
         if !no_block(work, domain, members)? {
             return Ok(RawConstructor::FieldMismatch);
@@ -881,7 +888,8 @@ impl State {
             .map_err(|e| e.failure_report())?;
         if matches!(
             raw,
-            RawConstructor::ResultMismatch
+            RawConstructor::LambdaParameter
+                | RawConstructor::ResultMismatch
                 | RawConstructor::RecursiveIndexMismatch
                 | RawConstructor::NonuniformParameter
         ) {
@@ -1036,6 +1044,7 @@ impl State {
                             work,
                             rules,
                             NullaryRule {
+                                inputs: None,
                                 constructor: name,
                                 rhs,
                                 num_fields: fields,
@@ -1187,8 +1196,9 @@ impl State {
                             work.budget,
                         )?;
                         let scope = scope(Some(phase), rec_parameters);
-                        for (i, rule) in rules.iter().enumerate().take(expected_rules as usize) {
-                            let rhs = domains.rhs(work, recursor.name, i)?;
+                        for (i, rule) in rules.iter_mut().enumerate().take(expected_rules as usize)
+                        {
+                            let (rhs, inputs) = domains.planned_rhs(work, recursor.name, i)?;
                             work.check_root_scope(rec_parameters, &[rhs])?;
                             s.recheck(work, rhs, i, scope, &self.environment)?;
                             if !scheme::matches(work, rhs, rule.rhs)? {
@@ -1212,6 +1222,7 @@ impl State {
                                 matched = false;
                                 break;
                             }
+                            rule.inputs = inputs;
                         }
                         Ok(())
                     })

@@ -1411,6 +1411,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
         d.deserialize_map(V(PhantomData))
     }
 }
+#[derive(Clone, Copy)]
 pub(super) struct DenseApp {
     function: u32,
     argument: u32,
@@ -1515,6 +1516,70 @@ impl Decoder {
         b.release(reserved).map_err(resource).and(result)
     }
 
+    /// In streaming mode the growing physical prefix is itself the complete
+    /// expression ID index. Keep that frontier private until a run ends. The
+    /// first line already passed dense_app. Every later line uses the same
+    /// parser and checks its three IDs against the latest published prefix.
+    /// Never read across a chunk, declaration, or slow-path admission.
+    #[inline]
+    pub(super) fn publish_resident_apps(
+        &mut self,
+        window: &[u8],
+        line_room: usize,
+        first: (usize, DenseApp),
+        scratch: &mut Scratch,
+        b: &mut Budget,
+    ) -> Result<(usize, u64), Failure> {
+        if self.expressions.is_renumbered() {
+            return Ok((0, 0));
+        }
+        let start = first.1.id;
+        debug_assert!(self.expression_ids.next_dense(start));
+        let (mut take, mut app) = first;
+        let (mut used, mut next, mut reserved) = (0, start, 0_u64);
+        loop {
+            if take > line_room || app.id != next {
+                break;
+            }
+            // The scratch charge excludes the LF. No other allocation occurs here,
+            // so increasing the single reservation to the largest such length
+            // preserves the exact peak. On any refusal retry the current
+            // line alone after releasing the preceding reservation.
+            let bytes = (take - 1) as u64 * SCRATCH_FACTOR;
+            if bytes > reserved {
+                if b.reserve(bytes - reserved).is_err() {
+                    break;
+                }
+                reserved = bytes;
+            }
+            if !self
+                .expressions
+                .append_resident_app(next, app.function, app.argument, b)
+            {
+                break;
+            }
+            // Three dense ID probes, two slot resolutions and two child
+            // summaries, matching ordinary streaming publication.
+            b.observe(crate::resource::Event::TableLookups, 7);
+            used += take;
+            next += 1; // append_resident_app excludes u32::MAX.
+            let Some(row) = fast::app_line(&window[used..]) else {
+                break;
+            };
+            (take, app) = row;
+        }
+        b.release(reserved).map_err(resource)?;
+        let count = u64::from(next - start);
+        if count != 0 {
+            self.metadata_seen = false;
+            scratch.universes.clear();
+            self.expression_ids
+                .insert_dense_run(start, next)
+                .map_err(|_| resource(ResourceError::Invariant))?;
+        }
+        Ok((used, count))
+    }
+
     /// dense_app proved both references exist and that this ID is fresh.
     /// No intervening record can modify the index between recognition and commit.
     pub(super) fn publish_dense_app(
@@ -1611,12 +1676,13 @@ impl Decoder {
         released.and(result)
     }
 }
+const SCRATCH_FACTOR: u64 = 256;
 fn reservation(input: &[u8], b: &mut Budget) -> Result<u64, ResourceError> {
     if input.is_empty() || input.len() > crate::resource::RECORD_BYTES {
         return Err(ResourceError::Invariant);
     }
     let n = (input.len() as u64)
-        .checked_mul(256)
+        .checked_mul(SCRATCH_FACTOR)
         .ok_or(ResourceError::Counter)?;
     b.reserve(n)?;
     Ok(n)

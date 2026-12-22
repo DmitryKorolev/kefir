@@ -175,7 +175,10 @@ impl Machine {
                     let node = work.expressions.get(root.expression, work.budget)?;
                     let mut kind = node.kind(work.expressions, work.levels, work.budget)?;
                     if !self.observation
-                        && scope.formation.is_none()
+                        // A machine never crosses formation phases. Only safe
+                        // applications use the exact key in this fixed phase.
+                        && (scope.formation.is_none()
+                            || (scope.mode == Mode::Safe && matches!(kind, ExprKind::App(..))))
                         // In unsafe checking only closed Pi syntax uses the
                         // memo. In this fixed scope the key has no local
                         // dependencies, and a hit replays the required height.
@@ -193,9 +196,11 @@ impl Machine {
                         )
                         && let Some(context) = work.context.cache_identity()
                     {
-                        if let Some(result) =
+                        if let Some(result) = if scope.formation.is_some() {
+                            self.memo.get_exact(root, context, incoming, work)?
+                        } else {
                             self.memo.get(root, context, incoming, environments, work)?
-                        {
+                        } {
                             *pending = Some(result);
                             continue;
                         }
@@ -841,15 +846,17 @@ impl Machine {
                     push(frames, Frame::Visit(opened, incoming), work.budget)?;
                 }
                 Frame::MemoResult(view, incoming, context) => {
-                    if self.observation
-                        || scope.formation.is_some()
-                        || work.context.cache_identity() != Some(context)
-                    {
+                    if self.observation || work.context.cache_identity() != Some(context) {
                         return Err(ResourceError::Invariant.into());
                     }
                     let result = pending.as_ref().copied().ok_or(ResourceError::Invariant)?;
-                    self.memo
-                        .insert(view, context, result, incoming, environments, work)?;
+                    if scope.formation.is_some() {
+                        self.memo
+                            .insert_exact(view, context, result, incoming, work)?;
+                    } else {
+                        self.memo
+                            .insert(view, context, result, incoming, environments, work)?;
+                    }
                 }
                 Frame::LetBody {
                     local,

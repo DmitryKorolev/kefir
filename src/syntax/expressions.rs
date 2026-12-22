@@ -1,7 +1,7 @@
 //! Raw expression storage. This is syntax, never a typing judgment.
 //! Metadata payloads are preserved as bounded raw bytes; their interpretation
 //! is a separate semantic decision and every semantic path declines.
-use crate::resource::{Budget, ResourceError, STRUCTURE_DEPTH};
+use crate::resource::{Budget, EXPRESSION_DEPTH as STRUCTURE_DEPTH, ResourceError};
 use crate::syntax::levels::{LevelId, LevelNames, Levels, NameId};
 
 pub(crate) mod binding;
@@ -73,7 +73,6 @@ struct Descriptor {
     // Construction invariant: tag < 16, binder < 4, flags < 16 and depth
     // fits the unchanged STRUCTURE_DEPTH limit. Every publication uses new;
     // only the debug-scope MARK bit may change in the logical view.
-    // Edge hints belong to the stored form. No operand is narrowed.
     header: u32,
     fields: [u32; 3],
 }
@@ -81,12 +80,6 @@ struct Descriptor {
 // privately, so every view dispatch masks the logical tag.
 const TAG_MASK: u32 = 15;
 const BINDER_SHIFT: u32 = 8;
-// Applications have no binder annotation. Use its two spare physical bits
-// for a saturating edge hint. It only guides omission of memoization.
-// Never expose it through a descriptor, a fingerprint or the source grammar.
-const APP_ARGUMENT: u32 = 1 << BINDER_SHIFT;
-const APP_OPERATOR: u32 = 2 << BINDER_SHIFT;
-const APP_SHARED: u32 = APP_ARGUMENT | APP_OPERATOR;
 const FLAGS_SHIFT: u32 = 10;
 const FLAGS_MASK: u32 = 15;
 const DEPTH_SHIFT: u32 = 14;
@@ -167,12 +160,11 @@ struct StoredExpression {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<StoredExpression>() == 16);
 
-// The depth field has 17 bits and valid depths end at 65536. Keep the
-// top two valid depths in range-only mode. For smaller depths there are
-// enough unused codes for both representations, without an extra row byte.
-const RANGE_ONLY_DEPTH: u32 = 65535;
-const WIDE_DEPTH_OFFSET: u32 = 65537;
-const _: () = assert!(STRUCTURE_DEPTH == RANGE_ONLY_DEPTH + 1);
+// Each depth up to the limit needs a code. Remaining codes encode
+// a second (range) representation at shallow depths. At higher depths
+// only ranges are used, with the full u32 binding index retained.
+const WIDE_DEPTH_OFFSET: u32 = STRUCTURE_DEPTH + 1;
+const RANGE_ONLY_DEPTH: u32 = (1 << 17) - WIDE_DEPTH_OFFSET;
 
 #[derive(Clone, Copy)]
 enum BoundReads {
@@ -354,14 +346,7 @@ impl Expression<'_> {
     }
     fn raw_descriptor(self, expressions: &Expressions) -> Result<Descriptor, ResourceError> {
         Ok(Descriptor {
-            header: (self.stored.header
-                & !STORED_BITS
-                & ((1 << DEPTH_SHIFT) - 1)
-                & if self.is_application() {
-                    !APP_SHARED
-                } else {
-                    u32::MAX
-                })
+            header: (self.stored.header & !STORED_BITS & ((1 << DEPTH_SHIFT) - 1))
                 | (self.stored.depth() << DEPTH_SHIFT),
             fields: [
                 self.stored.fields[0],
@@ -401,26 +386,6 @@ impl Expression<'_> {
             return Some(0);
         }
         self.plain_binding_mask()
-    }
-
-    pub(crate) fn sole_operator(self) -> bool {
-        self.stored.header & (TAG_MASK | APP_SHARED) == (3 | APP_OPERATOR)
-    }
-
-    // Return the number of innermost bindings discarded by inference_scope
-    // only for an open application with one observed non-callee use.
-    #[inline]
-    pub(crate) fn private_scope_skip(self) -> Option<u32> {
-        if self.stored.header & (TAG_MASK | APP_SHARED) != (3 | APP_ARGUMENT)
-            || self.flags() & (FREE | META) != 0
-            || self.stored.loose == 0
-        {
-            return None;
-        }
-        Some(
-            self.binding_mask()
-                .map_or(0, |mask| mask.trailing_zeros().min(8)),
-        )
     }
 
     /// Necessary condition for exact syntactic identity including binder and
@@ -1418,24 +1383,61 @@ impl Expressions {
         ResourceError::Invariant
     }
 
-    // Generated, retired or failed appends can conservatively leave extra
-    // edges. An inaccurate hint incurs more checking, never less validation.
-    // Both operands may be identical, so read the current bits on each write.
+    /// Only the dense prefix with packed binding masks can use this route.
+    /// No fallible operation remains after charging the row. A refusal leaves
+    /// ordinary admission responsible for the record and its errors.
     #[inline]
-    fn note_edge(&mut self, id: ExprId, row: StoredExpression, role: u32) {
-        if row.header & TAG_MASK == 3
-            && row.loose != 0
-            && row.header & APP_SHARED != APP_SHARED
-            && self.renumber.is_none()
+    pub(crate) fn append_resident_app(
+        &mut self,
+        slot: u32,
+        function: u32,
+        argument: u32,
+        budget: &mut Budget,
+    ) -> bool {
+        let n = self.nodes.len();
+        if self.renumber.is_some()
+            || slot == u32::MAX
+            || slot as usize != n
+            || function >= slot
+            || argument >= slot
+            || !nodes::has_room(&self.nodes, n + 1)
+            || !budget.has_work_headroom(1)
         {
-            let header = &mut self.nodes[id.0 as usize].header;
-            let bits = if *header & APP_SHARED == 0 {
-                role
-            } else {
-                APP_SHARED
-            };
-            *header |= bits;
+            return false;
         }
+        let first = n.is_multiple_of(OPERAND_BLOCK);
+        if first
+            && (self.extra_bases.len() == self.extra_bases.capacity()
+                || self.extra_operands.len() > u32::MAX as usize)
+        {
+            return false;
+        }
+        let x = self.nodes[function as usize];
+        let y = self.nodes[argument as usize];
+        let depth = x.stored_depth().max(y.stored_depth()) + 1;
+        if depth >= RANGE_ONLY_DEPTH || budget.charge_work(1).is_err() {
+            return false;
+        }
+        let mut header = Descriptor::new(
+            3,
+            BinderInfo::Default,
+            depth,
+            x.flags() | y.flags(),
+            [function, argument, 0],
+        )
+        .header;
+        if n >= CONSTRUCTION_HINT_FRONTIER {
+            header |= x.construction_bound(y) << STORED_ORDINAL_SHIFT;
+        }
+        if first {
+            self.extra_bases.push(self.extra_operands.len() as u32);
+        }
+        self.nodes.push(StoredExpression {
+            header,
+            fields: [function, argument],
+            loose: x.loose | y.loose,
+        });
+        true
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -1448,8 +1450,6 @@ impl Expressions {
         // append or append_application charged before either child lookup. Keep
         // their order and all common validation/planning in prepare_append.
         let (x, y) = (self.summary(a, budget)?, self.summary(b, budget)?);
-        self.note_edge(a, x, APP_OPERATOR);
-        self.note_edge(b, y, APP_ARGUMENT);
         let depth = x
             .depth()
             .max(y.depth())
@@ -1528,8 +1528,6 @@ impl Expressions {
                 let name_summary = names.summary(name, budget)?;
                 let (domain_node, body_node) =
                     (self.summary(domain, budget)?, self.summary(body, budget)?);
-                self.note_edge(domain, domain_node, APP_ARGUMENT);
-                self.note_edge(body, body_node, APP_ARGUMENT);
                 tag = if matches!(kind, ExprKind::Lambda(..)) {
                     4
                 } else {
@@ -1569,9 +1567,6 @@ impl Expressions {
                     self.summary(value, budget)?,
                     self.summary(body, budget)?,
                 );
-                self.note_edge(ty, t, APP_ARGUMENT);
-                self.note_edge(value, v, APP_ARGUMENT);
-                self.note_edge(body, r, APP_ARGUMENT);
                 tag = 7;
                 fields[0] =
                     u32::try_from(self.lets.len()).map_err(|_| ExpressionError::NumericRange)?;
@@ -1584,7 +1579,6 @@ impl Expressions {
             ExprKind::Projection(name, index, target) => {
                 let n = names.summary(name, budget)?;
                 let t = self.summary(target, budget)?;
-                self.note_edge(target, t, APP_ARGUMENT);
                 tag = 8;
                 fields = [name.0, index, target.0];
                 (n.depth.max(t.depth()), t.reads(), t.flags())
@@ -1627,7 +1621,6 @@ impl Expressions {
                 // byte-identical payloads rebuild to the same row, and any
                 // payload difference changes the identity level.
                 let child = self.summary(wrapped, budget)?;
-                self.note_edge(wrapped, child, APP_ARGUMENT);
                 budget.charge_work(
                     u64::try_from(payload.len()).map_err(|_| ResourceError::Counter)? + 1,
                 )?;
@@ -1757,7 +1750,6 @@ impl Expressions {
         budget.charge_work(u64::from(payload.1) + 2)?;
         span(&self.bytes, payload.0, payload.1)?;
         let child = self.summary(wrapped, budget)?;
-        self.note_edge(wrapped, child, APP_ARGUMENT);
         let depth = child.depth().checked_add(1).ok_or(ResourceError::Counter)?;
         if crate::resource::traced!("expressions.limit", (depth, STRUCTURE_DEPTH), {
             depth > STRUCTURE_DEPTH

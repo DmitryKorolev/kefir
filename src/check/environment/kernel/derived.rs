@@ -668,7 +668,7 @@ impl Kernel<'_, '_> {
             },
             Val::Const { ci, spine, .. } => {
                 let info = self.const_view(ci)?;
-                if info.ctor.is_some() {
+                if info.ctor().is_some() {
                     Head::Ctor {
                         canon: info.canon,
                         spine,
@@ -787,7 +787,7 @@ impl Kernel<'_, '_> {
         // allowance and a body to read; a starved derivation says nothing.
         if tree == 0 && allowance >= DERIVE_BUDGET {
             let info = *self.const_view(ci)?;
-            if info.value.is_some() {
+            if info.value().is_some() {
                 self.env.set_no_rule(info.canon);
             }
         }
@@ -815,7 +815,7 @@ impl Kernel<'_, '_> {
     /// definition has a usable shape. `rules` is scratch, bounded by `MAX_RULES`.
     fn derive_rules(&mut self, ci: u32, li: u32, rules: &mut Vec<Rule>) -> R<Option<u8>> {
         let info = *self.const_view(ci)?;
-        let (Some(mut value), Some(mut ty)) = (info.value, info.ty) else {
+        let (Some(mut value), Some(mut ty)) = (info.value(), info.ty) else {
             return Ok(None);
         };
         // Arity: leading lambdas of the value. Dependence: which arguments a
@@ -1297,7 +1297,7 @@ impl Kernel<'_, '_> {
                     // A natural number recursor waiting on a pattern variable
                     // would walk a literal one constructor at a time.
                     if !closed
-                        && let Some(rec) = self.const_view(ci)?.rec
+                        && let Some(rec) = self.const_view(ci)?.rec()
                         && Some(rec.family) == self.nat_family()?
                     {
                         let major = (rec.common + rec.nidx) as usize;
@@ -1511,7 +1511,7 @@ impl Kernel<'_, '_> {
             return Ok(());
         };
         let fam = *self.const_view(family)?;
-        let Some(ind) = fam.ind else {
+        let Some(ind) = fam.ind() else {
             return Ok(());
         };
         if ind.nidx != 0
@@ -1529,7 +1529,7 @@ impl Kernel<'_, '_> {
         self.recycle(ps)?;
         let np = ind.nparams as usize;
         let binders = self.binders.len();
-        for rule in ind.ctors {
+        for rule in ind.ctors.rule_slice(self.env)? {
             if rule.num_fields as usize > MAX_FIELDS {
                 continue;
             }
@@ -1594,7 +1594,7 @@ impl Kernel<'_, '_> {
             r = self.force(r)?;
             match self.vals[r as usize] {
                 Val::Const { ci, spine, .. } => {
-                    let Some(rec) = self.const_view(ci)?.rec else {
+                    let Some(rec) = self.const_view(ci)?.rec() else {
                         return Ok(None);
                     };
                     let major_at = (rec.common + rec.nidx) as usize;
@@ -1612,7 +1612,11 @@ impl Kernel<'_, '_> {
                     if let Some(i) = candidate
                         && args[i] != m
                         && (rec.rules.len() > MAX_CTORS
-                            || rec.rules.iter().any(|r| r.num_fields != 0))
+                            || rec
+                                .rules
+                                .rule_slice(self.env)?
+                                .iter()
+                                .any(|r| r.num_fields != 0))
                     {
                         return Ok(None);
                     }

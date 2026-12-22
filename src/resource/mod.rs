@@ -29,6 +29,7 @@ pub(crate) const INPUT_BYTES: u64 = profile::INPUT_BYTES;
 pub(crate) const JSON_DEPTH: u32 = profile::JSON_DEPTH;
 pub(crate) const READER_BUFFER_BYTES: usize = profile::READER_BUFFER_BYTES;
 pub(crate) const RECORD_BYTES: usize = profile::RECORD_BYTES;
+pub(crate) const EXPRESSION_DEPTH: u32 = profile::EXPRESSION_DEPTH;
 pub(crate) const STRUCTURE_DEPTH: u32 = profile::STRUCTURE_DEPTH;
 const WORKLIST_FRAMES: usize = profile::WORKLIST_FRAMES;
 const WORK: u64 = profile::WORK_CHARGED;
@@ -140,6 +141,7 @@ const _: () = assert!(size_of::<Progress>() == 24);
 pub(crate) struct Budget {
     work_limit: u64,
     storage_limit: u64,
+    pub(crate) fast: bool,
     snapshot: Snapshot,
     progress: Progress,
     frames: usize,
@@ -161,6 +163,7 @@ impl Budget {
         Self {
             work_limit,
             storage_limit,
+            fast: false,
             snapshot: Snapshot::default(),
             progress: Progress::default(),
             frames: 0,
@@ -173,8 +176,30 @@ impl Budget {
         }
     }
 
+    pub(crate) fn storage_limit(&self) -> u64 {
+        self.storage_limit
+    }
+
+    pub(crate) fn set_storage_limit(&mut self, bytes: u64) {
+        debug_assert!(self.snapshot.live_capacity_bytes <= bytes);
+        self.storage_limit = bytes;
+    }
+
+    // Retention is optional. The baseline remains available near exhaustion.
+    // No capacity is reserved here. Workers use their own remaining share.
+    pub(crate) fn capture_limit(&self, baseline: u64) -> u64 {
+        if !self.fast {
+            return baseline;
+        }
+        let free = self
+            .storage_limit
+            .saturating_sub(self.snapshot.live_capacity_bytes);
+        baseline.max((free / 4).min(256 << 20))
+    }
+
     pub(crate) fn worker_budget(&self, n: u64) -> Option<Self> {
         let mut out = Self::new();
+        out.fast = self.fast;
         out.work_limit = self.work_limit.checked_sub(self.snapshot.work_charged)? / n;
         out.storage_limit = self
             .storage_limit

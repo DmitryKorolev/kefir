@@ -76,6 +76,43 @@ impl Run {
         let identities = candidate_identity::CANDIDATE_IDENTITIES;
         Identities(identities)
     }
+    fn selected_identities(&self) -> Identities {
+        let mut ids = Self::identities();
+        let limit = self.budget.storage_limit();
+        let base = crate::resource::profile::MANAGED_LIVE_BYTES;
+        if self.budget.fast || limit != base {
+            use crate::identity::sha256::{Sha256, hex};
+            let mut h = Sha256::new();
+            // Fixed length, well below SHA-256's message length bound.
+            h.update(b"kefir-memory-v1").unwrap();
+            h.update(&hex(&ids.0[2])).unwrap();
+            h.update(&[u8::from(self.budget.fast)]).unwrap();
+            h.update(&limit.to_le_bytes()).unwrap();
+            ids.0[2] = h.finish().unwrap();
+        }
+        ids
+    }
+    /// Select the original retention policy and enable Linux file pre-scanning.
+    pub fn with_low_memory(mut self) -> Self {
+        self.budget.fast = false;
+        self
+    }
+    /// Limit charged storage including worker state and report buffers.
+    /// This is a capacity limit, not an RSS limit. Configure before checking.
+    pub fn with_max_checker_memory(mut self, bytes: u64) -> Result<Self, InputError> {
+        if self.phase != Phase::Ready || !(2 << 20..=Self::max_memory()).contains(&bytes) {
+            return Err(InputError::Arguments);
+        }
+        self.budget.set_storage_limit(bytes);
+        Ok(self)
+    }
+    const fn max_memory() -> u64 {
+        if cfg!(target_family = "wasm") {
+            4u64 << 30
+        } else {
+            crate::resource::profile::MANAGED_LIVE_BYTES
+        }
+    }
     /// Reserve report buffers before opening/reading input. A failed bootstrap is
     /// retained for reporting; bootstrap_error must be checked before CLI file IO.
     pub fn new(declarations: bool) -> Self {
@@ -85,6 +122,8 @@ impl Run {
     /// Validation and complete assumption reporting are mandatory in both modes.
     pub fn new_with_axiom_policy(declarations: bool, axiom_policy: AxiomPolicy) -> Self {
         let mut budget = Budget::new();
+        budget.fast = !cfg!(target_family = "wasm");
+        budget.set_storage_limit(budget.storage_limit().min(Self::max_memory()));
         let buffers = Storage::bootstrap(&mut budget);
         Self {
             budget,
@@ -149,7 +188,7 @@ impl Run {
         self.phase = Phase::Finished;
         let envelope = Envelope {
             failure,
-            identities: Some(Self::identities()),
+            identities: Some(self.selected_identities()),
             frozen: self.frozen(),
             detail: self.detail(),
             declaration_kind: kind,
@@ -328,7 +367,11 @@ impl Run {
         } else {
             1
         };
-        self.check_file_with(file, output, Self::prescan, threads)
+        if self.budget.fast {
+            self.check_file_with(file, output, |_| None, threads)
+        } else {
+            self.check_file_with(file, output, Self::prescan, threads)
+        }
     }
 
     fn team_size(limit: usize, available: usize) -> usize {
@@ -364,8 +407,12 @@ impl Run {
                 // Nothing was published. Discard the attempt whole, including
                 // its budget, and stream the file from its start.
                 let release = self.release;
+                let fast = self.budget.fast;
+                let limit = self.budget.storage_limit();
                 *self = Self::new_with_axiom_policy(self.requested, self.axiom_policy);
                 self.release = release;
+                self.budget.fast = fast;
+                self.budget.set_storage_limit(limit);
                 if file.seek(SeekFrom::Start(0)).is_err() {
                     return self.input_error(InputError::Io, output);
                 }
@@ -452,13 +499,14 @@ impl Run {
         Ok(match result {
             Ok(complete) => {
                 self.phase = Phase::Finished;
+                let identities = self.selected_identities();
                 let detail = self.detail();
                 let Ok(storage) = &mut self.buffers else {
                     return Ok(Outcome::InternalError);
                 };
                 match storage.publish_acceptance(
                     complete,
-                    Some(Self::identities()),
+                    Some(identities),
                     detail,
                     &mut self.budget,
                     output,

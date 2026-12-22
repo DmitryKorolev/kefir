@@ -22,6 +22,11 @@ macro_rules! eprintln {
     }};
 }
 
+// Same SHA-256 implementation as the build script. Runtime profile
+// selection commits to the base manifest and the per-run options.
+mod identity {
+    pub(super) mod sha256;
+}
 mod run;
 pub use run::{AxiomPolicy, InputError, Run};
 mod candidate_identity {

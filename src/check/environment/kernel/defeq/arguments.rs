@@ -37,7 +37,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
         Ok(m)
     }
     fn compute_absent(&mut self, ci: u32) -> R<u64> {
-        let (Some(mut value), Some(mut ty)) = (self.const_view(ci)?.value, self.const_view(ci)?.ty)
+        let (Some(mut value), Some(mut ty)) =
+            (self.const_view(ci)?.value(), self.const_view(ci)?.ty)
         else {
             return Ok(0);
         };
@@ -176,7 +177,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         Ok(match (self.vals[x as usize], self.vals[y as usize]) {
             (Val::Const { ci: a, .. }, Val::Const { ci: b, .. }) => matches!(
-                (self.const_view(a)?.ctor, self.const_view(b)?.ctor),
+                (self.const_view(a)?.ctor(), self.const_view(b)?.ctor()),
                 (Some((fa, ia)), Some((fb, ib))) if fa == fb && ia != ib
             ),
             (Val::Nat(a), Val::Nat(b)) => {

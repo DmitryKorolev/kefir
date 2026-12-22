@@ -1,6 +1,7 @@
 //! Checked functional-recursive specialization. All handles are owner-local.
 use super::*;
 use crate::check::environment::CheckednessMint;
+use crate::check::environment::nullary::RuleInputs;
 use crate::syntax::expressions::binding::{Abstraction, Binding};
 use crate::syntax::levels::{LevelId, LevelZero};
 use crate::syntax::local_context::{CheckedTy, FreeId};
@@ -1189,7 +1190,7 @@ impl Scratch {
         work: &mut Working<'_>,
         recursor: NameId,
         index: usize,
-    ) -> Result<ExprId, Stop> {
+    ) -> Result<(ExprId, Option<RuleInputs>), Stop> {
         self.rhs_with_domains(work, recursor, index, &[])
     }
     fn rhs_with_domains(
@@ -1198,7 +1199,7 @@ impl Scratch {
         recursor: NameId,
         index: usize,
         domains: &[ExprId],
-    ) -> Result<ExprId, Stop> {
+    ) -> Result<(ExprId, Option<RuleInputs>), Stop> {
         let member = self.constructor_member(index)?;
         if !same(
             work.names,
@@ -1209,11 +1210,37 @@ impl Scratch {
             return Err(ResourceError::Invariant.into());
         }
         let base = self.parameters + self.indices;
-        let mut body = self.binders[base + self.families.len() + index].expression;
+        let minor_offset = self.families.len() + index;
+        let mut body = self.binders[base + minor_offset].expression;
         for field in self.fields(index)? {
             body = append(work, ExprKind::App(body, field.binder.expression))?;
         }
-        if self.fields(index)?.iter().any(|field| field.recursive != 0) {
+        let mut occurrences = self
+            .fields(index)?
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.recursive != 0);
+        let first = occurrences.next();
+        let recursive = first.is_some();
+        // This exact generated IH is a neutral application of this recursor
+        // at its own universes and the same parameters, motives and minors.
+        let self_field = match first {
+            Some((i, f))
+                if self.families.len() == 1
+                    && self.indices == 0
+                    && f.recursive == 1
+                    && f.indices.len == 0
+                    && f.telescope.len == 0
+                    && occurrences.next().is_none() =>
+            {
+                u32::try_from(i)
+                    .ok()
+                    .and_then(|i| i.checked_add(1))
+                    .and_then(std::num::NonZeroU32::new)
+            }
+            _ => None,
+        };
+        if recursive {
             let mut universes = Vec::new();
             // Scope: this one RHS, fixed checked block and locals. Only completed
             // syntactic prefixes are shared; these are not cached rule templates.
@@ -1264,14 +1291,26 @@ impl Scratch {
             result?;
         }
         let fields = self.fields(index)?;
-        self.close_rule(
+        let expr = self.close_rule(
             work,
             body,
             fields.len(),
             |k| fields[k].binder,
             true,
             domains,
-        )
+        )?;
+        // The RHS generator selected the minor above, applied each field once,
+        // and appended an induction hypothesis only in the recursive branch.
+        // Parameters and all motives precede minors, also for a mutual block.
+        let inputs = if recursive && self_field.is_none() {
+            None
+        } else {
+            u32::try_from(self.parameters + minor_offset)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .map(|minor| RuleInputs { minor, self_field })
+        };
+        Ok((expr, inputs))
     }
     /// Closed type of an owned generated rule; checked independently before
     /// restoration, then restored alongside its RHS for public rechecking.
@@ -1350,6 +1389,16 @@ impl RuleDomains<'_> {
         recursor: NameId,
         index: usize,
     ) -> Result<ExprId, Stop> {
+        self.scratch
+            .rhs_with_domains(work, recursor, index, self.domains)
+            .map(|(expression, _)| expression)
+    }
+    pub(super) fn planned_rhs(
+        &self,
+        work: &mut Working<'_>,
+        recursor: NameId,
+        index: usize,
+    ) -> Result<(ExprId, Option<RuleInputs>), Stop> {
         self.scratch
             .rhs_with_domains(work, recursor, index, self.domains)
     }

@@ -32,11 +32,7 @@ impl Kernel<'_, '_> {
     }
     /// The name of a constant whose view this attempt already holds.
     fn describe_const(&self, ci: u32) -> String {
-        let name = self
-            .constant_slots
-            .get(ci as usize)
-            .map(|s| s.name)
-            .or_else(|| self.consts.get(ci as usize).map(|c| c.name));
+        let name = self.consts.get(ci as usize).map(|c| c.name);
         name.map_or_else(|| format!("const#{ci}"), |n| self.describe_name(n))
     }
     fn describe_spine(&self, mut spine: u32, depth: u32) -> String {

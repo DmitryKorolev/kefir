@@ -62,10 +62,10 @@ impl Dag<'_, '_, '_> {
             return Ok(None);
         };
         let info = self.k.const_view(ci)?;
-        if info.delta.is_none() {
+        if info.delta().is_none() {
             return Ok(None);
         }
-        let Some(body) = info.value else {
+        let Some(body) = info.value() else {
             return Ok(None);
         };
         self.k.step()?;
@@ -130,14 +130,14 @@ impl Dag<'_, '_, '_> {
                         let Node::Const(c, _) = self.node(ctor) else {
                             return Ok(cur);
                         };
-                        let Some((family, _)) = self.k.const_view(c)?.ctor else {
+                        let Some((family, _)) = self.k.const_view(c)?.ctor() else {
                             return Ok(cur);
                         };
                         let ty = self.k.const_view(sci)?;
                         if ty.canon != family {
                             return Ok(cur);
                         }
-                        let Some(ind) = ty.ind else { return no() };
+                        let Some(ind) = ty.ind() else { return no() };
                         let field = ind.nparams.checked_add(i).ok_or(ResourceError::Counter)?;
                         if field >= fields.len {
                             return no();
@@ -187,7 +187,7 @@ impl Dag<'_, '_, '_> {
             return Ok(Some(x));
         }
         let view = self.k.const_view(ci)?;
-        match (view.rec, view.quot) {
+        match (view.rec(), view.quot()) {
             (Some(rec), _) => {
                 let at = rec
                     .common
@@ -223,7 +223,7 @@ impl Dag<'_, '_, '_> {
                     }
                     let x = a as u64 | ((b as u64) << 32);
                     let ctor = self.k.const_view(if x == 0 { z } else { s })?.canon;
-                    for &rule in rec.rules {
+                    for &rule in rec.rules.rule_slice(self.k.env)? {
                         self.k.step()?;
                         if self.k.canon(rule.constructor)? != ctor {
                             continue;
@@ -249,17 +249,38 @@ impl Dag<'_, '_, '_> {
                     return Ok(None);
                 };
                 let c = self.k.const_view(c)?;
-                if !matches!(c.ctor,Some((family,_))if family==rec.family) {
+                if !matches!(c.ctor(),Some((family,_))if family==rec.family) {
                     return Ok(None);
                 }
                 let cc = c.canon;
-                for &rule in rec.rules {
+                for &rule in rec.rules.rule_slice(self.k.env)? {
                     self.k.step()?;
                     if self.k.canon(rule.constructor)? != cc {
                         continue;
                     }
                     if !matches!(xs.len.checked_sub(rec.cparams),Some(f) if f==rule.num_fields) {
                         return Ok(None);
+                    }
+                    // A validated plan denotes exactly the common prefix's
+                    // minor applied to the fields and at most one self IH.
+                    // Keep the child's recursive call neutral, including its
+                    // original universes, and pass trailing arguments last.
+                    if let Some(plan) = rule.inputs
+                        && plan.minor.get() < rec.common
+                        && plan
+                            .self_field
+                            .is_none_or(|f| rec.nidx == 0 && f.get() <= rule.num_fields)
+                    {
+                        let minor = self.arg(args, plan.minor.get());
+                        let mut out = self.apps_from(minor, xs.after(rec.cparams))?;
+                        if let Some(field) = plan.self_field {
+                            let child = self.arg(xs.after(rec.cparams), field.get() - 1);
+                            let head = self.mk(Node::Const(ci, li))?;
+                            let prefix = self.apps_from(head, args.take(rec.common))?;
+                            let ih = self.apps(prefix, &[child])?;
+                            out = self.apps(out, &[ih])?;
+                        }
+                        return self.apps_from(out, args.after(at + 1)).map(Some);
                     }
                     let rhs = self.eval(rule.rhs, 0, li)?;
                     let minor = self.apps_from(rhs, args.take(rec.common))?;
@@ -282,7 +303,7 @@ impl Dag<'_, '_, '_> {
                 let Node::Const(c, _) = self.node(m) else {
                     return Ok(None);
                 };
-                if xs.len != 3 || self.k.const_view(c)?.quot != Some(QuotientRole::Constructor) {
+                if xs.len != 3 || self.k.const_view(c)?.quot() != Some(QuotientRole::Constructor) {
                     return Ok(None);
                 }
                 let x = self.apps(self.arg(args, 3), &[self.arg(xs, 2)])?;
@@ -328,7 +349,7 @@ impl Dag<'_, '_, '_> {
             && !self
                 .k
                 .const_view(ci)?
-                .ind
+                .ind()
                 .is_some_and(|ind| ind.permissions.has_eta())
         {
             return Ok(major);
@@ -342,7 +363,7 @@ impl Dag<'_, '_, '_> {
         let Node::Const(ci, _) = self.node(h) else {
             return Ok(false);
         };
-        Ok(matches!(self.k.const_view(ci)?.ctor, Some((parent, _)) if parent == family))
+        Ok(matches!(self.k.const_view(ci)?.ctor(), Some((parent, _)) if parent == family))
     }
 
     fn typed_major(&mut self, major: Id, rec: Rec) -> R<Option<Id>> {
@@ -362,14 +383,14 @@ impl Dag<'_, '_, '_> {
             if view.canon != rec.family {
                 return Ok(None);
             }
-            let Some(ind) = view.ind else {
+            let Some(ind) = view.ind() else {
                 return Ok(None);
             };
             if ind.nparams.checked_add(ind.nidx) != Some(args.len) || rec.cparams != ind.nparams {
                 return Ok(None);
             }
             let rule = if rec.k {
-                let [rule] = rec.rules else {
+                let [rule] = rec.rules.rule_slice(self.k.env)? else {
                     return Ok(None);
                 };
                 if rule.num_fields != 0 {
@@ -381,7 +402,7 @@ impl Dag<'_, '_, '_> {
                 {
                     return Ok(None);
                 }
-                let [rule] = ind.ctors else {
+                let [rule] = ind.ctors.rule_slice(self.k.env)? else {
                     return Ok(None);
                 };
                 *rule
@@ -390,7 +411,7 @@ impl Dag<'_, '_, '_> {
             // Rebind the actual family universes to the constructor. Only
             // the family parameters, never its indices, are constructor inputs.
             let cci = self.k.const_info(rule.constructor)?;
-            if !matches!(self.k.const_view(cci)?.ctor, Some((parent,_)) if parent == rec.family) {
+            if !matches!(self.k.const_view(cci)?.ctor(), Some((parent,_)) if parent == rec.family) {
                 return Ok(None);
             }
             let cli = self.k.rebind_instance(cci, li)?;

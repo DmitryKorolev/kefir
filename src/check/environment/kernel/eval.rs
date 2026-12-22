@@ -615,8 +615,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 }
                 let mut buf = [LevelId::ZERO; LEVEL_ARGS];
                 for (slot, &l) in buf.iter_mut().zip(ls) {
-                    let l = self.subst_level(l, li)?;
-                    *slot = self.canon_level(l)?;
+                    *slot = self.canonical_substitution(l, li)?;
                 }
                 let levels = &buf[..ls.len()];
                 let li = self.intern_li(ci, levels)?;
@@ -976,9 +975,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// Field `idx` of `xs` when it is already a constructor application of `sci`.
     pub(super) fn ctor_field(&mut self, xs: u32, idx: u32, sci: u32) -> R<Option<u32>> {
         if let Val::Const { ci, spine, .. } = self.vals[xs as usize]
-            && let Some((family, _)) = self.const_view(ci)?.ctor
+            && let Some((family, _)) = self.const_view(ci)?.ctor()
             && family == self.const_view(sci)?.canon
-            && let Some(ind) = self.const_view(sci)?.ind
+            && let Some(ind) = self.const_view(sci)?.ind()
         {
             let at = ind.nparams + idx;
             let len = self.cells.get(spine).len;
@@ -1001,10 +1000,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
             w = self.whnf(x)?;
         }
         if let Val::Const { ci, spine, .. } = self.vals[w as usize]
-            && let Some((family, _)) = self.const_view(ci)?.ctor
+            && let Some((family, _)) = self.const_view(ci)?.ctor()
             && family == self.const_view(sci)?.canon
         {
-            let Some(ind) = self.const_view(sci)?.ind else {
+            let Some(ind) = self.const_view(sci)?.ind() else {
                 return no();
             };
             // Preserve the full projection-free-spine check. Admit its known
@@ -1090,9 +1089,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let next = match self.vals[cur as usize] {
                 Val::Const { ci, li, spine, .. } => {
                     let info = self.const_view(ci)?;
-                    if info.rec.is_some() {
+                    if info.rec().is_some() {
                         self.iota(ci, li, spine)?
-                    } else if info.quot.is_some() {
+                    } else if info.quot().is_some() {
                         self.quot_reduce(ci, spine)?
                     } else {
                         None
@@ -1143,7 +1142,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 } else {
                     let value = self.vals[cur as usize];
                     match value {
-                        Val::Const { ci, .. } if self.const_view(ci)?.delta.is_some() => {
+                        Val::Const { ci, .. } if self.const_view(ci)?.delta().is_some() => {
                             links += 1;
                             self.unfold_value(cur)?
                         }

@@ -4,7 +4,7 @@
 pub(crate) const CACHE_BYTES_PER_SESSION: u64 = 1073741824;
 pub(crate) const CHARGING_REVISION: u64 = 21;
 pub(crate) const CHECKPOINT_REVISION: u64 = 2;
-pub(crate) const CONTEXT_DEPTH: usize = 65536;
+pub(crate) const CONTEXT_DEPTH: usize = 98304;
 pub(crate) const COUNTER_MAX: u64 = 18446744073709551615;
 pub(crate) const DECLARATION_ENTRIES: u64 = 16777216;
 pub(crate) const DETAIL_NAME_FRAMES: u64 = 65537;
@@ -19,6 +19,7 @@ pub(crate) const RECORD_BYTES: usize = 16777216;
 pub(crate) const REDUCTION_PATH: u32 = 4194304;
 pub(crate) const REPORT_BYTES: u64 = 1048576;
 pub(crate) const STDERR_BYTES: u64 = 256;
+pub(crate) const EXPRESSION_DEPTH: u32 = 98304;
 pub(crate) const STRUCTURE_DEPTH: u32 = 65536;
 pub(crate) const TABLE_ENTRIES_EACH: u64 = 4294967296;
 pub(crate) const TERMINAL_WORK: u64 = 16777216;
@@ -31,7 +32,7 @@ pub(crate) const BATCH_TEST_WORK: u64 = 2_000_000;
 pub(crate) const BATCH_TEST_STORAGE: u64 = 16 * 1024 * 1024;
 pub(crate) const BATCH_TEST_REDUCTION: u32 = 256;
 
-pub(crate) const ENTRIES: [(&str, u64); 23] = [
+pub(crate) const ENTRIES: [(&str, u64); 24] = [
     ("cache_bytes_per_session", CACHE_BYTES_PER_SESSION),
     ("charging_revision", CHARGING_REVISION),
     ("checkpoint_revision", CHECKPOINT_REVISION),
@@ -42,6 +43,7 @@ pub(crate) const ENTRIES: [(&str, u64); 23] = [
     ("detail_work", DETAIL_WORK),
     ("diagnostic_live_bytes", DIAGNOSTIC_LIVE_BYTES),
     ("emergency_bytes", EMERGENCY_BYTES),
+    ("expression_depth", EXPRESSION_DEPTH as u64),
     ("input_bytes", INPUT_BYTES),
     ("json_depth", JSON_DEPTH as u64),
     ("managed_live_bytes", MANAGED_LIVE_BYTES),

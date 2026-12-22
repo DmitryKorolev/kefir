@@ -3,20 +3,46 @@
 use super::*;
 
 impl<'e, 'w> Kernel<'e, 'w> {
+    #[inline]
     pub(super) fn subst_level(&mut self, l: LevelId, li: u32) -> R<LevelId> {
-        if li == 0 {
-            return Ok(l);
+        if li != 0 {
+            let node = self.levels.get(l, self.b)?;
+            if node.has_param() {
+                return self.subst_parametric(l, li, node.kind());
+            }
         }
-        let node = self.levels.get(l, self.b)?;
-        if !node.has_param() {
-            return Ok(l);
+        Ok(l)
+    }
+
+    #[inline]
+    pub(super) fn canonical_substitution(&mut self, l: LevelId, li: u32) -> R<LevelId> {
+        if li != 0 {
+            let node = self.levels.get(l, self.b)?;
+            if node.has_param() {
+                let kind = node.kind();
+                let actual = self.subst_parametric(l, li, kind)?;
+                // The instance holds canonical arguments. A parameter returns
+                // one of them verbatim. Composite substitutions can create new
+                // levels, which still need their own representative.
+                if matches!(kind, LevelKind::Param(_)) {
+                    return Ok(actual);
+                }
+                return self.canon_level(actual);
+            }
         }
+        self.canon_level(l)
+    }
+
+    fn subst_parametric(&mut self, l: LevelId, li: u32, kind: LevelKind) -> R<LevelId> {
         if let Some(&r) = self.level_subst.get(&(l.slot(), li)) {
             return Ok(r);
         }
         let inst = self.linsts[li as usize];
         let params: &[NameId] = match &inst.owner {
-            InstanceOwner::Declared { ci, .. } => self.const_view(*ci)?.params,
+            InstanceOwner::Declared { ci, .. } => {
+                let span = self.const_view(*ci)?.params;
+                super::super::view(&self.env.names, span)?
+            }
             InstanceOwner::Singleton(formal) => std::slice::from_ref(formal),
             InstanceOwner::Pair(formals) => formals,
             InstanceOwner::Committed(span) => super::super::view(&self.env.names, *span)?,
@@ -27,7 +53,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             &self.linst_levels[inst.start as usize..(inst.start + inst.owner.arity()) as usize];
         let names = self.names;
         let r = if params.len() <= 4
-            && let LevelKind::Param(name) = node.kind()
+            && let LevelKind::Param(name) = kind
         {
             // The source leaf is already decoded. Replacements can be newer
             // than the source frontier, but must exist in this same level store.
@@ -149,8 +175,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             room(self.b, &mut reserved, &mut buffer, source.len())?;
             self.steps_by(source.len() as u64)?;
             for &level in source {
-                let level = self.subst_level(level, li)?;
-                buffer.push(self.canon_level(level)?);
+                buffer.push(self.canonical_substitution(level, li)?);
             }
             self.intern_li(ci, &buffer)
         })();
@@ -207,38 +232,33 @@ impl<'e, 'w> Kernel<'e, 'w> {
         })();
         self.finish_level_buffer(result, buffer, reserved)
     }
-    /// Read only an already loaded signature in the current epoch. A stable
-    /// graph slot does not by itself identify an entry in the current views.
+    /// Read only an already loaded signature in the current epoch. A retained
+    /// name alone cannot approve a new substitution shortcut.
     fn instance_owner(&self, ci: u32, arity: u32) -> R<InstanceOwner> {
-        if (1..=4).contains(&arity) {
-            let at = if self.constant_epoch == 1 {
-                Some(ci)
-            } else {
-                self.constant_slots
-                    .get(ci as usize)
-                    .filter(|slot| slot.epoch == self.constant_epoch)
-                    .map(|slot| slot.view)
-            };
-            if let Some(info) = at.and_then(|i| self.consts.get(i as usize)) {
-                match (arity, info.params) {
-                    (1, [formal]) => return Ok(InstanceOwner::Singleton(*formal)),
-                    (2, [a, b]) => return Ok(InstanceOwner::Pair([*a, *b])),
-                    (3 | 4, names) if names.len() == arity as usize => {
-                        if let Some(span) = self.committed_formal_span(info)? {
-                            return Ok(InstanceOwner::Committed(span));
-                        }
+        if (1..=4).contains(&arity)
+            && let Some(info) = self
+                .consts
+                .get(ci as usize)
+                .filter(|i| i.epoch == self.constant_epoch)
+        {
+            match (arity, super::super::view(&self.env.names, info.params)?) {
+                (1, [formal]) => return Ok(InstanceOwner::Singleton(*formal)),
+                (2, [a, b]) => return Ok(InstanceOwner::Pair([*a, *b])),
+                (3 | 4, names) if names.len() == arity as usize => {
+                    if let Some(span) = self.committed_formal_span(info)? {
+                        return Ok(InstanceOwner::Committed(span));
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
         Ok(InstanceOwner::Declared { ci, arity })
     }
 
-    // The borrowed view has already passed visibility and safety checks. Only
+    // The signature has already passed visibility and safety checks. Only
     // its own committed parameter slice can supply a stable span. Names
     // outside the committed prefix may be reused after a staged rollback.
-    fn committed_formal_span(&self, info: &CInfo<'_>) -> R<Option<super::super::Span>> {
+    fn committed_formal_span(&self, info: &CInfo) -> R<Option<super::super::Span>> {
         let Some(slot) = self
             .env
             .by_name
@@ -257,8 +277,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             .get(index)
             .ok_or(ResourceError::Invariant)?
             .parameters;
-        let names = super::super::view(&self.env.names, span)?;
-        Ok(std::ptr::eq(names, info.params).then_some(span))
+        Ok((span == info.params).then_some(span))
     }
 
     fn same_instance_owner(&self, a: InstanceOwner, b: InstanceOwner) -> R<bool> {
@@ -272,6 +291,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
         Ok(false)
     }
 
+    // All callers supply canonical levels, including copied arguments
+    // from other instances. A bare parameter uses that fact on substitution.
     pub(super) fn intern_li(&mut self, ci: u32, levels: &[LevelId]) -> R<u32> {
         if levels.is_empty() {
             return Ok(0);

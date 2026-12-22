@@ -18,7 +18,7 @@ struct Authorities {
     finite: finite::Certificate,
     quotient: Option<quotient::Package>,
     annotation: [u32; 4],
-    metadata: [usize; 4],
+    metadata: [usize; 2],
     epoch: u32,
 }
 impl Authorities {
@@ -32,12 +32,7 @@ impl Authorities {
             quotient: env.quotient,
             annotation: env.annotation_identity,
             epoch: env.epoch,
-            metadata: [
-                env.constructors.len(),
-                env.recursors.len(),
-                env.families.len(),
-                env.rules.len(),
-            ],
+            metadata: [env.recursors.len(), env.rules.len()],
         }
     }
 }
@@ -65,7 +60,7 @@ type WorkerResult = (crate::resource::Snapshot, Vec<u32>);
 type WorkerHandle<'scope> = std::thread::ScopedJoinHandle<'scope, Option<WorkerResult>>;
 charged! {
     Job => 112,
-    Authorities => 936,
+    Authorities => 920,
     OriginalUniverseScope => 2064,
     WorkerResult => 48,
     WorkerHandle<'_> => 24,
@@ -87,11 +82,14 @@ impl Job {
             value: e.value,
             all: view(&source.names, e.all).ok()?,
             safety: e.safety,
-            hint: match e.hint {
-                StoredHint::None => None,
-                StoredHint::Opaque => Some(Hint::Opaque),
-                StoredHint::Abbrev => Some(Hint::Abbrev),
-                StoredHint::Regular(span) => Some(Hint::Regular(view(&source.hints, span).ok()?)),
+            hint: match e.payload {
+                Payload::Constructor { .. }
+                | Payload::Inductive { .. }
+                | Payload::Recursor { .. } => return None,
+                Payload::None => None,
+                Payload::Opaque => Some(Hint::Opaque),
+                Payload::Abbrev => Some(Hint::Abbrev),
+                Payload::Regular(span) => Some(Hint::Regular(view(&source.hints, span).ok()?)),
             },
         })
     }
@@ -647,12 +645,10 @@ impl<'source> Environment<'source> {
         self.names = source.names.prefix(job.labels as usize)?;
         self.hints = source.hints.prefix(job.hints as usize)?;
         // Reuse the worker's scalar certificates while the captured
-        // authority version (including all four metadata ends) is unchanged.
+        // authority version (including both metadata ends) is unchanged.
         if let Some(a) = changed {
-            let [constructors, recursors, families, rules] = a.metadata;
-            self.constructors = source.constructors.prefix(constructors)?;
+            let [recursors, rules] = a.metadata;
             self.recursors = source.recursors.prefix(recursors)?;
-            self.families = source.families.prefix(families)?;
             self.rules = source.rules.prefix(rules)?;
             self.install_authorities(job, a);
         } else {

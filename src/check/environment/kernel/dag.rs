@@ -170,9 +170,14 @@ struct Contexts {
 impl Contexts {
     #[inline(always)]
     fn address(pair: u64, li: u32) -> usize {
-        let folded = (pair.wrapping_mul(0xd6e8_feb8_6659_fd93) >> 32) as u32;
+        // For fixed bindings and universes, consecutive syntax rows
+        // occupy consecutive buckets, wrapping at the table boundary.
+        // Only placement wraps. A hit still requires the full key.
+        let slot = pair as u32;
+        let capture = (pair >> 32) as u32;
         let instance = if li == NONE { 0 } else { li };
-        (folded ^ instance.wrapping_mul(0x85eb_ca6b)) as usize
+        slot.wrapping_add(capture.wrapping_mul(0x6659_fd93))
+            .wrapping_add(instance.wrapping_mul(0x85eb_ca6b)) as usize
     }
 
     #[inline(always)]
@@ -802,8 +807,7 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
                 if src && l.slot() as usize >= self.k.level_end {
                     return no();
                 }
-                let l = self.k.subst_level(l, inst)?;
-                Node::Sort(self.k.canon_level(l)?)
+                Node::Sort(self.k.canonical_substitution(l, inst)?)
             }
             ExprKind::Constant(name, levels) => {
                 // Source coverage has already visited this level list.

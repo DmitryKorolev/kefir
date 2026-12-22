@@ -43,6 +43,7 @@ struct Schedule {
     contextual: bool,
     projection_only: bool,
     allow_k: bool,
+    k_indices: bool,
     renovation_concrete: bool,
     renovation_difference: bool,
 }
@@ -134,6 +135,83 @@ impl Kernel<'_, '_> {
         Ok(false)
     }
 
+    fn distinct_pi_families(&mut self, a: u32, b: u32) -> R<bool> {
+        let (a, b) = (self.whnf(a)?, self.whnf(b)?);
+        if !matches!(
+            (self.vals[a as usize], self.vals[b as usize]),
+            (Val::Pi(_), Val::Pi(_))
+        ) {
+            return Ok(false);
+        }
+        let (da, db) = (self.binder_dom(a)?, self.binder_dom(b)?);
+        if !self.defeq(da, db)? {
+            return Ok(false);
+        }
+        let local = self.fresh_local(da)?;
+        let (a, b) = (self.instantiate(a, local)?, self.instantiate(b, local)?);
+        let (a, b) = (self.whnf(a)?, self.whnf(b)?);
+        let (Val::Const { ci: x, .. }, Val::Const { ci: y, .. }) =
+            (self.vals[a as usize], self.vals[b as usize])
+        else {
+            return Ok(false);
+        };
+        Ok(x != y && self.const_view(x)?.ind().is_some() && self.const_view(y)?.ind().is_some())
+    }
+
+    // Full whnf alone does not certify stuckness. A committed theorem
+    // is opaque in 3.2, so ordinary iota cannot obtain a constructor.
+    // K also needs an independent, completed type difference.
+    fn rigid_k(&mut self, app: Application) -> R<bool> {
+        let Some(rec) = self.const_view(app.ci)?.rec() else {
+            return Ok(false);
+        };
+        if self.levels.profile().theorems_unfold()
+            || !rec.k
+            || rec.eta
+            || rec.rules.len() != 1
+            || rec.rules.rule_slice(self.env)?[0].num_fields != 0
+        {
+            return Ok(false);
+        }
+        let pos = rec.common as usize + rec.nidx as usize;
+        if app.len != pos + 1 {
+            return Ok(false);
+        }
+        let major = self.whnf(app.args[pos])?;
+        let Val::Const { ci, spine: 0, .. } = self.vals[major as usize] else {
+            return Ok(false);
+        };
+        let name = self.const_view(ci)?.name;
+        if !self
+            .env
+            .lookup(name, self.before, self.names, self.b)?
+            .is_some_and(|sig| sig.kind == StoredKind::Ordinary(Kind::Theorem))
+        {
+            return Ok(false);
+        }
+        let Some(candidate) = self.k_candidate(major, rec)? else {
+            return Ok(false);
+        };
+        let left = self.whnf(candidate.constructor_type)?;
+        let right = self.whnf(candidate.major_type)?;
+        let (a, b) = (
+            self.witness_application(left)?,
+            self.witness_application(right)?,
+        );
+        let mut schedule = Schedule {
+            symbolic: None,
+            bound_naturals: false,
+            deferred: false,
+            contextual: false,
+            projection_only: false,
+            allow_k: false,
+            renovation_concrete: false,
+            renovation_difference: false,
+            k_indices: true,
+        };
+        self.witness_arguments(a, b, 0, CONSTRUCTOR_DEPTH, false, &mut schedule)
+    }
+
     fn witness_data(
         &mut self,
         a: u32,
@@ -160,16 +238,42 @@ impl Kernel<'_, '_> {
             let different = if schedule.projection_only {
                 self.neutral_projection_at_nat(a, b, ty)?
             } else {
+                if !schedule.allow_k
+                    && self.refute_body
+                    && depth > 1
+                    && let Val::Const { ci, .. } = self.vals[ty as usize]
+                    && let Some(ind) = self.const_view(ci)?.ind()
+                {
+                    let family = self.const_view(ci)?.canon;
+                    let (a, b) = (self.whnf(a)?, self.whnf(b)?);
+                    if let Some(i) = self.contextual_constructor(a, family, ind)?
+                        && self.contextual_constructor(b, family, ind)? == Some(i)
+                    {
+                        let (left, right) =
+                            (self.witness_application(a)?, self.witness_application(b)?);
+                        return self.witness_arguments(
+                            left,
+                            right,
+                            ind.nparams as usize,
+                            depth - 1,
+                            false,
+                            schedule,
+                        );
+                    }
+                }
                 self.contextual_difference(a, b, ty, schedule.allow_k)?
             };
             schedule.renovation_difference = different;
             return Ok(different);
         }
+        if schedule.k_indices && matches!(self.vals[ty as usize], Val::Sort(_)) {
+            return self.distinct_pi_families(a, b);
+        }
         let Val::Const { ci: family, .. } = self.vals[ty as usize] else {
             return Ok(false);
         };
         let info = *self.const_view(family)?;
-        let Some(ind) = info.ind else {
+        let Some(ind) = info.ind() else {
             return Ok(false);
         };
         if let Some(fresh) = schedule.symbolic {
@@ -294,9 +398,27 @@ impl Kernel<'_, '_> {
             return Ok(false);
         }
         let (a, b) = (self.witness_application(a)?, self.witness_application(b)?);
+        if qualify_concrete && !schedule.k_indices && !ind.permissions.has_eta() {
+            for (ctor, other) in [(a, b), (b, a)] {
+                if let Some((fam, index)) = self.const_view(ctor.ci)?.ctor()
+                    && fam == info.canon
+                    && ind
+                        .ctors
+                        .rule_slice(self.env)?
+                        .get(index as usize)
+                        .is_some_and(|rule| {
+                            ctor.len == ind.nparams as usize + rule.num_fields as usize
+                        })
+                    && self.rigid_k(other)?
+                {
+                    schedule.renovation_difference = true;
+                    return Ok(true);
+                }
+            }
+        }
         for side in [a, b] {
             let c = *self.const_view(side.ci)?;
-            let Some((fam, index)) = c.ctor else {
+            let Some((fam, index)) = c.ctor() else {
                 return Ok(false);
             };
             if fam != info.canon {
@@ -304,6 +426,7 @@ impl Kernel<'_, '_> {
             }
             let rule = ind
                 .ctors
+                .rule_slice(self.env)?
                 .get(index as usize)
                 .ok_or(ResourceError::Invariant)?;
             if side.len != ind.nparams as usize + rule.num_fields as usize {
@@ -342,7 +465,7 @@ impl Kernel<'_, '_> {
         )
     }
 
-    fn distinct_k_types(&mut self, left: u32, right: u32) -> R<bool> {
+    pub(super) fn distinct_k_types(&mut self, left: u32, right: u32) -> R<bool> {
         let (left, right) = (self.whnf(left)?, self.whnf(right)?);
         if !matches!(
             (self.vals[left as usize], self.vals[right as usize]),
@@ -354,7 +477,7 @@ impl Kernel<'_, '_> {
             self.witness_application(left)?,
             self.witness_application(right)?,
         );
-        let Some(ind) = self.const_view(left.ci)?.ind else {
+        let Some(ind) = self.const_view(left.ci)?.ind() else {
             return Ok(false);
         };
         let arity = ind
@@ -365,6 +488,7 @@ impl Kernel<'_, '_> {
             return Ok(false);
         }
         let mut schedule = Schedule {
+            k_indices: false,
             symbolic: None,
             bound_naturals: false,
             deferred: false,
@@ -448,7 +572,24 @@ impl Kernel<'_, '_> {
         if !self.is_zero(level)? {
             return Ok(false);
         }
-        let mut actual = self.infer(request.value.ok_or(KErr::Unsupported)?, 0, 0, true)?;
+        // Only mandatory judgments in a freshly checked theorem body can
+        // refute it. A failed optional comparison supplies no evidence.
+        self.refute_body = schedule.contextual
+            && !schedule.projection_only
+            && request.kind == Kind::Theorem
+            && matches!(
+                self.levels.profile(),
+                crate::check::rules::RuleProfile::LeanExport320
+            );
+        let inferred = self.infer(request.value.ok_or(KErr::Unsupported)?, 0, 0, true);
+        self.refute_body = false;
+        let mut actual = match inferred {
+            Err(KErr::Refuted) => {
+                schedule.renovation_difference = true;
+                return Ok(true);
+            }
+            result => result?,
+        };
         let mut expected = self.eval(request.ty, 0, 0)?;
         let binders = if schedule.contextual {
             CONTEXTUAL_BINDERS
@@ -462,7 +603,7 @@ impl Kernel<'_, '_> {
                 (Val::Const { .. }, Val::Const { .. })
             ) {
                 let (a, b) = (self.witness_application(a)?, self.witness_application(b)?);
-                let Some(ind) = self.const_view(a.ci)?.ind else {
+                let Some(ind) = self.const_view(a.ci)?.ind() else {
                     return Ok(false);
                 };
                 if a.len != ind.nparams as usize + ind.nidx as usize {
@@ -678,6 +819,7 @@ fn attempt(
     k.quot_types = quot_types;
     k.neutral_head_only = projection_only;
     let mut schedule = Schedule {
+        k_indices: false,
         symbolic: symbolic.then_some(NONE),
         bound_naturals,
         deferred: false,

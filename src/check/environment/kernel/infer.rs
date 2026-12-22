@@ -474,7 +474,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         head: ExprId,
         split_closed: bool,
         head_env: &mut u32,
-    ) -> R<Option<(ExprId, ExprId, bool)>> {
+    ) -> R<Option<(ExprId, ExprId)>> {
         let node = self.exprs.get(head, self.b)?;
         let Some(pair) = node.application_operands(self.b) else {
             return Ok(None);
@@ -483,7 +483,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             *head_env = 0;
             return Ok(None);
         }
-        Ok(Some((pair.0, pair.1, node.sole_operator())))
+        Ok(Some(pair))
     }
 
     /// Gather original argument slots from the outside in. A closed prefix can
@@ -495,16 +495,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
         li: u32,
         check: bool,
         split_closed: bool,
-        owner: Option<u32>,
     ) -> R<u32> {
         let mut inline = [0; 8];
         inline[0] = first_argument.slot();
         let mut len = 1;
         let mut head_env = env;
-        // Flattening a prefix distributes its arguments to every user.
-        // Stop the private region at the first independently shared prefix.
-        let mut private_through = usize::from(owner.is_some());
-        while let Some((function, argument, sole)) =
+        while let Some((function, argument)) =
             self.inference_operand(head, split_closed, &mut head_env)?
         {
             // Leave the prefix at its original source ID, including its
@@ -513,21 +509,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 break;
             }
             inline[len] = argument.slot();
-            if sole && private_through == len {
-                private_through += 1;
-            }
             len += 1;
             head = function;
         }
         let fty = self.infer(head, head_env, li, check)?;
-        self.infer_arguments(
-            fty,
-            &inline[..len],
-            env,
-            li,
-            check,
-            (owner, private_through),
-        )
+        self.infer_arguments(fty, &inline[..len], env, li, check)
     }
 
     fn infer_arguments(
@@ -537,7 +523,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
         env: u32,
         li: u32,
         check: bool,
-        (owner, private_through): (Option<u32>, usize),
     ) -> R<u32> {
         // Syntactic Pi telescope. `pending` is a Pi whose
         // closure was never built: it denotes exactly the Pi value
@@ -573,12 +558,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 }
             };
             let checked_value = if check {
-                self.check_applied_argument(
-                    a,
-                    env,
-                    pi,
-                    if i < private_through { owner } else { None },
-                )?
+                self.check_applied_argument(a, env, pi)?
             } else {
                 None
             };
@@ -673,8 +653,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         let mut buf = [LevelId::ZERO; LEVEL_ARGS];
         for (slot, &l) in buf.iter_mut().zip(ls) {
-            let l = self.subst_level(l, li)?;
-            *slot = self.canon_level(l)?;
+            *slot = self.canonical_substitution(l, li)?;
         }
         let levels = &buf[..ls.len()];
         let cli = self.intern_li(ci, levels)?;
@@ -719,28 +698,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             ExprKind::App(first_function, first_argument) => {
                 let split_closed = node.loose_range() != 0 && self.source_judgments.is_some();
-                // The outer checked inference will cache its own result. Even a
-                // shared root can own a private child. Carry the scope cut
-                // through private calls until we meet a join in the source.
-                let owner = if split_closed
-                    && check
-                    && li == 0
-                    && !matches!(self.body_probe, OriginalBodyProbe::Seeking { .. })
-                {
-                    Some(
-                        node.plain_binding_mask()
-                            .map_or(0, |mask| mask.trailing_zeros().min(8)),
-                    )
-                } else {
-                    None
-                };
                 self.infer_application(
                     (first_function, first_argument),
                     env,
                     li,
                     check,
                     split_closed,
-                    owner,
                 )
             }
             ExprKind::Lambda(_, d, body, _) => {
@@ -781,7 +744,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     self.lexical.cursor = scope;
                     result
                 });
-                let bt = bt.and_then(|bt| self.sort_of(bt));
+                let bt = bt.and_then(|bt| {
+                    if check && self.refute_body && self.blocked_sort(bt)? {
+                        return Err(KErr::Refuted);
+                    }
+                    self.sort_of(bt)
+                });
                 self.close_local();
                 let v = bt?;
                 let l = self.imax(u, v)?;
@@ -825,13 +793,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// domain already has its substitution. Exact value identity settles a
     /// common dependent application without evaluating either source again.
     #[inline(always)]
-    fn check_applied_argument(
-        &mut self,
-        arg: ExprId,
-        env: u32,
-        pi: Clo,
-        owner: Option<u32>,
-    ) -> R<Option<u32>> {
+    fn check_applied_argument(&mut self, arg: ExprId, env: u32, pi: Clo) -> R<Option<u32>> {
         let row = self.exprs.get(pi.dom, self.b)?;
         let expected = if let Some(index) = row.bound_index() {
             self.env_at(pi.env, index)?.val
@@ -853,20 +815,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if matches!(self.body_probe, OriginalBodyProbe::Seeking { .. }) {
             self.check_expr(arg, expected, env)?;
             return Ok(None);
-        }
-
-        // A child that drops more bindings than the parent can recur
-        // in different parent scopes. Keep its own memo entry. A stale
-        // edge hint can only cause extra checking. Every call still
-        // discharges all premises and converts against the actual domain.
-        if let Some(parent_skip) = owner
-            && let Some(skip) = subject.private_scope_skip()
-            && skip <= parent_skip
-        {
-            self.enter()?;
-            let checked = self.check_private(subject, expected, env, skip);
-            self.leave();
-            return checked.map(|()| None);
         }
 
         // check_expr checks the source at instance zero. The evaluated
@@ -894,28 +842,6 @@ impl<'e, 'w> Kernel<'e, 'w> {
 
         self.checked_arguments[at] = Some(key);
         Ok(None)
-    }
-
-    // Fuse the application arm of check_inner with a checked inference
-    // miss. Keep the stack guards, typed environment and evaluation caches.
-    #[inline(never)]
-    fn check_private(&mut self, node: Expression<'w>, expected: u32, env: u32, skip: u32) -> R<()> {
-        if skip != 0 {
-            self.inference_scope(node, env)?;
-        }
-        self.enter()?;
-        self.b.observe(crate::resource::Event::Inferences, 1);
-        let inferred = match node.application_operands(self.b) {
-            Some((f, a)) => self.infer_application((f, a), env, 0, true, true, Some(skip)),
-            None => Err(KErr::Resource(ResourceError::Invariant)),
-        };
-        self.leave();
-        let t = inferred?;
-        if t == expected || self.defeq_types(t, expected)? {
-            Ok(())
-        } else {
-            no()
-        }
     }
 
     /// A checked constructor domain headed by a fully applied inductive with
@@ -951,7 +877,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             Err(e) => return Err(e),
         };
         let info = *self.const_view(ci)?;
-        let (Some(ind), Some(mut ty)) = (info.ind, info.ty) else {
+        let (Some(ind), Some(mut ty)) = (info.ind(), info.ty) else {
             return Ok(false);
         };
         if info.params.len() != universes || ind.nparams.checked_add(ind.nidx) != Some(arity) {
@@ -1038,12 +964,15 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if ci != sci {
             return no();
         }
-        let Some(ind) = self.const_view(ci)?.ind else {
+        let Some(ind) = self.const_view(ci)?.ind() else {
             return no();
         };
         // Lean types a projection of any one-constructor family without
         // indices, recursive or not; only eta-like rules need `structure_like`.
-        if !ind.permissions.has_projections() || ind.nidx != 0 || idx >= ind.ctors[0].num_fields {
+        if !ind.permissions.has_projections()
+            || ind.nidx != 0
+            || idx >= ind.ctors.rule_slice(self.env)?[0].num_fields
+        {
             return no();
         }
         // A structure whose sort does not reduce to a Sort is left to the
@@ -1061,7 +990,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return no();
         }
         let res = (|| {
-            let cci = self.const_info(ind.ctors[0].constructor)?;
+            let cci = self.const_info(ind.ctors.rule_slice(self.env)?[0].constructor)?;
             let cli = self.rebind_instance(cci, li)?;
             let mut t = self.const_type(cci, cli)?;
             for &p in params.iter() {
@@ -1225,6 +1154,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let t = self.infer_node(node, env, 0, true)?;
         if t == ty || self.defeq_types(t, ty)? {
             Ok(())
+        } else if self.refute_body && self.distinct_k_types(t, ty)? {
+            Err(KErr::Refuted)
         } else {
             no()
         }
@@ -1295,9 +1226,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 let u = self.sort_of(dt)?;
                 let dv = self.eval(c.dom, c.env, c.li)?;
                 let x = self.open_local(dv)?;
-                let env2 = self.env_push(c.env, x, dv)?;
                 let bt = self
-                    .infer(c.body, env2, c.li, false)
+                    .env_push(c.env, x, dv)
+                    .and_then(|env2| self.infer(c.body, env2, c.li, false))
                     .and_then(|bt| self.sort_of(bt));
                 self.close_local();
                 let w = bt?;
@@ -1310,15 +1241,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 let u = self.sort_of(dt)?;
                 let dv = self.eval(c.dom, c.env, c.li)?;
                 let x = self.open_local(dv)?;
-                let env2 = self.env_push(c.env, x, dv)?;
-                let bs = self
-                    .infer(c.body, env2, c.li, false)
-                    .and_then(|bt| self.infer_value(bt));
+                // The inferred type can mention x. Its sort exposure may open
+                // another binder, so x must stay reserved until exposure ends.
+                let level = self
+                    .env_push(c.env, x, dv)
+                    .and_then(|env2| self.infer(c.body, env2, c.li, false))
+                    .and_then(|bt| self.infer_value(bt))
+                    .and_then(|bs| bs.map(|s| self.sort_of(s)).transpose());
                 self.close_local();
-                let Some(bs) = bs? else {
+                let Some(w) = level? else {
                     return Ok(None);
                 };
-                let w = self.sort_of(bs)?;
                 let l = self.imax(u, w)?;
                 self.push(Val::Sort(l))?
             }

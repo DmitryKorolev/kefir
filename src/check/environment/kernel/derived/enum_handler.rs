@@ -30,7 +30,7 @@ impl Kernel<'_, '_> {
         else {
             return Ok(None);
         };
-        let Some(rec) = self.const_view(ci)?.rec else {
+        let Some(rec) = self.const_view(ci)?.rec() else {
             return Ok(None);
         };
         let common = rec.common as usize;
@@ -40,7 +40,11 @@ impl Kernel<'_, '_> {
             || rec.k
             || rec.eta
             || rec.rules.len() != 2
-            || rec.rules.iter().any(|r| r.num_fields != 0)
+            || rec
+                .rules
+                .rule_slice(self.env)?
+                .iter()
+                .any(|r| r.num_fields != 0)
             || len as usize != common + 2
         {
             return Ok(None);
@@ -48,7 +52,7 @@ impl Kernel<'_, '_> {
         let Val::Const { ci: original, .. } = self.vals[symbolic as usize] else {
             return Ok(None);
         };
-        let Some((family, _)) = self.const_view(original)?.ctor else {
+        let Some((family, _)) = self.const_view(original)?.ctor() else {
             return Ok(None);
         };
         let start = (template.items + items) as usize;
@@ -78,7 +82,7 @@ impl Kernel<'_, '_> {
         }
         let mut handlers = [0; 2];
         let mut ctors = [0; 2];
-        for (i, rule) in rec.rules.iter().enumerate() {
+        for (i, rule) in rec.rules.rule_slice(self.env)?.iter().enumerate() {
             let Some(at) = self.enum_minor(rule.rhs, common)? else {
                 return Ok(None);
             };

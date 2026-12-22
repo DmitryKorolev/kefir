@@ -117,12 +117,20 @@ impl<'r, 'd, R: Read, E: Copy> Stream<'r, 'd, R, E> {
         b: &mut Budget,
         consume: impl FnOnce(Item<'_>, &mut Decoder, &mut Budget) -> Result<(), E>,
     ) -> Result<Next<()>, Failure<E>> {
+        self.next_dense_records::<true>(b, consume)
+    }
+
+    fn next_dense_records<const BATCH: bool>(
+        &mut self,
+        b: &mut Budget,
+        consume: impl FnOnce(Item<'_>, &mut Decoder, &mut Budget) -> Result<(), E>,
+    ) -> Result<Next<()>, Failure<E>> {
         if self.header.is_some()
             && self.failure.is_none()
             && self.decoder.failure.is_none()
             && !self.ended
         {
-            let result = self.consume_dense_syntax(b);
+            let result = self.consume_dense_syntax::<BATCH>(b);
             if let Err(error) = result {
                 self.failure = Some(error);
                 return Err(error);
@@ -134,10 +142,42 @@ impl<'r, 'd, R: Read, E: Copy> Stream<'r, 'd, R, E> {
         })
     }
 
-    fn consume_dense_syntax(&mut self, b: &mut Budget) -> Result<(), Failure<E>> {
+    fn consume_dense_syntax<const BATCH: bool>(
+        &mut self,
+        b: &mut Budget,
+    ) -> Result<(), Failure<E>> {
         loop {
             let window = self.framer.window();
             let published = if let Some((take, app)) = self.decoder.dense_app(window) {
+                if BATCH {
+                    let (bytes, count) = self
+                        .decoder
+                        .publish_resident_apps(
+                            window,
+                            self.framer.resident_line_bytes(),
+                            (take, app),
+                            &mut self.body_scratch,
+                            b,
+                        )
+                        .map_err(|failure| {
+                            self.decoder.failure = Some(failure);
+                            Failure::Record {
+                                failure,
+                                repeated_metadata: false,
+                            }
+                        })?;
+                    if count != 0 {
+                        self.framer.admit_run(bytes, b).map_err(Failure::Framing)?;
+                        self.decoded_records =
+                            self.decoded_records
+                                .checked_add(count)
+                                .ok_or(Failure::Framing(FrameError::Resource(
+                                    ResourceError::Counter,
+                                )))?;
+                        b.decoded_records(self.decoded_records);
+                        continue;
+                    }
+                }
                 let line = self.framer.admit_line(take, b).map_err(Failure::Framing)?;
                 self.decoder
                     .publish_dense_app(app, line, &mut self.body_scratch, b)

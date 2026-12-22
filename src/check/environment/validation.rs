@@ -33,7 +33,7 @@ pub(crate) struct State {
 }
 // Declaration entries remain unchanged.
 #[cfg(target_pointer_width = "64")]
-const _: [(); 1408 + size_of::<theorem_judgments::RootCaches>()] = [(); size_of::<State>()];
+const _: [(); 1360 + size_of::<theorem_judgments::RootCaches>()] = [(); size_of::<State>()];
 fn unsupported() -> FailureReport {
     FailureReport {
         outcome: FailureOutcome::Decline,

@@ -100,7 +100,7 @@ impl Rejection {
 }
 // Includes the exact Nat.div/Nat.mod frontiers.
 #[cfg(target_pointer_width = "64")]
-const _: [(); 1448 + std::mem::size_of::<super::theorem_judgments::RootCaches>()] =
+const _: [(); 1400 + std::mem::size_of::<super::theorem_judgments::RootCaches>()] =
     [(); std::mem::size_of::<Complete>()];
 impl Complete<State> {}
 impl<C: Consumer> Complete<C> {

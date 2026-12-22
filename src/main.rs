@@ -15,7 +15,29 @@ struct Arguments {
     reject_malformed_literals: bool,
     policy: AxiomPolicy,
     proof_threads: Option<usize>,
+    low_memory: bool,
+    memory: Option<u64>,
     file: Option<std::ffi::OsString>,
+}
+
+fn memory_size(value: &str) -> Option<u64> {
+    let (digits, unit) = match value.as_bytes().last()? {
+        b'K' => (&value[..value.len() - 1], 1 << 10),
+        b'M' => (&value[..value.len() - 1], 1 << 20),
+        b'G' => (&value[..value.len() - 1], 1 << 30),
+        b'T' => (&value[..value.len() - 1], 1u64 << 40),
+        _ => (value, 1),
+    };
+    if !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = digits.parse::<u64>().ok()?.checked_mul(unit)?;
+    let max = if cfg!(target_family = "wasm") {
+        4u64 << 30
+    } else {
+        16u64 << 30
+    };
+    (2 << 20..=max).contains(&bytes).then_some(bytes)
 }
 
 fn arguments_from(
@@ -25,6 +47,8 @@ fn arguments_from(
     let mut reject_malformed_literals = false;
     let mut policy = None;
     let mut proof_threads = None;
+    let mut low_memory = false;
+    let mut memory = None;
     let mut file = None;
     let mut positional_only = false;
     let mut args = args.into_iter().peekable();
@@ -43,7 +67,19 @@ fn arguments_from(
             }
             continue;
         }
-        if arg == "--reject-malformed-literals" && !reject_malformed_literals {
+        if arg == "--low-memory" && !low_memory {
+            low_memory = true;
+        } else if let Some(s) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--max-checker-memory="))
+        {
+            if memory
+                .replace(memory_size(s).ok_or(InputError::Arguments)?)
+                .is_some()
+            {
+                return Err(InputError::Arguments);
+            }
+        } else if arg == "--reject-malformed-literals" && !reject_malformed_literals {
             reject_malformed_literals = true;
         } else if cfg!(feature = "introspection") && arg == "--declarations" && !declarations {
             declarations = true;
@@ -72,6 +108,8 @@ fn arguments_from(
         return Err(InputError::Arguments);
     }
     Ok(Arguments {
+        memory,
+        low_memory,
         reject_malformed_literals,
         declarations,
         policy: policy.unwrap_or_default(),
@@ -123,7 +161,19 @@ fn run_main() -> i32 {
             .as_ref()
             .map(|a| (a.declarations, a.policy))
             .unwrap_or_default();
-        (new_run(declarations, policy), arguments)
+        let mut run = new_run(declarations, policy);
+        if let Ok(args) = &arguments {
+            if args.low_memory {
+                run = run.with_low_memory();
+            }
+            if let Some(limit) = args.memory {
+                run = match run.with_max_checker_memory(limit) {
+                    Ok(run) => run,
+                    Err(error) => return (new_run(declarations, policy), Err(error)),
+                };
+            }
+        }
+        (run, arguments)
     });
     let (mut run, arguments) = match setup {
         Ok(setup) => setup,

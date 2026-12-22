@@ -28,8 +28,8 @@ pub(crate) fn encode_batch_test(output: &mut impl Write) -> Result<[u8; 32], Err
     )
 }
 
-fn encode_entries(values: [(&str, u64); 23], output: &mut impl Write) -> Result<[u8; 32], Error> {
-    // Fixed profile, fixed scratch: 23 inline entries (at most 1,472 bytes),
+fn encode_entries(values: [(&str, u64); 24], output: &mut impl Write) -> Result<[u8; 32], Error> {
+    // Fixed profile, fixed scratch: 24 inline entries (at most 1,536 bytes),
     // no owned heap or runtime per-record metadata. The output destination has
     // the same fresh-artifact ownership requirements as manifest::encode.
     let entries = values.map(|(key, value)| {

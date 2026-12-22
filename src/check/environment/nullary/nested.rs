@@ -93,15 +93,7 @@ impl<'source> Environment<'source> {
         if self
             .recursors
             .last()
-            .is_some_and(|r| r.slot as usize >= recursor_start)
-            || self
-                .constructors
-                .last()
-                .is_some_and(|r| r.slot as usize >= constructor_start)
-            || self
-                .families
-                .last()
-                .is_some_and(|r| r.slot as usize >= family_start)
+            .is_some_and(|r| r.slot as usize >= family_start)
         {
             return Err(ResourceError::Invariant);
         }
@@ -182,16 +174,6 @@ impl<'source> Environment<'source> {
                 return Err(ResourceError::Invariant);
             }
         }
-        let constructor_end = self
-            .constructors
-            .len()
-            .checked_add(constructors)
-            .ok_or(ResourceError::Counter)?;
-        let family_end = self
-            .families
-            .len()
-            .checked_add(originals)
-            .ok_or(ResourceError::Counter)?;
         let recursor_end = self
             .recursors
             .len()
@@ -205,35 +187,34 @@ impl<'source> Environment<'source> {
         span(self.rules.len(), count)?;
         u32::try_from(self.entries.len()).map_err(|_| ResourceError::Counter)?;
         u32::try_from(recursor_end).map_err(|_| ResourceError::Counter)?;
-        b.grow_vec(self.constructors.owned()?, constructor_end)?;
-        b.grow_vec(self.families.owned()?, family_end)?;
         b.grow_vec(self.recursors.owned()?, recursor_end)?;
         b.grow_vec(self.rules.owned()?, rule_end)?;
+        let entries = self.entries.owned()?;
+        let recursors = self.recursors.owned()?;
+        let stored_rules = self.rules.owned()?;
         // All fallible work precedes these invisible logical appends. Only the
         // returned linear PreparedCommit can make the complete suffix visible.
         constructor_offset = 0;
         for (member, m) in metadata.iter().enumerate() {
-            let primary = self.recursors.len() as u32;
+            let primary = recursors.len() as u32;
             if member < originals {
                 for index in 0..m.rules.len() {
-                    self.constructors.owned()?.push(ConstructorRecord {
-                        slot: (constructor_start + constructor_offset + index) as u32,
-                        family: m.family,
-                        index: index as u32,
-                    });
+                    entries[constructor_start + constructor_offset + index].payload =
+                        Payload::Constructor {
+                            family: m.family,
+                            index: index as u32,
+                        };
                 }
-                self.families.owned()?.push(FamilyRecord {
-                    slot: (family_start + member) as u32,
-                    primary,
-                });
+                entries[family_start + member].payload = Payload::Inductive { primary };
                 constructor_offset += m.rules.len();
             }
             let rules = Span {
-                offset: self.rules.len() as u32,
+                offset: stored_rules.len() as u32,
                 len: m.rules.len() as u32,
             };
-            self.rules.owned()?.extend_from_slice(m.rules);
-            self.recursors.owned()?.push(RecursorRecord {
+            stored_rules.extend_from_slice(m.rules);
+            entries[recursor_start + member].payload = Payload::Recursor { index: primary };
+            recursors.push(RecursorRecord {
                 slot: (recursor_start + member) as u32,
                 family: m.family,
                 rules,

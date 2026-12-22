@@ -206,7 +206,7 @@ impl<'w> Dag<'_, '_, 'w> {
     fn conv_priority(&mut self, t: Id) -> R<Option<(u8, u32)>> {
         let (f, _) = self.parts(t);
         match self.node(f) {
-            Node::Const(ci, _) => Ok(self.k.const_view(ci)?.delta),
+            Node::Const(ci, _) => Ok(self.k.const_view(ci)?.delta()),
             _ => Ok(None),
         }
     }
@@ -249,9 +249,9 @@ impl<'w> Dag<'_, '_, 'w> {
                 // A quotient in Prop can eliminate into Type. Erasing
                 // the proof-valued major before reducing Quot.lift can
                 // equate a stuck lift with one that must compute.
-                if view.rec.is_some()
+                if view.rec().is_some()
                     || matches!(
-                        view.quot,
+                        view.quot(),
                         Some(QuotientRole::Lift | QuotientRole::Induction)
                     )
                 {
@@ -260,7 +260,7 @@ impl<'w> Dag<'_, '_, 'w> {
                     }
                     false
                 } else {
-                    view.rec.is_none() && view.quot.is_none() && view.delta.is_none()
+                    view.rec().is_none() && view.quot().is_none() && view.delta().is_none()
                 }
             }
             // A shared redex can hide a partially applied Quot.lift.
@@ -367,13 +367,13 @@ impl<'w> Dag<'_, '_, 'w> {
         };
         let view = self.k.const_view(ci)?;
         let family = view.canon;
-        let Some(ind) = view.ind else {
+        let Some(ind) = view.ind() else {
             return Ok(false);
         };
         if !ind.permissions.has_eta() || ind.nidx != 0 || params.len != ind.nparams {
             return Ok(false);
         }
-        let [rule] = ind.ctors else {
+        let [rule] = ind.ctors.rule_slice(self.k.env)? else {
             return no();
         };
         let count = rule.num_fields;
@@ -392,7 +392,7 @@ impl<'w> Dag<'_, '_, 'w> {
             let (h, args) = this.parts(t);
             if ind.nparams.checked_add(count) == Some(args.len)
                 && let Node::Const(c, _) = this.node(h)
-                && matches!(this.k.const_view(c)?.ctor, Some((parent,_)) if parent == family)
+                && matches!(this.k.const_view(c)?.ctor(), Some((parent,_)) if parent == family)
             {
                 return Ok(Some(args));
             }

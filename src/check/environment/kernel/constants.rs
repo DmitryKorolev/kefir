@@ -152,7 +152,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if li == 0 || self.const_type.contains_key(&(ci, li)) {
             return Ok(());
         }
-        let params = self.const_view(ci)?.params;
+        let span = self.const_view(ci)?.params;
+        let params = super::super::view(&self.env.names, span)?;
         if params.len() != self.li_levels(li).len() {
             return Err(ResourceError::Invariant.into());
         }
@@ -220,27 +221,16 @@ impl<'e, 'w> Kernel<'e, 'w> {
     pub(super) fn canon(&mut self, n: NameId) -> R<u32> {
         Ok(self.names.summary(n, self.b)?.canonical)
     }
-    // Stable ci/name identity is owned by the retained graph. Borrowed views
-    // belong only to this attempt and are resolved on demand through the same
-    // visible-safe-constant lookup. A missing view grants no result.
+    // All graph constant handles index rows from the same committed prefix.
     pub(super) fn const_info(&mut self, n: NameId) -> R<u32> {
         let canon = self.canon(n)?;
         if let Some(&ci) = self.const_by_canon.get(&canon) {
             return Ok(ci);
         }
         let info = self.read_const_info(n, canon)?;
-        let ci = u32::try_from(self.constant_slots.len()).map_err(|_| ResourceError::Counter)?;
-        let at = u32::try_from(self.consts.len()).map_err(|_| ResourceError::Counter)?;
-        room(self.b, &mut self.reserved, &mut self.constant_slots, 1)?;
-        self.constant_slots.push(ConstantSlot {
-            name: n,
-            epoch: 0,
-            view: NONE,
-        });
+        let ci = u32::try_from(self.consts.len()).map_err(|_| ResourceError::Counter)?;
         room(self.b, &mut self.reserved, &mut self.consts, 1)?;
         self.consts.push(info);
-        self.constant_slots[ci as usize].view = at;
-        self.constant_slots[ci as usize].epoch = self.constant_epoch;
         map_put(
             self.b,
             &mut self.reserved,
@@ -251,54 +241,49 @@ impl<'e, 'w> Kernel<'e, 'w> {
         Ok(ci)
     }
     #[inline(always)]
-    pub(super) fn const_view(&mut self, ci: u32) -> R<&CInfo<'e>> {
-        // Construction invariant: in epoch1 each completed insertion appends
-        // stable slot and dense view at the same index. Partial insertion
-        // errors terminate the attempt. Only restore separates these indices
-        // and it always installs epoch>=2; overflow discards the snapshot.
-        if self.constant_epoch == 1 {
-            return self
-                .consts
-                .get(ci as usize)
-                .ok_or(KErr::Resource(ResourceError::Invariant));
-        }
-        let slot = *self
-            .constant_slots
+    pub(super) fn const_view(&mut self, ci: u32) -> R<&CInfo> {
+        let info = self
+            .consts
             .get(ci as usize)
             .ok_or(ResourceError::Invariant)?;
-
-        if slot.epoch == self.constant_epoch {
-            return Ok(&self.consts[slot.view as usize]);
+        if info.epoch != self.constant_epoch {
+            return self.refresh_view(ci);
         }
-        self.load_const_view(ci, slot.name)
+        Ok(&self.consts[ci as usize])
     }
+    // An increasing declaration frontier preserves a committed signature.
+    // Natural recognizers and selector probes belong to the current attempt.
+    // Quotient descriptors can additionally depend on its private schema.
     #[cold]
-    fn load_const_view(&mut self, ci: u32, name: NameId) -> R<&CInfo<'e>> {
-        let canon = self.canon(name)?;
-        let info = self.read_const_info(name, canon)?;
-        let at = u32::try_from(self.consts.len()).map_err(|_| ResourceError::Counter)?;
-        room(self.b, &mut self.reserved, &mut self.consts, 1)?;
-        self.consts.push(info);
-        // Only completed lookup/allocation publishes a current-attempt view.
-        self.constant_slots[ci as usize].view = at;
-        self.constant_slots[ci as usize].epoch = self.constant_epoch;
-        Ok(&self.consts[at as usize])
+    fn refresh_view(&mut self, ci: u32) -> R<&CInfo> {
+        if self.consts[ci as usize].quot().is_some() {
+            let info = &self.consts[ci as usize];
+            self.consts[ci as usize] = self.read_const_info(info.name, info.canon)?;
+        } else {
+            let initial = self.initial_selector(self.consts[ci as usize].delta());
+            let row = &mut self.consts[ci as usize];
+            row.natop = 0;
+            row.natpred = 0;
+            if let Body::Plain { selector, .. } = &mut row.body {
+                *selector = initial;
+            }
+            row.epoch = self.constant_epoch;
+        }
+        Ok(&self.consts[ci as usize])
     }
     #[inline(always)]
-    pub(super) fn const_view_mut(&mut self, ci: u32) -> R<&mut CInfo<'e>> {
-        // The same completed-insertion invariant as const_view permits the
-        // cold index; restored epochs hydrate and then use their stamped view.
-        if self.constant_epoch == 1 {
-            return self
-                .consts
-                .get_mut(ci as usize)
-                .ok_or(KErr::Resource(ResourceError::Invariant));
-        }
+    pub(super) fn const_view_mut(&mut self, ci: u32) -> R<&mut CInfo> {
         self.const_view(ci)?;
-        let at = self.constant_slots[ci as usize].view;
-        Ok(&mut self.consts[at as usize])
+        Ok(&mut self.consts[ci as usize])
     }
-    fn read_const_info(&mut self, n: NameId, canon: u32) -> R<CInfo<'e>> {
+    fn initial_selector(&self, delta: Option<(u8, u32)>) -> Selector {
+        match delta {
+            Some((2, _)) => Selector::Unknown,
+            _ => Selector::Other,
+        }
+    }
+
+    fn read_const_info(&mut self, n: NameId, canon: u32) -> R<CInfo> {
         let env = self.env;
         let Some(sig) = env.lookup_visible(n, self.before, self.formation, self.names, self.b)?
         else {
@@ -381,32 +366,29 @@ impl<'e, 'w> Kernel<'e, 'w> {
             }
             _ => None,
         };
+        let entry = env
+            .entries
+            .get(sig.slot.ok_or(ResourceError::Invariant)? as usize)
+            .ok_or(ResourceError::Invariant)?;
         let mut info = CInfo {
             name: sig.name,
             canon,
             ty,
-            value: sig.value,
-            params: sig.parameters,
-            delta,
-            rec: None,
-            ctor: None,
-            ind: None,
+            params: entry.parameters,
+            epoch: self.constant_epoch,
             natop: 0,
             natpred: 0,
-            selector: match delta {
-                Some((2, _)) => Selector::Unknown,
-
-                _ => Selector::Other,
-            },
-            quot: match sig.kind {
-                StoredKind::Quotient(role) => Some(role),
-                _ => None,
+            body: Body::Plain {
+                value: sig.value,
+                delta,
+                selector: self.initial_selector(delta),
             },
         };
         match sig.kind {
+            StoredKind::Quotient(role) => info.body = Body::Quot(role),
             StoredKind::Signature(SignatureKind::Recursor) => {
                 if let Some(r) = env.recursor(n, self.before.min(env.len()), self.names, self.b)? {
-                    info.rec = Some(Rec {
+                    info.body = Body::Rec(Rec {
                         family: self.canon(r.family)?,
                         k: r.k,
                         eta: r.num_indices == 0
@@ -431,7 +413,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
                         cparams: r.constructor_params,
                         nidx: r.num_indices,
                         data_major: r.data_major,
-                        rules: r.rules,
+                        rules: r.rule_span,
                     });
                 }
             }
@@ -439,17 +421,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 if let Some(c) =
                     env.constructor(n, self.before.min(env.len()), self.names, self.b)?
                 {
-                    info.ctor = Some((self.canon(c.family)?, c.index));
+                    info.body = Body::Ctor((self.canon(c.family)?, c.index));
                 }
             }
             StoredKind::Signature(SignatureKind::Inductive) => {
                 if let Some(i) = env.inductive(n, self.before.min(env.len()), self.names, self.b)? {
-                    info.ind = Some(Ind {
+                    info.body = Body::Ind(Ind {
                         nparams: i.num_params,
                         nidx: i.num_indices,
                         nonrecursive: i.nonrecursive,
                         permissions: i.permissions,
-                        ctors: i.constructors,
+                        ctors: i.rule_span,
                     });
                 }
             }
@@ -466,7 +448,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let Some(ty) = info.ty else {
             return no();
         };
-        let v = self.eval_template(ty, li, params)?;
+        let v = self.eval_template(ty, li, super::super::view(&self.env.names, params)?)?;
         map_put(
             self.b,
             &mut self.reserved,
@@ -480,13 +462,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
     /// prefix leaves the answer unknown for later applications.
     pub(super) fn selector(&mut self, ci: u32, supplied: u32) -> R<Selector> {
         let info = self.const_view(ci)?;
-        if !matches!(info.selector, Selector::Unknown) {
-            return Ok(info.selector);
+        if !matches!(info.selector(), Selector::Unknown) {
+            return Ok(info.selector());
         }
-        let Some(mut body) = info.value else {
+        let Some(mut body) = info.value() else {
             return Ok(Selector::Other);
         };
-        let abbreviation = matches!(info.delta, Some((2, _)));
+        let abbreviation = matches!(info.delta(), Some((2, _)));
         // Only abbreviations can use the projection shortcut on long
         // spines. A shorter call may still fit the register window.
         if !abbreviation && supplied > SMALL_SPINE as u32 {
@@ -517,7 +499,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 _ => break Selector::Other,
             }
         };
-        self.const_view_mut(ci)?.selector = shape;
+        if let Body::Plain { selector, .. } = &mut self.const_view_mut(ci)?.body {
+            *selector = shape;
+        }
         Ok(shape)
     }
 
@@ -527,10 +511,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         let info = self.const_view(ci)?;
         let params = info.params;
-        let Some(body) = info.value else {
+        let Some(body) = info.value() else {
             return no();
         };
-        let v = self.eval_template(body, li, params)?;
+        let v = self.eval_template(body, li, super::super::view(&self.env.names, params)?)?;
         map_put(
             self.b,
             &mut self.reserved,

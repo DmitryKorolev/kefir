@@ -155,6 +155,18 @@ impl IdIndex {
         !self.frozen && u64::from(number) == self.prefix && self.prefix == self.next_slot
     }
 
+    /// Commit a contiguous sequence that started with next_dense(first).
+    /// Every row was appended at its own ordinal and was allowed to refer
+    /// only to lower ordinals. No callback or other admission can intervene.
+    pub(crate) fn insert_dense_run(&mut self, first: u32, end: u32) -> Result<(), IndexError> {
+        if !self.next_dense(first) || end <= first {
+            return Err(IndexError::SlotOrder);
+        }
+        self.prefix = u64::from(end);
+        self.next_slot = self.prefix;
+        Ok(())
+    }
+
     pub(crate) fn insert_dense(&mut self, number: u32, slot: u32) -> Result<(), IndexError> {
         if !self.next_dense(number) || number != slot {
             return Err(IndexError::SlotOrder);

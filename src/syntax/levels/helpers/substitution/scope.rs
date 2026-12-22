@@ -193,39 +193,98 @@ impl<N: LevelNames> Scope<'_, N> {
     }
 }
 
-// A separate vector keeps the hot evaluator row layout unchanged. Bit 15
-// means that the exact ordinary traversal is needed. Every other bit names
-// one distinct structured name in the input coordinator's immutable table.
+// A 16-bit support column keeps each expression small. Ordinary sets
+// fit directly. The high half of the codes names immutable wide masks.
+// A collision never replaces a mask another row may still refer to.
+// Unknown support forces the ordered scope check as before.
+const WIDE: u16 = 1 << 15;
+const UNKNOWN: u16 = u16::MAX;
+crate::resource::charged::charged! { u128 => 16 }
+
+#[derive(Default)]
+struct Supports(Vec<u128>);
+impl Supports {
+    #[inline]
+    fn expand(&self, code: u16) -> u128 {
+        if code < WIDE {
+            return u128::from(code);
+        }
+        self.0
+            .get((code - WIDE) as usize)
+            .copied()
+            .filter(|&bits| bits != 0)
+            .unwrap_or(u128::MAX)
+    }
+    fn encode_wide(&mut self, bits: u128) -> u16 {
+        // Only 127 names are tracked. Bit 127 always forces a walk.
+        if bits >> 127 != 0 {
+            return UNKNOWN;
+        }
+        let high = (bits >> 64) as u64;
+        let folded = bits as u64 ^ (high ^ (high >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        let index = ((folded ^ (folded >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 49) as u16;
+        let Some(entry) = self.0.get_mut(index as usize) else {
+            return UNKNOWN;
+        };
+        if *entry != 0 && *entry != bits {
+            return UNKNOWN;
+        }
+        *entry = bits;
+        WIDE | index
+    }
+    #[inline]
+    fn join(&mut self, a: u16, c: u16) -> u16 {
+        let mask = a | c;
+        if mask < WIDE || a == c || a == 0 || c == 0 {
+            return mask;
+        }
+        self.encode_wide(self.expand(a) | self.expand(c))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct OriginalScopeSummary {
-    parameters: [u32; 15],
+    parameters: [[u32; 32]; 4],
     used: usize,
     levels: Vec<u16>,
     expressions: Vec<u16>,
+    supports: Supports,
 }
 impl OriginalScopeSummary {
-    const UNKNOWN: u16 = 1 << 15;
     pub(crate) fn bytes(&self) -> u64 {
         (self.levels.capacity() as u64 + self.expressions.capacity() as u64) * 2
+            + self.supports.0.capacity() as u64 * 16
     }
-    fn known(&self, canonical: u32) -> u16 {
-        self.parameters[..self.used]
+    fn known(&self, canonical: u32) -> u128 {
+        self.parameters.as_flattened()[..self.used]
             .iter()
             .position(|&id| id == canonical)
             .map_or(0, |i| 1 << i)
     }
-    fn record(&mut self, canonical: u32) -> u16 {
-        let bit = self.known(canonical);
-        if bit != 0 {
-            return bit;
+    fn record(&mut self, canonical: u32, b: &mut Budget) -> Result<u16, ResourceError> {
+        let mut bit = self.known(canonical);
+        if bit == 0 {
+            if self.used == 127 {
+                return Ok(UNKNOWN);
+            }
+            bit = 1 << self.used;
+            self.parameters.as_flattened_mut()[self.used] = canonical;
+            self.used += 1;
         }
-        if self.used == self.parameters.len() {
-            return Self::UNKNOWN;
+        if bit < u128::from(WIDE) {
+            return Ok(bit as u16);
         }
-        let slot = self.used;
-        self.parameters[slot] = canonical;
-        self.used += 1;
-        1 << slot
+        if self.supports.0.is_empty() {
+            let count = usize::from(WIDE - 1);
+            if !b.has_storage_headroom(count as u64 * 16) || !b.has_work_headroom(count as u64 + 1)
+            {
+                return Ok(UNKNOWN);
+            }
+            b.charge_work(count as u64)?;
+            b.grow_vec(&mut self.supports.0, count)?;
+            self.supports.0.resize(count, 0);
+        }
+        Ok(self.supports.encode_wide(bit))
     }
     fn level(
         &mut self,
@@ -236,7 +295,7 @@ impl OriginalScopeSummary {
     ) -> Result<u16, ResourceError> {
         let end = id.slot() as usize + 1;
         if end > levels.len() {
-            return Ok(Self::UNKNOWN);
+            return Ok(UNKNOWN);
         }
         if end > self.levels.len() {
             b.charge_work((end - self.levels.len()) as u64)?;
@@ -247,13 +306,15 @@ impl OriginalScopeSummary {
                     self.levels
                         .get(x.slot() as usize)
                         .copied()
-                        .unwrap_or(Self::UNKNOWN)
+                        .unwrap_or(UNKNOWN)
                 };
                 let mask = match levels.get(id, b)?.kind() {
                     LevelKind::Zero => 0,
                     LevelKind::Succ(x) => previous(x),
-                    LevelKind::Max(x, y) | LevelKind::IMax(x, y) => previous(x) | previous(y),
-                    LevelKind::Param(n) => self.record(names.summary(n, b)?.canonical),
+                    LevelKind::Max(x, y) | LevelKind::IMax(x, y) => {
+                        self.supports.join(previous(x), previous(y))
+                    }
+                    LevelKind::Param(n) => self.record(names.summary(n, b)?.canonical, b)?,
                 };
                 self.levels.push(mask);
             }
@@ -268,7 +329,7 @@ impl OriginalScopeSummary {
         params: &[NameId],
         roots: &[ExprId],
         b: &mut Budget,
-    ) -> Result<u32, ResourceError> {
+    ) -> Result<u128, ResourceError> {
         if exprs.is_renumbered() || params.is_empty() {
             return Ok(0);
         }
@@ -290,28 +351,32 @@ impl OriginalScopeSummary {
                     self.expressions
                         .get(id.slot() as usize)
                         .copied()
-                        .unwrap_or(Self::UNKNOWN)
+                        .unwrap_or(UNKNOWN)
                 };
                 let mask = if !row.has_param() {
                     0
                 } else if let Some((x, y)) = row.application_operands(b) {
-                    child(x) | child(y)
+                    self.supports.join(child(x), child(y))
                 } else {
                     match row.kind(exprs, levels, b)? {
                         ExprKind::Sort(l) => self.level(l, levels, names, b)?,
                         ExprKind::Constant(_, ls) => {
                             let mut set = 0;
                             for &l in ls {
-                                set |= self.level(l, levels, names, b)?;
+                                let s = self.level(l, levels, names, b)?;
+                                set = self.supports.join(set, s);
                             }
                             set
                         }
                         ExprKind::Pi(_, x, y, _)
                         | ExprKind::Lambda(_, x, y, _)
-                        | ExprKind::App(x, y) => child(x) | child(y),
-                        ExprKind::Let(_, x, y, z, _) => child(x) | child(y) | child(z),
+                        | ExprKind::App(x, y) => self.supports.join(child(x), child(y)),
+                        ExprKind::Let(_, x, y, z, _) => {
+                            let p = self.supports.join(child(x), child(y));
+                            self.supports.join(p, child(z))
+                        }
                         ExprKind::MData(_, x) | ExprKind::Projection(_, _, x) => child(x),
-                        _ => Self::UNKNOWN,
+                        _ => UNKNOWN,
                     }
                 };
                 self.expressions.push(mask);
@@ -321,13 +386,13 @@ impl OriginalScopeSummary {
         for &n in params {
             allowed |= self.known(names.summary(n, b)?.canonical);
         }
-        Ok(u32::from(allowed))
+        Ok(allowed)
     }
     #[inline]
-    fn covered(&self, allowed: u32, id: u32) -> bool {
+    fn covered(&self, allowed: u128, id: u32) -> bool {
         self.expressions
             .get(id as usize)
-            .is_some_and(|&s| u32::from(s) & !allowed == 0)
+            .is_some_and(|&s| self.supports.expand(s) & !allowed == 0)
     }
 }
 impl Expressions {

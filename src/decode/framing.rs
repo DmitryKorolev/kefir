@@ -88,6 +88,31 @@ impl<'a, R: Read> Framer<'a, R> {
         &self.chunk[self.pos..self.end.min(self.pos.saturating_add(self.record_limit))]
     }
 
+    /// An LF-terminated record at most this long needs no record growth.
+    pub(crate) fn resident_line_bytes(&self) -> usize {
+        self.record_limit.min(self.record.capacity())
+    }
+
+    /// Each line in this prefix was individually matched through LF in the
+    /// current window and fits the record allocation. Refill already charged
+    /// the full chunk. No record can fail its physical admission in this run.
+    pub(crate) fn admit_run(&mut self, bytes: usize, b: &mut Budget) -> Result<(), FrameError> {
+        debug_assert!(bytes > 0 && bytes <= self.window().len());
+        self.record.clear();
+        self.advance_admitted(bytes, b)
+    }
+
+    #[inline]
+    fn advance_admitted(&mut self, take: usize, b: &mut Budget) -> Result<(), FrameError> {
+        self.admitted = self
+            .admitted
+            .checked_add(take as u64)
+            .ok_or(ResourceError::Counter)?;
+        b.admitted_input(self.admitted);
+        self.pos += take;
+        Ok(())
+    }
+
     /// Called only after a complete LF-terminated record matched in window().
     /// Preserve admission and the original record-buffer allocation failure point.
     pub(crate) fn admit_line(&mut self, take: usize, b: &mut Budget) -> Result<&[u8], FrameError> {
@@ -105,12 +130,7 @@ impl<'a, R: Read> Framer<'a, R> {
         b: &mut Budget,
     ) -> Result<(), FrameError> {
         if crate::resource::traced!("framing.limit", (take, remaining), { take > remaining }) {
-            self.pos += remaining;
-            self.admitted = self
-                .admitted
-                .checked_add(remaining as u64)
-                .ok_or(ResourceError::Counter)?;
-            b.admitted_input(self.admitted);
+            self.advance_admitted(remaining, b)?;
             return Err(ResourceError::RecordBytes.into());
         }
         let required = self
@@ -120,13 +140,7 @@ impl<'a, R: Read> Framer<'a, R> {
             .ok_or(ResourceError::Counter)?;
         // This in-cap span was inspected by framing, unlike untouched
         // read-ahead. Account it even if allocating its retained copy fails.
-
-        self.admitted = self
-            .admitted
-            .checked_add(take as u64)
-            .ok_or(ResourceError::Counter)?;
-        b.admitted_input(self.admitted);
-        self.pos += take;
+        self.advance_admitted(take, b)?;
         b.grow_vec(&mut self.record, required)?;
         Ok(())
     }

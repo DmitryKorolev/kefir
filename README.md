@@ -78,7 +78,8 @@ answers mean, and how it computes.
   substitution-based checker, which can also reject.
 - **Variables under binders are reused.** Going under a binder, the evaluator
   names the new variable by its type and binder depth, so the same binder met
-  again yields the same variable and the work done under it is found again.
+  again can reuse earlier work. The variable stays reserved until the checker
+  finishes reducing the inferred type of the body.
 - **Proof arguments are not compared.** When two applications of the same
   function are compared, an argument whose type is a proposition is skipped,
   since any two proofs of a proposition are equal. Which arguments are proofs
@@ -91,10 +92,9 @@ answers mean, and how it computes.
   the form "if these arguments are these constructors, the call is this field,
   this argument or this recursive call", and applies them instead of unfolding
   while they match. Nothing is keyed by name.
-- **Work carries over between declarations, within 20 MiB.** Lean's kernel
-  starts each declaration with empty caches. kefir keeps up to 20 MiB of
-  evaluator state from one declaration to the next, and recognizes a theorem
-  whose statement and proof repeat one already checked.
+- **Workers reuse checked results.** Each worker can retain up to 256 MiB
+  of evaluator state across declarations when its budget permits. The
+  low-memory policy limits this cache to 20 MiB.
 - **Caches are small and forgetful.** Most caches are fixed-size tables of at
   most 2¹⁹ slots that overwrite on collision, so a large input pays memory only
   where kefir must remember exactly. Every cache states which results it holds
@@ -212,8 +212,8 @@ does not identify the policy.
 ### WebAssembly
 
 kefir also builds for `wasm32-wasip1` and runs under Node.js's WASI on one thread.
-It checks with the same code and charges the same resource budgets as the native
-build, so its reports differ only in the build identity. It needs the target's
+It uses the low-memory policy and can report different storage and work
+charges from a parallel native run. It needs the target's
 standard library and Node.js 24 (tested with 24.16):
 
 ```sh
@@ -236,8 +236,21 @@ exits 1 while retaining the `input_error` report. Without the flag it exits
 
 ## Resource limits
 
-Resource budgets are part of checking and are fixed in this release. Exhausting a budget
-declines; it never accepts or rejects.
+Native checking streams the input by default. Each worker may retain
+up to 256 MiB of checked state when its budget has room. Use
+`--low-memory` to keep the smaller cache policy. On Linux this also
+enables a pre-scan for regular files of at least 640 MiB so checked
+proof pages can be released. This trades extra work for lower peak RSS.
+
+`--max-checker-memory=SIZE` limits managed storage, including worker
+caches and report buffers. It excludes pre-scan scratch, stacks and
+allocator overhead. It does not cap process RSS. Use bytes or
+a binary suffix such as `512M` or `8G` (uppercase K, M, G, T).
+The minimum is 2 MiB. The maximum and default are 16 GiB on native
+builds and 4 GiB on WASI, which always uses the smaller cache policy.
+An invalid size is an input error. A check that exhausts its budget
+declines. The resource profile identifies the mode and limit.
+
 
 - **Stack:** Native checking reserves 2 GiB of virtual address space for the
   checking thread and for each proof worker. Physical memory use depends on
