@@ -557,6 +557,32 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     }
                 }
             };
+            // In the contextual theorem witness only, try the final
+            // mandatory judgment first. A closed residual Pi cannot read
+            // the preceding argument. Neither check may be skipped on
+            // success, and only a completed refutation can reject.
+            if check && self.refute_body && i == 1 {
+                let body = self.exprs.get(pi.body, self.b)?;
+                if body.loose_range() == 0
+                    && let Some((dom, body)) = body.pi_operands(self.exprs, self.b)?
+                {
+                    let last = ExprId::from_stored_original(args[0]);
+                    let tail = Clo {
+                        dom,
+                        body,
+                        env: 0,
+                        li: pi.li,
+                    };
+                    let value = self.check_applied_argument(last, env, tail)?;
+                    self.check_applied_argument(a, env, pi)?;
+                    let value = match value {
+                        Some(v) => v,
+                        None => self.thunk(last, env, li)?,
+                    };
+                    let tail = self.eval(pi.body, 0, pi.li)?;
+                    return self.instantiate(tail, value);
+                }
+            }
             let checked_value = if check {
                 self.check_applied_argument(a, env, pi)?
             } else {

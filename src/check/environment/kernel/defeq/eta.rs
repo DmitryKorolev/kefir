@@ -250,16 +250,21 @@ impl<'e, 'w> Kernel<'e, 'w> {
             if rule.num_fields == 0 {
                 return Ok(true);
             }
-            // A fully applied family with no term parameters has no free
-            // term locals. This completed result is scoped to the query's
-            // fixed environment and universe instance, across its binders.
-            let key = (ci, li);
-            let args_empty = ind.nparams == 0;
-            if args_empty {
-                self.b.charge_work(1)?;
-                if memo.contains_key(&key) {
-                    return Ok(true);
-                }
+            // A parameter-free family is closed at its exact instance.
+            // Otherwise use the immutable WHNF handle, including every
+            // applied argument. No values are recycled in this query.
+            // Keep the two key spaces disjoint even if handle limits grow.
+            if ci == NONE {
+                return no();
+            }
+            let key = if ind.nparams == 0 {
+                (ci, li)
+            } else {
+                (NONE, ty)
+            };
+            self.b.charge_work(1)?;
+            if memo.contains_key(&key) {
+                return Ok(true);
             }
             let constructor = self.const_info(rule.constructor)?;
             let instance = self.rebind_instance(constructor, li)?;
@@ -287,10 +292,8 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     telescope = self.instantiate(pi, local)?;
                 }
             }
-            if args_empty {
-                self.b.charge_work(1)?;
-                map_put(self.b, reserved, memo, key, ())?;
-            }
+            self.b.charge_work(1)?;
+            map_put(self.b, reserved, memo, key, ())?;
             Ok(true)
         })();
         while self.binders.len() > start_binders {
