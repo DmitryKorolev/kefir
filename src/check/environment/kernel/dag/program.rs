@@ -106,6 +106,11 @@ impl Dag<'_, '_, '_> {
         loop {
             let end = start + ends.trailing_zeros() as usize + 1;
             ends &= ends - 1;
+            if ends != 0 && end >= pc + 3 && self.matches_domain(pc, end, args, checked) {
+                checked += 1;
+                pc = end;
+                continue;
+            }
             // Only literals and argument indices can stand alone.
             let value = if end == pc + 1 {
                 self.operand(self.h.code[pc], args)
@@ -120,6 +125,38 @@ impl Dag<'_, '_, '_> {
             checked += 1;
             pc = end;
         }
+    }
+
+    // Compare this compiled domain with a completed intrinsic type,
+    // never a provisional known type. A single constant-headed call
+    // has no prefix, reduction, projection, binder or hidden immediate.
+    // All indexed operands precede the argument being checked. Exact
+    // graph IDs include the universe instance and all captured values.
+    fn matches_domain(&self, pc: usize, end: usize, args: Args, checked: u32) -> bool {
+        let code = &self.h.code[pc..end];
+        let n = code.len() - 2;
+        if code[n + 1] != (CALL | n as u32) {
+            return false;
+        }
+        let ty = self.info(self.arg(args, checked)).ty();
+        if ty == NONE {
+            return false;
+        }
+        let Node::App(head, actual, _) = self.node(ty) else {
+            return false;
+        };
+        if actual.len as usize != n
+            || code[0] != head
+            || !matches!(self.node(head), Node::Const(..))
+        {
+            return false;
+        }
+        for (i, &op) in code[1..=n].iter().enumerate() {
+            if op >= CALL || self.operand(op, args) != self.arg(actual, i as u32) {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]

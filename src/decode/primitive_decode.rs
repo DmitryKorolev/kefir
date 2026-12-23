@@ -218,7 +218,15 @@ impl Decoder {
         self.expressions.discard_since(mark, b)?;
         self.levels.discard_since(levels, b)?;
         self.levels.restore_original_scope(scope);
-        self.names.discard_since(names, b)
+        self.names.discard_since(names, b)?;
+        // No worker views survive the join. Only retire capacity after
+        // all three original tables are back at this proof's frontier.
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", target_pointer_width = "64")
+        ))]
+        self.expressions.retire_repair_suffix(b)?;
+        Ok(())
     }
 
     /// Read-only original syntax access for the owning semantic validator.

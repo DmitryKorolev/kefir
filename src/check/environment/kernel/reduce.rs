@@ -1,6 +1,7 @@
 //! Checked reductions for lets, naturals, quotients and recursors.
 
 use super::*;
+mod powers;
 
 /// Probe hooks: no-ops outside introspection builds.
 #[inline(always)]
@@ -465,6 +466,13 @@ impl<'e, 'w> Kernel<'e, 'w> {
         };
         let (a, c) = (args[0], args[1]);
         self.recycle(args)?;
+        // The caller has authenticated this Boolean predicate. Unknown
+        // shape or overlapping intervals still require the literal path.
+        if let Some(equality) = pred
+            && let Some(result) = self.compare_power_terms(a, c, equality, lazy)?
+        {
+            return self.predicate_answer(result);
+        }
         let Some(x) = self.nat_value_in(a, lazy)? else {
             probe_fold(3);
             return Ok(None);

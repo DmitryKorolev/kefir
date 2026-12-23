@@ -823,6 +823,14 @@ impl Expressions {
         self.bytes.truncate(mark.bytes);
         Ok(())
     }
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
+    pub(crate) fn retire_repair_suffix(&mut self, b: &mut Budget) -> Result<(), ResourceError> {
+        self.nodes.retire_repair_suffix(b)
+    }
+
     pub(crate) fn resolve_slot(
         &self,
         slot: u32,

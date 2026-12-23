@@ -21,8 +21,26 @@ kefir accepted all 56 archived [Alpöge–Anonymous–Claude solution exports](h
 and the [Beal solution export](https://math.mit.edu/~drew/beal/).
 All 57 reports listed only `propext`, `Quot.sound` and `Classical.choice`.
 
+kefir accepted all 1,044,230 declarations in the
+[Fermat’s Last Theorem solution export](https://math.mit.edu/~drew/flt/)
+with the same three axioms.
+
 Acceptance is relative to the axioms the report lists. It does not establish that
 a theorem states the intended claim or that its assumptions are justified.
+
+## Benchmarks
+
+### Fermat’s Last Theorem
+
+We checked the 37.76 GB export once per thread count on an eight-vCPU
+AMD EPYC 7643 Linux VM using a native PGO build and the default 16 GiB
+managed memory limit. Wall time includes reading the compressed filesystem.
+The checker used 64 ranges per worker on this export.
+
+| Proof threads | Wall time | User instructions | Peak RSS |
+| ---: | ---: | ---: | ---: |
+| 4 | 35m 14s | 13.41 T | 13.24 GiB |
+| 8 | 28m 23s | 13.62 T | 13.41 GiB |
 
 ## What it does differently
 

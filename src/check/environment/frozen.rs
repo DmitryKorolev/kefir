@@ -160,10 +160,31 @@ fn reflection(
     )
 }
 
+fn passes_for(n: usize, rows: usize) -> usize {
+    let mut passes = 2;
+    while n > 1 && passes < 64 && rows / n / (2 * passes) >= 1 << 20 {
+        passes *= 2;
+    }
+    passes
+}
+
+// Use paired forward and reverse passes. Reflecting a lane twice
+// restores it, so the same mapping identifies the owner during repair.
+fn reflect(pass: usize, lane: usize, n: usize) -> usize {
+    if pass & 1 == 0 { lane } else { n - 1 - lane }
+}
+
+fn ranges(cuts: &[usize], lane: usize, n: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    (0..(cuts.len() - 1) / n).map(move |pass| {
+        let part = pass * n + reflect(pass, lane, n);
+        cuts[part]..cuts[part + 1]
+    })
+}
+
 // Merge the lane's contiguous ranges with a sparse, strided list in
 // source order. This keeps every worker's declaration frontier monotone.
 fn assigned(
-    ranges: [std::ops::Range<usize>; 2],
+    ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
     reflections: &[u32],
     lane: usize,
     workers: usize,
@@ -193,6 +214,30 @@ fn assigned(
 }
 
 impl Pending {
+    // Physical expression ends increase with the source only in
+    // streaming mode. A job ending earlier cannot see both roots.
+    // This selects a candidate, never an authority for a proof.
+    fn first_owner(
+        &self,
+        newest: u32,
+        parameters: usize,
+        b: &mut Budget,
+    ) -> Result<Option<&Job>, ResourceError> {
+        if self.jobs.last().is_none_or(|j| newest >= j.expr_end) {
+            return Ok(None);
+        }
+        let search = u64::from(usize::BITS - self.jobs.len().leading_zeros()) + 2;
+        if !b.work_quote_fits(search + 1 + parameters as u64)? {
+            return Ok(None);
+        }
+        b.charge_work(search)?;
+        let start = self.jobs.partition_point(|j| j.expr_end <= newest);
+        self.jobs
+            .get(start)
+            .map(Some)
+            .ok_or(ResourceError::Invariant)
+    }
+
     pub(super) fn submit(
         &mut self,
         env: &Environment,
@@ -216,26 +261,49 @@ impl Pending {
         let slot = (request.ty.slot().wrapping_mul(0x9e37_79b9) >> 16) as usize;
         // A dependency always points backwards. A later body may assume its
         // earlier formation only if the complete batch eventually checks.
+        let body = request.value.ok_or(ResourceError::Invariant)?;
         let mut formed_by = None;
-        if let Some(donor) = self
+        let direct = self
             .statements
             .get(slot)
             .copied()
-            .and_then(std::num::NonZeroU32::new)
-        {
-            let older = self
-                .jobs
-                .get((donor.get() - 1) as usize)
-                .ok_or(ResourceError::Invariant)?;
-            if older.ty == request.ty {
-                let previous = older.request(env).ok_or(ResourceError::Invariant)?;
-                b.charge_work(1 + request.parameters.len() as u64)?;
-                if previous.kind == request.kind && previous.parameters == request.parameters {
-                    if previous.value == request.value {
-                        return Ok(());
-                    }
-                    formed_by = Some(donor);
+            .and_then(std::num::NonZeroU32::new);
+        // Submission only queues safe singleton declarations. A matching
+        // body shares the earlier mandatory job, never its verdict. Only
+        // the direct statement bucket can supply a type-only dependency.
+        for fallback in [false, true] {
+            let older = if fallback {
+                if work.expressions.is_renumbered() {
+                    break;
                 }
+                let root = request.ty.slot().max(body.slot());
+                let Some(first) = self.first_owner(root, request.parameters.len(), b)? else {
+                    break;
+                };
+                if first.body != body {
+                    break;
+                }
+                first
+            } else {
+                let Some(id) = direct else { continue };
+                self.jobs
+                    .get(id.get() as usize - 1)
+                    .ok_or(ResourceError::Invariant)?
+            };
+            if older.ty != request.ty {
+                continue;
+            }
+            let previous = older.request(env).ok_or(ResourceError::Invariant)?;
+            b.charge_work(1 + request.parameters.len() as u64)?;
+            if previous.kind == request.kind
+                && previous.safety == Safety::Safe
+                && previous.all == [previous.name]
+                && previous.parameters == request.parameters
+            {
+                if older.body == body {
+                    return Ok(());
+                }
+                formed_by = direct;
             }
         }
         b.charge_work(bytes::<Authorities>() as u64)?;
@@ -276,7 +344,7 @@ impl Pending {
                 universes,
                 name: request.name,
                 ty: request.ty,
-                body: request.value.ok_or(ResourceError::Invariant)?,
+                body,
             },
             b,
         )?;
@@ -328,9 +396,17 @@ impl Pending {
         } else {
             threads.min(self.jobs.len())
         };
-        let parts = n.checked_mul(2)?;
+        // Additional cuts are useful only on long histories. Keep
+        // coarse ranges so one lane can reuse adjacent proof graphs.
+        let rows = self.jobs.last()?.scheduling_rows as usize;
+        let passes = passes_for(n, rows);
+        let parts = n.checked_mul(passes)?;
         let cuts = parts.checked_add(1)?;
-        // Each worker has two boundary entries, one result and one join handle.
+        // Budget all boundaries and the extra partition searches.
+        if passes > 2 {
+            let work = (passes - 2) * n * (1 + self.jobs.len().ilog2() as usize);
+            b.charge_work(work as u64).ok()?;
+        }
         // Reserve the control tables before splitting the remaining worker budgets.
         let control = cuts
             .checked_mul(bytes::<usize>())?
@@ -383,18 +459,10 @@ impl Pending {
                 let handle = std::thread::Builder::new()
                     .stack_size(kernel::CHECK_STACK)
                     .spawn_scoped(scope, move || {
-                        let late = parts - 1 - id;
                         self.worker(
-                            assigned(
-                                [
-                                    boundaries[id]..boundaries[id + 1],
-                                    boundaries[late]..boundaries[late + 1],
-                                ],
-                                &self.reflections,
-                                id,
-                                n,
-                                |i| self.jobs[i].reflection.is_some(),
-                            ),
+                            assigned(ranges(boundaries, id, n), &self.reflections, id, n, |i| {
+                                self.jobs[i].reflection.is_some()
+                            }),
                             env,
                             syntax,
                             budget,
@@ -451,14 +519,16 @@ impl Pending {
         let mut env = Environment::default();
         let last_part = boundaries.len() - 2;
         let mut part = last_part;
+        let n = workers.len();
+        let mut lane = reflect(part / n, part % n, n);
         for (index, job) in self.jobs.iter().enumerate().rev() {
             while part > 0 && index < boundaries[part] {
                 part -= 1;
+                lane = reflect(part / n, part % n, n);
             }
-            let owner = job.reflection.map_or_else(
-                || part.min(last_part - part),
-                |slot| (slot.get() as usize - 1) % workers.len(),
-            );
+            let owner = job
+                .reflection
+                .map_or_else(|| lane, |slot| (slot.get() as usize - 1) % workers.len());
             let last = &mut workers[owner].1;
             if last.last().copied() != Some(u32::try_from(index).ok()?) {
                 continue;

@@ -37,9 +37,15 @@ pub(super) struct Heap {
 }
 
 impl Stored {
-    // Headroom for the next doubled directory when considering retention.
+    // Leave room for the largest single growth while deciding on retention.
     // The actual growth remains independently charged by Directory / map_put.
     pub(in super::super) fn replacement(&self) -> u64 {
+        // An arena vector charges the additional logical capacity on
+        // doubling. Hash tables charge the whole replacement. Count the
+        // next doubling even when there is room in this allocation.
+        fn grow<T: crate::resource::charged::Charged>(xs: &[T]) -> u64 {
+            logical(xs.len()) as u64 * crate::resource::charged::bytes::<T>() as u64
+        }
         let h = &self.h;
         let mut bytes =
             (2 * h.source.slots.len() as u64 * Exact::SLOT as u64).max(h.contexts.replacement());
@@ -50,8 +56,13 @@ impl Stored {
         }
         // Adjacent applications and bindings have no directory entry.
         // Size the next replacement from the actual slots.
-        bytes = bytes.max(h.index.replacement_bytes());
         bytes
+            .max(h.index.replacement_bytes())
+            .max(grow(&h.rows))
+            .max(grow(&h.envs))
+            .max(grow(&h.edges))
+            .max(grow(&h.code))
+            .max(grow(&h.domains))
     }
 }
 
@@ -130,16 +141,16 @@ impl Dag<'_, '_, '_> {
     }
 
     #[inline]
-    fn publish(&mut self, entry: Option<(usize, u32)>, node: Node) -> R<Id> {
+    fn publish(&mut self, entry: Option<(u32, usize, u32)>, node: Node) -> R<Id> {
         if self.h.rows.len() >= (TYPED_BIT - 1) as usize {
             return no();
         }
         let id = self.h.rows.len() as Id;
         room(self.k.b, &mut self.reserved, &mut self.h.rows, 1)?;
-        if let Some((at, hash)) = entry {
+        if let Some((owner, at, hash)) = entry {
             self.h
                 .index
-                .insert(at, hash, id + 1, self.k.b, &mut self.reserved)?;
+                .insert(owner, at, hash, id + 1, self.k.b, &mut self.reserved)?;
         }
         self.h.rows.push(Row { node, info: EMPTY });
         Ok(id)
@@ -147,24 +158,28 @@ impl Dag<'_, '_, '_> {
 
     #[inline]
     pub(super) fn mk(&mut self, n: Node) -> R<Id> {
-        let hash = match n {
-            Node::Var(rank, ty) => fingerprint([0, rank, ty]),
-            Node::Sort(l) => fingerprint([1, l.slot()]),
-            Node::Const(ci, li) => fingerprint([2, ci, li]),
-            Node::Lam(d, s) => fingerprint([3, d, s.body.slot(), s.env, s.li]),
-            Node::Pi(d, s) => fingerprint([4, d, s.body.slot(), s.env, s.li]),
-            Node::Fun(d, s) => fingerprint([5, d, s.body.slot(), s.env, s.li]),
-            Node::Let(t, s) => fingerprint([6, t, s.body.slot(), s.env, s.li]),
-            Node::Proj(ci, i, x) => fingerprint([7, ci, i, x]),
-            Node::Lit(e) => fingerprint([8, e.slot()]),
-            Node::Small(a, b) => fingerprint([11, a, b]),
-            Node::Ascribed(ty, x) => fingerprint([12, ty, x]),
+        let (owner, hash) = match n {
+            Node::Var(rank, ty) => (ty, fingerprint([0, rank, ty])),
+            Node::Sort(l) => (0, fingerprint([1, l.slot()])),
+            Node::Const(ci, li) => (0, fingerprint([2, ci, li])),
+            Node::Lam(d, s) => (d, fingerprint([3, d, s.body.slot(), s.env, s.li])),
+            Node::Pi(d, s) => (d, fingerprint([4, d, s.body.slot(), s.env, s.li])),
+            Node::Fun(d, s) => (d, fingerprint([5, d, s.body.slot(), s.env, s.li])),
+            Node::Let(t, s) => (t, fingerprint([6, t, s.body.slot(), s.env, s.li])),
+            Node::Proj(ci, i, x) => (x, fingerprint([7, ci, i, x])),
+            Node::Lit(e) => (0, fingerprint([8, e.slot()])),
+            Node::Small(a, b) => (0, fingerprint([11, a, b])),
+            Node::Ascribed(ty, x) => (ty.max(x), fingerprint([12, ty, x])),
             // Applications must compare the actual edges, never their offsets.
             Node::App(..) => return no(),
         };
-        match self.h.index.probe(hash, |word| self.node(word - 1) == n) {
+        match self
+            .h
+            .index
+            .probe(owner, hash, |word| self.node(word - 1) == n)
+        {
             Probe::Found(word) => Ok(word - 1),
-            Probe::Vacant(at) => self.publish(Some((at, hash)), n),
+            Probe::Vacant(at) => self.publish(Some((owner, at, hash)), n),
         }
     }
 
@@ -248,13 +263,16 @@ impl Dag<'_, '_, '_> {
                 return Ok(adjacent);
             }
             let hash = fingerprint([9, fold, len]);
-            let probe = self.h.index.probe(hash, |word| same(word - 1));
+            let probe = self
+                .h
+                .index
+                .probe(adjacent - 1, hash, |word| same(word - 1));
             if extra.get() != 0 {
                 self.k.steps_by(extra.get())?;
             }
             match probe {
                 Probe::Found(word) => return Ok(word - 1),
-                Probe::Vacant(at) => Some((at, hash)),
+                Probe::Vacant(at) => Some((adjacent - 1, at, hash)),
             }
         };
         let span = match tail {
@@ -322,11 +340,9 @@ impl Dag<'_, '_, '_> {
             return Ok(env + 1);
         }
         let hash = fingerprint([10, env, x]) | ENV;
-        let at = match self
-            .h
-            .index
-            .probe(hash, |id| self.h.envs[(id - 1) as usize] == (env, x))
-        {
+        let at = match self.h.index.probe(env.max(x), hash, |id| {
+            self.h.envs[(id - 1) as usize] == (env, x)
+        }) {
             Probe::Found(id) => return Ok(id),
             Probe::Vacant(at) => at,
         };
@@ -337,7 +353,7 @@ impl Dag<'_, '_, '_> {
         room(self.k.b, &mut self.reserved, &mut self.h.envs, 1)?;
         self.h
             .index
-            .insert(at, hash, id, self.k.b, &mut self.reserved)?;
+            .insert(env.max(x), at, hash, id, self.k.b, &mut self.reserved)?;
         self.h.envs.push((env, x));
         Ok(id)
     }

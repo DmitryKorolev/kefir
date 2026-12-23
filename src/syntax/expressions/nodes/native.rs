@@ -3,9 +3,9 @@
 //! One contiguous array addressed through a raw pointer, so a read is a bounds
 //! check and an index whichever memory holds it:
 //! - streaming mode allocates from the global allocator and grows like a `Vec`:
-//!   on macOS a private reservation can take over after 1 MiB;
+//!   on macOS and 64-bit Linux a private reservation can take over after 1 MiB;
 //!   on 64-bit Windows reserve at 16 MiB and commit on demand.
-//!   All paths keep the same doubling and logical charges;
+//!   Streaming reservations can grow in place beyond 8 GiB;
 //! - renumbered mode uses one reservation of address space ([`Region`]) that
 //!   never moves. Its rows below `len` include export rows not yet decoded and
 //!   alignment gaps; they read as zero rows and no valid id names them.
@@ -16,7 +16,10 @@
 //! generated base that are not yet decoded. `has_room` compares the physical
 //! length against `limit` (logical capacity plus gap), so an append costs the
 //! same comparison in both modes.
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", target_pointer_width = "64")
+))]
 mod reservation;
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod windows;
@@ -43,7 +46,10 @@ pub(in crate::syntax::expressions) struct Nodes {
     limit: usize,
     #[cfg(target_os = "linux")]
     region: Option<Region>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
     reservation: Option<reservation::Reservation>,
     #[cfg(all(windows, target_pointer_width = "64"))]
     reservation: Option<windows::Reservation>,
@@ -66,7 +72,10 @@ impl Default for Nodes {
             limit: 0,
             #[cfg(target_os = "linux")]
             region: None,
-            #[cfg(any(target_os = "macos", all(windows, target_pointer_width = "64")))]
+            #[cfg(any(
+                target_os = "macos",
+                all(any(target_os = "linux", windows), target_pointer_width = "64")
+            ))]
             reservation: None,
         }
     }
@@ -94,6 +103,8 @@ impl Nodes {
             gap: len,
             limit: len,
             region: Some(region),
+            #[cfg(target_pointer_width = "64")]
+            reservation: None,
         })
     }
     #[cfg(target_os = "linux")]
@@ -106,6 +117,10 @@ impl Nodes {
     }
     #[cfg(target_os = "linux")]
     fn mapped(&self) -> bool {
+        #[cfg(target_pointer_width = "64")]
+        if self.reservation.is_some() {
+            return true;
+        }
         self.region.is_some()
     }
     #[cfg(any(target_os = "macos", all(windows, target_pointer_width = "64")))]
@@ -170,7 +185,10 @@ impl Nodes {
         if self.try_windows_reservation(rows)? {
             return Ok(());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", target_pointer_width = "64")
+        ))]
         if self.try_reserve_rows(rows) {
             return Ok(());
         }
@@ -246,18 +264,21 @@ pub(in crate::syntax::expressions) fn grow(
     if logical_required <= nodes.logical {
         return Ok(());
     }
-    // Once the Darwin reservation owns the entire
+    // Once the streaming reservation owns the entire
     // address range, advancing its committed prefix allocates no replacement
     // array. Round up to 64 MiB and charge the full increment before use.
     // Enter only when the previous growth rule must fail: old + 2*old
     // exceeds the entire limit for old >= half the reservation. Until
     // then even the reservation follows heap charges. This path never
     // copies a row and charges one work unit per prefix extension.
-    #[cfg(target_os = "macos")]
-    if mapped && nodes.logical >= nodes.cap / 2 {
-        const ROWS: usize = (64 << 20) / size_of::<StoredExpression>();
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
+    if nodes.reservation.is_some() && nodes.logical >= nodes.cap / 2 {
+        use reservation::INCREMENT;
         let next = logical_required
-            .checked_next_multiple_of(ROWS)
+            .checked_next_multiple_of(INCREMENT)
             .ok_or(ResourceError::Counter)?;
         if next > nodes.cap {
             return Err(ResourceError::Storage);
@@ -272,8 +293,11 @@ pub(in crate::syntax::expressions) fn grow(
     budget.grow_logical::<StoredExpression>(&mut logical, logical_required, |capacity| {
         // Windows reserves addresses only. Commit each admitted increment.
         if mapped && !cfg!(windows) {
-            #[cfg(target_os = "macos")]
-            if capacity > nodes.cap {
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", target_pointer_width = "64")
+            ))]
+            if nodes.reservation.is_some() && capacity > nodes.cap {
                 return Err(ResourceError::Storage);
             }
             Ok(())

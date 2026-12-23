@@ -1,6 +1,6 @@
 //! Node storage for the expression store.
 //!
-//! Native builds keep one contiguous array ([`native`]): heap-allocated in
+//! Native builds keep one contiguous array ([`native`]): heap or anonymous in
 //! streaming mode, or one address-space reservation ([`region`], Linux) in
 //! The renumbered mode. On wasm32 (4 GiB address space, at most 2 GiB per
 //! allocation, memory never returned) one contiguous node vector cannot hold

@@ -1,8 +1,8 @@
 //! Positive syntax baseline inside a fixed-scope session.
 //! Both operands must already be checked types in the same validated context.
-use super::{Normal, Session, select_failure};
+use super::select_failure;
 use crate::check::environment::normalization::{HeadError, release};
-use crate::resource::{Budget, Event, ReductionPath, ResourceError};
+use crate::resource::{Budget, Event, ResourceError};
 use crate::syntax::expressions::{ExprId, ExprKind};
 use crate::syntax::levels::{
     LevelId, LevelKind, LevelNames, Levels, NameId, SharedTable, UniverseComparison,
@@ -126,75 +126,6 @@ impl Rule for StagedPi<'_> {
         budget: &mut Budget,
     ) -> Result<(), HeadError> {
         self.0.decide(left, right, names, budget)
-    }
-}
-
-impl Session<'_> {
-    /// Positive evidence only after both full normalizations and syntax
-    /// comparison up to Pi/lambda metadata and U on whole level obligations. Caller supplies incoming paths; this does not decide how
-    /// inference composes routes. Same-origin checkedness is a premise, not an
-    /// inference from equal handles. Every mismatch is Unsupported/inconclusive.
-    pub(crate) fn compare(
-        &mut self,
-        left: ExprId,
-        left_path: ReductionPath,
-        right: ExprId,
-        right_path: ReductionPath,
-    ) -> Result<(Normal, Normal), HeadError> {
-        let left = self.normalize(left, left_path)?;
-        let right = self.normalize(right, right_path)?;
-        self.poisoned = true;
-        let result = self.compare_normal(left.expression, right.expression);
-        self.poisoned = false;
-        if let Err(error) = result {
-            self.failure = Some(error);
-        }
-        result.map(|()| (left, right))
-    }
-
-    /// C1 on original terms with checked derivations in this context.
-    /// This returns equality evidence only, never a normal-form certificate.
-    pub(crate) fn structurally_identical(
-        &mut self,
-        left: ExprId,
-        right: ExprId,
-    ) -> Result<bool, HeadError> {
-        if let Some(error) = self.failure {
-            return Err(error);
-        }
-        if self.poisoned {
-            return Err(ResourceError::Invariant.into());
-        }
-        self.poisoned = true;
-        let result = self.compare_structure(left, right, true);
-        self.poisoned = false;
-        match result {
-            Ok(()) => Ok(true),
-            // No identity evidence. A separate positive route may still succeed.
-            Err(HeadError::Unsupported) => Ok(false),
-            Err(error) => {
-                self.failure = Some(error);
-                Err(error)
-            }
-        }
-    }
-
-    fn compare_normal(&mut self, left: ExprId, right: ExprId) -> Result<(), HeadError> {
-        self.compare_structure(left, right, false)
-    }
-
-    fn compare_structure(
-        &mut self,
-        left: ExprId,
-        right: ExprId,
-        alpha: bool,
-    ) -> Result<(), HeadError> {
-        let rule = if alpha {
-            LevelRule::Identity(self.levels)
-        } else {
-            LevelRule::Universe(self.levels, None)
-        };
-        compare_structure(left, right, rule, self.expressions, self.names, self.budget)
     }
 }
 

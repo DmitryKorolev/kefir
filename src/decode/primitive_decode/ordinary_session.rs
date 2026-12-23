@@ -7,7 +7,7 @@ mod inference;
 pub(crate) use self::inference::CheckednessMint;
 use crate::check::environment::{
     Environment,
-    normalization::{HeadError, Scope, full::Session},
+    normalization::{HeadError, Scope},
 };
 use crate::resource::failure::{FailureOutcome, FailureReport};
 use crate::resource::{Budget, ResourceError, SessionCacheBudget};
@@ -473,16 +473,16 @@ impl Working<'_> {
     /// scope frontiers must equal this owner's original decoded frontiers.
     /// Generated results may be used only before the enclosing ordinary session
     /// retires. Every optional table must share `caches`; never reset its ledger.
-    pub(crate) fn with_normalization<T>(
+    fn checked_normalization<T>(
         &mut self,
         scope: Scope<'_>,
         environment: &Environment,
-        work: impl FnOnce(&mut Session<'_>) -> Result<T, HeadError>,
+        run: impl FnOnce(&mut Self) -> Result<T, HeadError>,
     ) -> Result<T, Stop> {
         if let Some(error) = self.owned_failure {
             return Err(error);
         }
-        // Poison before callback entry: even an externally caught unwind cannot
+        // Poison before normalization: even an externally caught unwind cannot
         // make this declaration complete or resume another owned operation.
         self.owned_failure = Some(Stop::Resource(ResourceError::Invariant));
         let result = if scope.expression_end != self.original_expressions
@@ -498,21 +498,33 @@ impl Working<'_> {
         {
             Err(Stop::Resource(ResourceError::Invariant))
         } else {
-            scope
-                .with_cache(
-                    environment,
-                    self.expressions,
-                    self.levels,
-                    self.names,
-                    self.context,
-                    &mut self.session.caches,
-                    self.budget,
-                    work,
-                )
-                .map_err(Stop::Normalization)
+            run(self).map_err(Stop::Normalization)
         };
         self.owned_failure = result.as_ref().err().copied();
         result
+    }
+    pub(crate) fn compare_parameters(
+        &mut self,
+        scope: Scope<'_>,
+        environment: &Environment,
+        left: ExprId,
+        right: ExprId,
+        incoming: crate::resource::ReductionPath,
+    ) -> Result<Option<u32>, Stop> {
+        self.checked_normalization(scope, environment, |owner| {
+            scope.parameter_height(
+                left,
+                right,
+                incoming,
+                environment,
+                owner.expressions,
+                owner.levels,
+                owner.names,
+                owner.context,
+                &mut owner.session.caches,
+                owner.budget,
+            )
+        })
     }
     /// Both roots must belong to the original decoded prefix. The copy helper
     /// completes value then type and retires all of its own transient scratch.

@@ -596,17 +596,15 @@ impl Scratch {
                     generated_domain(work, environment, domain)?;
                     // Both domains have been checked before positive comparison.
                     let incoming = domain_path.maximum(parameter.path);
-                    let height = work.with_normalization(scope, environment, |session| {
-                        if session.structurally_identical(domain, parameter.ty)? {
-                            Ok(0)
-                        } else {
+                    let result =
+                        work.compare_parameters(scope, environment, domain, parameter.ty, incoming);
+                    let height = match result? {
+                        None => 0,
+                        Some(height) => {
                             identical_parameters = false;
-                            let result = session
-                                .compare(domain, incoming, parameter.ty, incoming)
-                                .map(|(a, b)| a.height.max(b.height));
-                            result
+                            height
                         }
-                    })?;
+                    };
                     path = incoming.after_height(height)?;
                     current = substitute(work, body, parameter.expression)?;
                 }

@@ -5,10 +5,6 @@ use super::{Budget, Kind, MODERATE_ADMISSION, RequestKey, ResourceError, Safety}
 use crate::check::environment::{Environment, StoredKind, view};
 
 const WAYS: usize = 8;
-const INITIAL_WORDS: usize = 1 << 16;
-// Relocation can preserve only producers still resident in
-// their eight-way sets. Grow before the first table is under pressure.
-const GROW_AT_SLOTS: usize = INITIAL_WORDS / 4;
 const LARGE_WORDS: usize = 1 << 19;
 
 #[derive(Default)]
@@ -21,6 +17,17 @@ pub(super) struct CommittedSlots {
 impl CommittedSlots {
     pub(super) fn ready(&self) -> bool {
         !self.poisoned && self.pending.is_none()
+    }
+
+    // Even an empty request must not cross a pending installation.
+    // Abandon that producer before returning the error so an erroneous
+    // later finish(true) cannot publish it.
+    fn require_ready(&mut self) -> Result<(), ResourceError> {
+        if !self.ready() {
+            self.finish(false);
+            return Err(ResourceError::Invariant);
+        }
+        Ok(())
     }
 
     fn start(key: RequestKey<'_>, words: usize) -> usize {
@@ -40,9 +47,7 @@ impl CommittedSlots {
         environment: &Environment,
         budget: &mut Budget,
     ) -> Result<bool, ResourceError> {
-        if self.poisoned || self.pending.is_some() {
-            return Err(ResourceError::Invariant);
-        }
+        self.require_ready()?;
         let Some(key) = key else { return Ok(false) };
         if self.words.is_empty() {
             return Ok(false);
@@ -149,28 +154,29 @@ impl CommittedSlots {
             .entries
             .get(..environment.len())
             .ok_or(ResourceError::Invariant)?;
-        for old in (0..INITIAL_WORDS).step_by(WAYS) {
-            let mut previous = [0; WAYS];
-            previous.copy_from_slice(&self.words[old..old + WAYS]);
-            self.words[old..old + WAYS].fill(0);
-            let mut occupied = [0; LARGE_WORDS / INITIAL_WORDS];
-            for word in previous {
+        // The hash mask gained one bit. Each source set therefore
+        // owns only itself and its matching empty set in the new half.
+        // Compact each destination in order to preserve recency and
+        // avoid allocating scratch proportional to the table size.
+        let half = self.words.len() / 2;
+        for start in (0..half).step_by(WAYS) {
+            let mut used = [0; 2];
+            for offset in 0..WAYS {
+                let word = std::mem::take(&mut self.words[start + offset]);
                 if word == 0 {
                     break;
                 }
-                let slot = ((word >> 1) as usize)
-                    .checked_sub(1)
+                let producer = (word >> 1).checked_sub(1).ok_or(ResourceError::Invariant)?;
+                let declaration = committed
+                    .get(producer as usize)
                     .ok_or(ResourceError::Invariant)?;
-                let entry = committed.get(slot).ok_or(ResourceError::Invariant)?;
-                let value = entry.value.ok_or(ResourceError::Invariant)?;
-                let new = Self::bucket(entry.type_slot, value.slot(), LARGE_WORDS);
-                // Enlarging the mask preserves the old low bits. Each old
-                // set owns these destinations exclusively, including itself.
-                if new % INITIAL_WORDS != old {
+                let value = declaration.value.ok_or(ResourceError::Invariant)?;
+                let dest = Self::bucket(declaration.type_slot, value.slot(), self.words.len());
+                if dest % half != start {
                     return Err(ResourceError::Invariant);
                 }
-                let count = &mut occupied[new / INITIAL_WORDS];
-                self.words[new + *count] = word;
+                let count = &mut used[dest / half];
+                self.words[dest + *count] = word;
                 *count += 1;
             }
         }
@@ -184,9 +190,7 @@ impl CommittedSlots {
         environment: &Environment,
         budget: &mut Budget,
     ) -> Result<(), ResourceError> {
-        if self.poisoned || self.pending.is_some() {
-            return Err(ResourceError::Invariant);
-        }
+        self.require_ready()?;
         let Some(key) = key else { return Ok(()) };
         let slot = environment.len();
         let Some(address) = u32::try_from(slot)
@@ -206,14 +210,19 @@ impl CommittedSlots {
                 return Ok(());
             }
         }
-        let words = if slot < GROW_AT_SLOTS {
-            INITIAL_WORDS
+        // Split once per pressured insertion. At the hard cap the
+        // existing replacement policy can only lose cache hits.
+        let old = self.words.len();
+        let words = if old == 0 {
+            WAYS
+        } else if old < LARGE_WORDS && self.words[Self::start(key, old) + WAYS - 1] != 0 {
+            old * 2
         } else {
-            LARGE_WORDS
+            old
         };
-        if self.words.len() < words {
-            let relocating = self.words.len() == INITIAL_WORDS;
-            let relocation_work = if relocating { 5 * INITIAL_WORDS } else { 0 };
+        if old < words {
+            let relocating = old != 0;
+            let relocation_work = 5 * old;
             budget.charge_work((words - self.words.len() + relocation_work) as u64)?;
             budget.grow_vec(&mut self.words, words)?;
             self.words.resize(words, 0);

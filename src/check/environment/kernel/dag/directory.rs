@@ -11,6 +11,7 @@ struct Group {
     ids: [u32; 8],
 }
 crate::resource::charged::charged! { Group => 64 }
+const OWNER_BITS: u32 = 12;
 const BYTES: usize = crate::resource::charged::bytes::<Group>();
 
 #[inline(always)]
@@ -36,14 +37,26 @@ fn find_eight(keys: &[u32; 8], target: u32) -> u32 {
 }
 
 #[derive(Default)]
-pub(super) struct Directory {
+pub(super) struct Page {
     groups: Vec<Group>,
     used: usize,
 }
 
-impl Directory {
+impl Page {
+    // Start even a sparse range with just two groups. On its first
+    // overflow allocate one slot per possible owner, then double as
+    // usual. Even if every range overflows, these initial tables use
+    // at most eight bytes per owner, plus a partial final range.
+    fn next_groups(&self) -> usize {
+        match self.groups.len() {
+            0 => 2,
+            2 => (1 << OWNER_BITS) / 8,
+            n => n * 2,
+        }
+    }
+
     pub(super) fn replacement_bytes(&self) -> u64 {
-        self.groups.len() as u64 * 2 * BYTES as u64
+        self.next_groups() as u64 * BYTES as u64
     }
 
     #[inline]
@@ -75,7 +88,7 @@ impl Directory {
 
     /// The caller has reserved the arena row and made no index changes
     /// since the vacant probe. Grow at the same 3/4 load as NodeIndex.
-    #[inline]
+    #[inline(always)]
     pub(super) fn insert(
         &mut self,
         mut at: usize,
@@ -110,9 +123,10 @@ impl Directory {
     }
 
     #[cold]
+    #[inline(never)]
     fn grow(&mut self, b: &mut Budget, reserved: &mut u64) -> R<()> {
         let old = self.groups.len();
-        let size = old.checked_mul(2).ok_or(ResourceError::Counter)?.max(2);
+        let size = self.next_groups();
         charge_bytes(
             b,
             reserved,
@@ -137,6 +151,71 @@ impl Directory {
         *reserved = reserved
             .checked_sub(freed)
             .ok_or(ResourceError::Invariant)?;
+        Ok(())
+    }
+}
+
+crate::resource::charged::charged! { Page => 32 }
+
+// Equal keys must select the same page regardless of the graph's current size.
+// Keep recent applications and environment extensions in small working sets,
+// even when a graph survives many declarations. Each page grows independently.
+#[derive(Default)]
+pub(super) struct Directory {
+    pages: Vec<Page>,
+    replacement: u64,
+}
+impl Directory {
+    #[inline(always)]
+    fn page(owner: u32) -> usize {
+        // At one key per ID, a block of 4,096 typically takes 64 KiB.
+        // Skew changes only the size of this particular table.
+        (owner >> OWNER_BITS) as usize
+    }
+
+    pub(super) fn replacement_bytes(&self) -> u64 {
+        self.replacement.max(
+            logical(self.pages.len()) as u64 * crate::resource::charged::bytes::<Page>() as u64,
+        )
+    }
+
+    #[inline]
+    pub(super) fn probe(&self, owner: u32, hash: u32, same: impl Fn(u32) -> bool) -> Probe {
+        match self.pages.get(Self::page(owner)) {
+            Some(page) => page.probe(hash, same),
+            None => Probe::Vacant(0),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_page(&mut self, i: usize, b: &mut Budget, reserved: &mut u64) -> R<()> {
+        let extra = i + 1 - self.pages.len();
+        room(b, reserved, &mut self.pages, extra)?;
+        self.pages.resize_with(i + 1, Page::default);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(super) fn insert(
+        &mut self,
+        owner: u32,
+        at: usize,
+        hash: u32,
+        id: u32,
+        b: &mut Budget,
+        reserved: &mut u64,
+    ) -> R<()> {
+        let i = Self::page(owner);
+        if i >= self.pages.len() {
+            self.ensure_page(i, b, reserved)?;
+        }
+        let page = &mut self.pages[i];
+        let old = page.groups.len();
+        page.insert(at, hash, id, b, reserved)?;
+        if old != page.groups.len() {
+            self.replacement = self.replacement.max(page.replacement_bytes());
+        }
         Ok(())
     }
 }

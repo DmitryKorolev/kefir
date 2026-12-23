@@ -188,55 +188,6 @@ impl Scope<'_> {
     }
 }
 
-/// Borrowed fixed-origin cache owner. Fields stay private: callers cannot change
-/// permissions, replace stores or retire locals while a cache is live. Raw IDs
-/// remain unbranded; checkedness and no-origin-forgery remain caller invariants.
-pub(crate) struct Session<'a> {
-    scope: Scope<'a>,
-    environment: &'a Environment<'a>,
-    expressions: &'a mut Expressions,
-    levels: &'a mut Levels,
-    names: &'a Names<'a>,
-    locals: &'a mut LocalContext,
-    ledger: &'a mut SessionCacheBudget,
-    budget: &'a mut Budget,
-    cache: cache::Cache,
-    failure: Option<HeadError>,
-    poisoned: bool,
-}
-impl Session<'_> {
-    pub(crate) fn normalize(
-        &mut self,
-        root: ExprId,
-        path: ReductionPath,
-    ) -> Result<Normal, HeadError> {
-        if let Some(error) = self.failure {
-            return Err(error);
-        }
-        if self.poisoned {
-            return Err(ResourceError::Invariant.into());
-        }
-        // Poison precedes debug assertions and all fallible work; an ignored
-        // error or caught panic cannot make the enclosing callback successful.
-        self.poisoned = true;
-        let result = self.scope.normalize_traversal::<true>(
-            root,
-            path,
-            self.environment,
-            self.expressions,
-            self.levels,
-            self.names,
-            self.locals,
-            self.budget,
-            Some((&mut self.cache, self.ledger)),
-        );
-        self.poisoned = false;
-        if let Err(error) = result {
-            self.failure = Some(error);
-        }
-        result
-    }
-}
 pub(crate) fn select_failure<const N: usize>(errors: [Option<HeadError>; N]) -> Option<HeadError> {
     use super::UseError;
     use crate::resource::failure::FailureOutcome;
@@ -271,55 +222,68 @@ pub(crate) fn select_failure<const N: usize>(errors: [Option<HeadError>; N]) -> 
 }
 
 impl Scope<'_> {
-    /// One ordinary declaration/permission class, with a ledger shared by all
-    /// its optional tables. The callback may normalize checked roots only. It
-    /// must not export generated handles beyond the declaration's working region
-    /// or install generated templates. This method retires the table before
-    /// releasing syntax/context borrows, on success or ordinary failure. Panic
-    /// unwinding requires whole-run/ledger discard; no session may be resumed.
+    /// Compare two previously checked constructor parameter domains.
+    /// None is a completed structural match. Otherwise both normal forms
+    /// must match and the caller must account for their maximum height.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_cache<T>(
+    pub(crate) fn parameter_height(
         self,
-        environment: &Environment,
-        expressions: &mut Expressions,
+        left: ExprId,
+        right: ExprId,
+        incoming: ReductionPath,
+        env: &Environment,
+        exprs: &mut Expressions,
         levels: &mut Levels,
         names: &Names,
         locals: &mut LocalContext,
         ledger: &mut SessionCacheBudget,
-        budget: &mut Budget,
-        work: impl FnOnce(&mut Session<'_>) -> Result<T, HeadError>,
-    ) -> Result<T, HeadError> {
-        self.validate_formation(environment)?;
-        budget.charge_work(1)?;
-        let mut session = Session {
-            scope: self,
-            environment,
-            expressions,
-            levels,
-            names,
-            locals,
-            ledger,
-            budget,
-            cache: cache::Cache::default(),
-            failure: None,
-            poisoned: false,
-        };
-        let result = work(&mut session);
-        let cleanup = session.cache.retire(session.ledger, session.budget);
-        // Retain every observed cause until selection. An internal failure must
-        // never be downgraded by an earlier decline. Equal-severity ties use
-        // callback, operation, panic poison, cleanup order, not claimed chronology.
-        let errors = [
-            result.as_ref().err().copied(),
-            session.failure,
-            session.poisoned.then(|| ResourceError::Invariant.into()),
-            cleanup.err().map(HeadError::from),
-        ];
-        match select_failure(errors) {
-            Some(error) => Err(error),
+        b: &mut Budget,
+    ) -> Result<Option<u32>, HeadError> {
+        use positive::{LevelRule, compare_structure};
+        self.validate_formation(env)?;
+        b.charge_work(1)?;
+        match compare_structure(left, right, LevelRule::Identity(levels), exprs, names, b) {
+            Ok(()) => return Ok(None),
+            Err(HeadError::Unsupported) => {}
+            Err(e) => return Err(e),
+        }
+        let mut table = cache::Cache::default();
+        let result = (|| {
+            let mut normalize = |root| {
+                self.normalize_traversal::<true>(
+                    root,
+                    incoming,
+                    env,
+                    exprs,
+                    levels,
+                    names,
+                    locals,
+                    b,
+                    Some((&mut table, ledger)),
+                )
+            };
+            let a = normalize(left)?;
+            let z = normalize(right)?;
+            compare_structure(
+                a.expression,
+                z.expression,
+                LevelRule::Universe(levels, None),
+                exprs,
+                names,
+                b,
+            )?;
+            Ok(Some(a.height.max(z.height)))
+        })();
+        // No callback or ignored error can continue the comparison. A
+        // cleanup failure still has precedence over a recoverable miss.
+        let cleanup = table.retire(ledger, b).err().map(HeadError::from);
+        match select_failure([result.as_ref().err().copied(), cleanup]) {
+            Some(e) => Err(e),
             None => result,
         }
     }
+
+    // Retained as a test oracle for the fixed-origin operations.
 }
 
 // Charged sizes (64-bit layout) of this module's stored types.

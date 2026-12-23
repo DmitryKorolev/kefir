@@ -469,6 +469,33 @@ fn bits_of(limbs: &[u64]) -> u64 {
     }
 }
 
+// Quote the odd power and final shift together before either allocation.
+// width * exponent bounds the odd result's bit length. Any representability
+// failure leaves the dense operation and its original error policy intact.
+fn shifted_power_quote(
+    width: u64,
+    zeros: u64,
+    exponent: u32,
+    budget: &Budget,
+) -> Option<(usize, u64, u64)> {
+    let n = u64::from(exponent);
+    let (power_space, power_work) = plans::wide_scalar_power(width, exponent).ok()?;
+    let (Action::ShiftLeft(shift), shift_space, shift_work) =
+        shift_plan(width.checked_mul(n)?, zeros.checked_mul(n)?, true).ok()?
+    else {
+        return None;
+    };
+    let scratch = power_space.checked_add(shift_space)?;
+    let work = power_work.checked_add(shift_work)?;
+    // keep_big copies the result while the scratch reservation is live.
+    // Include that copy in both admission tests before spending either.
+    let digits = width.checked_add(zeros)?.checked_mul(n)?.div_ceil(32);
+    let copy = digits.checked_add(4)?.checked_mul(8)?;
+    (budget.has_storage_headroom(scratch.checked_add(copy)?)
+        && budget.has_work_headroom(work.checked_add(digits)?.checked_add(1)?))
+    .then_some((shift, scratch, work))
+}
+
 /// Index of the lowest set bit, or `None` for zero.
 fn trailing_zeros(limbs: &[u64]) -> Option<u64> {
     let i = limbs.iter().position(|&l| l != 0)?;
@@ -919,7 +946,25 @@ pub(crate) fn binary_arithmetic_in(
                 factor.is_power_of_two()
             } else {
                 b.charge_work(plans::mul(&[64, ab.div_ceil(32) + 4])?)?;
-                trailing_zeros(left.limbs()) == Some(ab - 1)
+                let zeros = trailing_zeros(left.limbs()).ok_or(ResourceError::Invariant)?;
+                let width = ab - zeros;
+                if (2..=32).contains(&width)
+                    && let Some((shift, space, work)) =
+                        shifted_power_quote(width, zeros, exponent, b)
+                {
+                    // The low set bit starts a suffix of at most 32 significant
+                    // bits. It may straddle a limb. The scan was prepaid above.
+                    let i = (zeros / 64) as usize;
+                    let lo = left.limbs()[i];
+                    let hi = left.limbs().get(i + 1).copied().unwrap_or(0);
+                    let pair = (u128::from(hi) << 64) | u128::from(lo);
+                    let odd = (pair >> (zeros % 64)) as u32;
+                    b.charge_work(work)?;
+                    reserve_more(space, &mut scratch, b)?;
+                    let result = square_power(odd, exponent) << shift;
+                    return keep_big(&result, b, retained).map(Some);
+                }
+                width == 1
             };
             if power_of_two {
                 // (2^(ab-1))^e is the exact shift 1 << (ab-1)*e.
