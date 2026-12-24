@@ -140,6 +140,12 @@ impl InductivePermissions {
         )
     }
 
+    // The nested helper computes only when both the outer block
+    // and the previously checked major family permit computation.
+    pub(super) fn restrict_iota(self, major: Self) -> Self {
+        Self(self.0 | (major.0 & Self::NO_IOTA))
+    }
+
     fn has_iota(self) -> bool {
         self.0 & Self::NO_IOTA == 0
     }

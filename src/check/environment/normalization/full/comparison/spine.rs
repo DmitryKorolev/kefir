@@ -154,10 +154,11 @@ fn rigid(
     )
 }
 
-/// Both operands reached a completed bare-constant comparison. Distinct
-/// committed nullary families have disjoint type heads in either profile.
+/// After rigid head classification, a bare committed nullary family
+/// cannot be a Pi or another such family. Both are types, so proof
+/// irrelevance cannot identify these heads.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn distinct_inductive_types(
+pub(super) fn distinct_type_heads(
     left: ExprId,
     right: ExprId,
     scope: &Scope<'_>,
@@ -170,33 +171,31 @@ pub(super) fn distinct_inductive_types(
     if scope.formation.is_some() {
         return Ok(false);
     }
-    let constant_name = |root, budget: &mut Budget| {
+    let nullary = |name, budget: &mut Budget| {
         Ok::<_, HeadError>(
-            match expressions
-                .get(root, budget)?
-                .kind(expressions, levels, budget)?
-            {
-                ExprKind::Constant(name, _) => Some(name),
-                _ => None,
-            },
+            environment
+                .inductive(name, scope.before, names, budget)?
+                .is_some_and(|view| view.num_params == 0 && view.num_indices == 0),
         )
     };
-    let (Some(left), Some(right)) = (constant_name(left, budget)?, constant_name(right, budget)?)
-    else {
-        return Ok(false);
-    };
-    if names.summary(left, budget)?.canonical == names.summary(right, budget)?.canonical {
-        return Ok(false);
+    match (
+        expressions
+            .get(left, budget)?
+            .kind(expressions, levels, budget)?,
+        expressions
+            .get(right, budget)?
+            .kind(expressions, levels, budget)?,
+    ) {
+        (ExprKind::Pi(..), ExprKind::Constant(name, _))
+        | (ExprKind::Constant(name, _), ExprKind::Pi(..)) => nullary(name, budget),
+        (ExprKind::Constant(a, _), ExprKind::Constant(b, _)) => Ok(names
+            .summary(a, budget)?
+            .canonical
+            != names.summary(b, budget)?.canonical
+            && nullary(a, budget)?
+            && nullary(b, budget)?),
+        _ => Ok(false),
     }
-    for name in [left, right] {
-        if !environment
-            .inductive(name, scope.before, names, budget)?
-            .is_some_and(|view| view.num_params == 0 && view.num_indices == 0)
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// A completed child mismatch transfers only through a rigid, fully

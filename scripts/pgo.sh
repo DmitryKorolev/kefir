@@ -5,7 +5,7 @@
 #   sh scripts/pgo.sh                       # rustup: needs the llvm-tools component
 #
 # Trains on the committed exports listed in pgo/inputs.sha256 (Init.Prelude
-# and wide arithmetic, weighted 10:1),
+# and wide arithmetic, weighted 10:1 in each mode),
 # then rebuilds target/release/kefir with the merged profile. Code that
 # training never runs is compiled as cold; kernels that must stay fast
 # regardless are written so their speed does not depend on the profile.
@@ -51,7 +51,8 @@ done < pgo/inputs.sha256
 
 # Build scripts and proc-macros also run instrumented while compiling; their
 # profiles land in build-profiles and are never merged.
-CARGO_ENCODED_RUSTFLAGS="${encoded}-Cprofile-generate=$work/build-profiles" \
+# Worker threads share counters in the instrumented build only.
+CARGO_ENCODED_RUSTFLAGS="${encoded}-Cllvm-args=--instrprof-atomic-counter-update-all${sep}-Cprofile-generate=$work/build-profiles" \
   cargo build --release --locked --bin kefir --target-dir "$work/generate"
 while read -r _ name _; do
   LLVM_PROFILE_FILE="$work/train/$name.profraw" \
@@ -64,6 +65,17 @@ done < pgo/inputs.sha256
 set --
 while read -r _ name weight; do
   set -- "$@" "--weighted-input=${weight:-1},$work/train/$name.profraw"
+done < pgo/inputs.sha256
+while read -r _ name weight; do
+  # Add 8 MiB of JSON whitespace to reach native file dispatch. The
+  # decoded records stay identical. Only the training copy is padded.
+  awk 'NR <= 1024 { printf "%8192s", "" } { print }' "$work/inputs/$name.ndjson" > "$work/team.ndjson"
+  [ "$(wc -c < "$work/team.ndjson")" -ge 8388608 ] || exit 1
+  LLVM_PROFILE_FILE="$work/train/$name.team.profraw" \
+    IN="$work/team.ndjson" "$work/generate/release/kefir" --proof-threads=8 \
+    --axiom-policy=allow-all-declared-axioms > "$work/$name.team.report" \
+    || { echo "pgo: worker training on $name was not accepted" >&2; exit 1; }
+  set -- "$@" "--weighted-input=${weight:-1},$work/train/$name.team.profraw"
 done < pgo/inputs.sha256
 "$profdata" merge -o "$work/merged.profdata" "$@"
 CARGO_ENCODED_RUSTFLAGS="${encoded}-Cprofile-use=$work/merged.profdata" \

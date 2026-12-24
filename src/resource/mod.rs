@@ -207,6 +207,11 @@ impl Budget {
             / n;
         Some(out)
     }
+    pub(crate) fn group_budget(&self, threads: usize, divisor: u64) -> Option<Self> {
+        let mut out = self.worker_budget(threads as u64)?;
+        out.work_limit = out.work_limit.checked_div(divisor)?;
+        Some(out)
+    }
     pub(crate) fn progress(&self) -> Progress {
         self.progress
     }

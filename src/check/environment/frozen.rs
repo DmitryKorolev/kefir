@@ -57,7 +57,7 @@ struct Job {
     body: ExprId,
 }
 type WorkerResult = (crate::resource::Snapshot, Vec<u32>);
-type WorkerHandle<'scope> = std::thread::ScopedJoinHandle<'scope, Option<WorkerResult>>;
+type WorkerHandle<'scope> = std::thread::ScopedJoinHandle<'scope, Option<()>>;
 charged! {
     Job => 112,
     Authorities => 920,
@@ -158,6 +158,32 @@ fn reflection(
         names.prefix_with_string(name, "of_decide_eq_true", b)? == Some(NameId::ANONYMOUS)
             || names.prefix_with_string(name, "of_decide_eq_false", b)? == Some(NameId::ANONYMOUS),
     )
+}
+
+fn groups_per_thread(n: usize, passes: usize) -> usize {
+    if n > 1 && passes >= 32 { 8 } else { 1 }
+}
+
+// At most n groups are live. Finished miss buffers are accounted for
+// separately. Keep the n largest peaks independent of dispatch order.
+// The thread handles have been dropped, so their reservation covers
+// the heap (one u64 per handle). Never reorder source-indexed misses.
+fn concurrent_peak(peaks: impl Iterator<Item = u64>, n: usize) -> Option<u64> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let mut largest = BinaryHeap::new();
+    largest.try_reserve_exact(n).ok()?;
+    for peak in peaks {
+        if largest.len() < n {
+            largest.push(Reverse(peak));
+        } else if peak > largest.peek()?.0 {
+            *largest.peek_mut()? = Reverse(peak);
+        }
+    }
+    largest
+        .into_iter()
+        .try_fold(0u64, |sum, x| sum.checked_add(x.0))
 }
 
 fn passes_for(n: usize, rows: usize) -> usize {
@@ -408,9 +434,24 @@ impl Pending {
             b.charge_work(work as u64).ok()?;
         }
         // Reserve the control tables before splitting the remaining worker budgets.
+        let factor = groups_per_thread(n, passes);
+        let groups = n.checked_mul(factor)?;
+        // Completed groups retain only their missed indices. grow_vec starts
+        // at 8 and doubles; all groups together have at most jobs.len() misses.
+        let held = if factor == 1 {
+            0
+        } else {
+            self.jobs
+                .len()
+                .checked_mul(2)?
+                .checked_add(groups.checked_mul(8)?)?
+                .checked_mul(bytes::<u32>())?
+        };
         let control = cuts
             .checked_mul(bytes::<usize>())?
-            .checked_add(n.checked_mul(bytes::<WorkerResult>() + bytes::<WorkerHandle<'_>>())?)?;
+            .checked_add(groups.checked_mul(bytes::<WorkerResult>())?)?
+            .checked_add(n.checked_mul(bytes::<WorkerHandle<'_>>())?)?
+            .checked_add(held)?;
         let control = u64::try_from(control).ok()?;
         b.reserve(control).ok()?;
         let result = self.verify_partition(env, decoder, policy, n, parts, b);
@@ -443,30 +484,49 @@ impl Pending {
             *boundary = self.jobs.partition_point(|j| cost(j) < target);
         }
         boundaries[parts] = self.jobs.len();
+        let factor = groups_per_thread(n, parts / n);
+        let groups = n.checked_mul(factor)?;
         let mut workers = Vec::<WorkerResult>::new();
-        workers.try_reserve_exact(n).ok()?;
+        workers.try_reserve_exact(groups).ok()?;
+        workers.resize_with(groups, Default::default);
         let syntax = decoder.syntax();
         let boundaries = boundaries.as_slice();
+        let slots = std::sync::Mutex::new(workers);
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let budget = &*b;
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             handles.try_reserve_exact(n).ok()?;
             let mut complete = true;
-            for id in 0..n {
-                let Some(budget) = b.worker_budget(n as u64) else {
-                    complete = false;
-                    break;
-                };
+            for _ in 0..n {
                 let handle = std::thread::Builder::new()
                     .stack_size(kernel::CHECK_STACK)
-                    .spawn_scoped(scope, move || {
-                        self.worker(
-                            assigned(ranges(boundaries, id, n), &self.reflections, id, n, |i| {
-                                self.jobs[i].reflection.is_some()
-                            }),
-                            env,
-                            syntax,
-                            budget,
-                        )
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let id = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if id >= groups {
+                                break;
+                            }
+                            let divisor = if factor == 1 {
+                                1
+                            } else if id < n {
+                                2
+                            } else {
+                                2 * (factor as u64 - 1)
+                            };
+                            let local = budget.group_budget(n, divisor)?;
+                            let refs: &[u32] = if id < n { &self.reflections } else { &[] };
+                            let result = self.worker(
+                                assigned(ranges(boundaries, id, groups), refs, id, n, |i| {
+                                    self.jobs[i].reflection.is_some()
+                                }),
+                                env,
+                                syntax,
+                                local,
+                            )?;
+                            *slots.lock().ok()?.get_mut(id)? = result;
+                        }
+                        Some(())
                     })
                     .ok();
                 if let Some(handle) = handle {
@@ -477,17 +537,19 @@ impl Pending {
                 }
             }
             for handle in handles {
-                if let Some(result) = handle.join().ok().flatten() {
-                    workers.push(result);
-                } else {
-                    complete = false;
-                }
+                complete &= handle.join().ok().flatten().is_some();
             }
             complete.then_some(())
         })?;
-        let (mut peak, mut work, mut missed) = (0u64, 0u64, 0usize);
+        let mut workers = slots.into_inner().ok()?;
+        let mut peaks = workers.iter().map(|(b, _)| b.peak_live_capacity_bytes);
+        let peak = if factor == 1 {
+            peaks.try_fold(0u64, u64::checked_add)?
+        } else {
+            concurrent_peak(peaks, n)?
+        };
+        let (mut work, mut missed) = (0u64, 0usize);
         for (budget, indices) in workers.iter() {
-            peak = peak.checked_add(budget.peak_live_capacity_bytes)?;
             work = work.checked_add(budget.work_charged)?;
             missed += indices.len();
         }
@@ -502,15 +564,17 @@ impl Pending {
         })?;
         b.reserve(capacity).ok()?;
         let checked = b.progress().checked_declarations;
-        let completed = self.repair(&mut workers, boundaries, env, decoder, policy, b);
+        let completed = self.repair(&mut workers, boundaries, n, env, decoder, policy, b);
         b.checked_declarations(checked);
         b.release(capacity).ok()?;
         completed
     }
+    #[allow(clippy::too_many_arguments)]
     fn repair(
         &self,
         workers: &mut [WorkerResult],
         boundaries: &[usize],
+        threads: usize,
         source: &Environment,
         decoder: &mut Decoder,
         policy: crate::AxiomPolicy,
@@ -528,7 +592,7 @@ impl Pending {
             }
             let owner = job
                 .reflection
-                .map_or_else(|| lane, |slot| (slot.get() as usize - 1) % workers.len());
+                .map_or_else(|| lane, |slot| (slot.get() as usize - 1) % threads);
             let last = &mut workers[owner].1;
             if last.last().copied() != Some(u32::try_from(index).ok()?) {
                 continue;

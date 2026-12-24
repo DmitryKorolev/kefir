@@ -62,6 +62,7 @@ impl Queue {
                             false,
                         )
                         .with_data_major(prior.permissions.data_major())
+                        .restrict_iota(prior.permissions)
                     });
                     (helper.prior, prior.num_params, permissions)
                 };

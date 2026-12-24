@@ -156,7 +156,7 @@ impl Dag<'_, '_, '_> {
         Ok(id)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn mk(&mut self, n: Node) -> R<Id> {
         let (owner, hash) = match n {
             Node::Var(rank, ty) => (ty, fingerprint([0, rank, ty])),
@@ -211,6 +211,7 @@ impl Dag<'_, '_, '_> {
         self.join(f, Tail::Span(tail))
     }
 
+    #[inline(always)]
     fn join(&mut self, f: Id, tail: Tail<'_>) -> R<Id> {
         let suffix = match tail {
             Tail::Input(args) => args,
@@ -319,7 +320,7 @@ impl Dag<'_, '_, '_> {
 
     /// Each environment is an interned (parent, value) pair. The empty
     /// environment takes no row, and node zero is an ordinary binding.
-    #[inline]
+    #[inline(always)]
     pub(super) fn push(&mut self, env: u32, x: Id) -> R<u32> {
         debug_assert_ne!(x, NONE);
         // IDs are one-based. The entry at index env would have ID env+1.
@@ -362,7 +363,7 @@ impl Dag<'_, '_, '_> {
     pub(super) fn outer(&self, env: u32) -> u32 {
         self.h.envs[(env - 1) as usize].0
     }
-    #[inline]
+    #[inline(always)]
     pub(super) fn slot(&mut self, mut env: u32, i: u32) -> R<Id> {
         if i >= env {
             return no();

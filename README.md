@@ -35,7 +35,6 @@ a theorem states the intended claim or that its assumptions are justified.
 We checked the 37.76 GB export once per thread count on an eight-vCPU
 AMD EPYC 7643 Linux VM using a native PGO build and the default 16 GiB
 managed memory limit. Wall time includes reading the compressed filesystem.
-The checker used 64 ranges per worker on this export.
 
 | Proof threads | Wall time | User instructions | Peak RSS |
 | ---: | ---: | ---: | ---: |

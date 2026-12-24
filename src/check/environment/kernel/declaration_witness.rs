@@ -379,6 +379,35 @@ impl Kernel<'_, '_> {
                 }
             }
         }
+        // In 3.2 an installed recursor with no visible equations stays
+        // stuck even on a constructor. No K or eta, and the common type
+        // is certified Nat. Missing metadata never supplies the empty range.
+        if qualify_concrete
+            && natural
+            && !schedule.k_indices
+            && let Some((value, ci)) = (match (self.vals[a as usize], self.vals[b as usize]) {
+                (Val::Nat(_), Val::Const { ci, .. }) => Some((b, ci)),
+                (Val::Const { ci, .. }, Val::Nat(_)) => Some((a, ci)),
+                _ => None,
+            })
+            && let Some(rec) = self.const_view(ci)?.rec()
+            && rec.data_major
+            && !rec.k
+            && !rec.eta
+            && rec.rules.is_empty()
+            // Cell counts include projections. Check every application tag.
+            && rec
+                .common
+                .checked_add(rec.nidx)
+                .and_then(|n| n.checked_add(1))
+                == Some(self.witness_application(value)?.len as u32)
+        {
+            let nat = self.nat_type()?;
+            if self.defeq(ty, nat)? {
+                schedule.renovation_difference = true;
+                return Ok(true);
+            }
+        }
         if let (Val::Nat(x), Val::Nat(y)) = (self.vals[a as usize], self.vals[b as usize]) {
             let nat = self.nat_type()?;
             if !self.defeq(ty, nat)? {

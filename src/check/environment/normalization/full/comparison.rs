@@ -1558,11 +1558,11 @@ impl Machine {
                         Phase::RecursorProjectionClassify => Evidence::RecursorProjection,
                         Phase::LocalProjectionClassify => Evidence::LocalProjection,
                         Phase::DistinctConstructorsClassify => Evidence::DistinctConstructors,
-                        Phase::RigidConstantsClassify
+                        Phase::RigidConstantsClassify | Phase::NoRuleClassify
                             if matches!(
                                 levels.profile(),
                                 crate::check::rules::RuleProfile::LeanExport320
-                            ) && spine::distinct_inductive_types(
+                            ) && spine::distinct_type_heads(
                                 self.left,
                                 self.right,
                                 scope,

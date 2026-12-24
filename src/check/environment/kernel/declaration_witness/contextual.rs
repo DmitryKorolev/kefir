@@ -88,6 +88,98 @@ impl Kernel<'_, '_> {
         Ok(Some(id))
     }
 
+    // The checked result and every argument are Nat. The opaque body
+    // cannot supply a reduction or a reason to skip any spine position.
+    fn opaque_nat_difference(&mut self, a: u32, b: u32) -> R<bool> {
+        use crate::check::environment::normalization::full::comparison::intrinsic_candidate;
+        let (
+            Val::Const { ci, li: 0, .. },
+            Val::Const {
+                ci: other, li: 0, ..
+            },
+        ) = (self.vals[a as usize], self.vals[b as usize])
+        else {
+            return Ok(false);
+        };
+        if ci != other
+            || !matches!(
+                self.levels.profile(),
+                crate::check::rules::RuleProfile::LeanExport320
+            )
+        {
+            return Ok(false);
+        }
+        let name = self.const_view(ci)?.name;
+        let Some(sig) = self.env.lookup(name, self.before, self.names, self.b)? else {
+            return Ok(false);
+        };
+        if sig.kind != StoredKind::Ordinary(Kind::Opaque)
+            || sig.safety != Safety::Safe
+            || !sig.parameters.is_empty()
+            || intrinsic_candidate(name, self.names, self.b)?
+        {
+            return Ok(false);
+        }
+        let TypeSource::Original(mut ty) = sig.ty else {
+            return Ok(false);
+        };
+        let (l, r) = (self.witness_application(a)?, self.witness_application(b)?);
+        if l.len != r.len || l.len == 0 {
+            return Ok(false);
+        }
+        let Some((nat, _, _)) = self.nat_ctors()? else {
+            return Ok(false);
+        };
+        let canon = self.const_view(nat)?.canon;
+        for i in 0..=l.len {
+            let arg = if i == l.len {
+                ty
+            } else {
+                let ExprKind::Pi(_, d, body, _) =
+                    self.exprs
+                        .get(ty, self.b)?
+                        .kind(self.exprs, self.levels, self.b)?
+                else {
+                    return Ok(false);
+                };
+                ty = body;
+                d
+            };
+            let ExprKind::Constant(n, []) =
+                self.exprs
+                    .get(arg, self.b)?
+                    .kind(self.exprs, self.levels, self.b)?
+            else {
+                return Ok(false);
+            };
+            if self.names.summary(n, self.b)?.canonical != canon {
+                return Ok(false);
+            }
+        }
+        for i in 0..l.len {
+            if l.args[i] == r.args[i] {
+                continue;
+            }
+            let (x, y) = (self.whnf(l.args[i])?, self.whnf(r.args[i])?);
+            match (self.vals[x as usize], self.vals[y as usize]) {
+                (Val::Nat(m), Val::Nat(n)) => {
+                    self.observe_pair(m, n)?;
+                    if !nat_eq(&self.nats[m as usize], &self.nats[n as usize], self.b)? {
+                        return Ok(true);
+                    }
+                }
+                (Val::Local { id: m, spine: 0 }, Val::Local { id: n, spine: 0 }) if m != n => {
+                    self.steps_by(2 * self.binders.len() as u64)?;
+                    if self.binders.contains(&x) && self.binders.contains(&y) {
+                        return Ok(true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
     fn contextual_value_difference(
         &mut self,
         a: u32,
@@ -139,6 +231,9 @@ impl Kernel<'_, '_> {
         }
         if a == b {
             return Ok(false);
+        }
+        if known_nat && self.opaque_nat_difference(a, b)? {
+            return Ok(true);
         }
         let (a_head, b_head) = (self.contextual_head(a)?, self.contextual_head(b)?);
         if self.binders.contains(&ty) {

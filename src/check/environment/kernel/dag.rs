@@ -519,7 +519,7 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
     }
     // Select the origin once per tree. Nested application operands share
     // it, including operands that occur only under a discarded redex.
-    #[inline]
+    #[inline(always)]
     fn read<const SRC: bool>(&mut self, e: ExprId, env: u32, li: u32) -> R<Id> {
         let li = if SRC { NONE } else { li };
         if li == NONE && e.slot() as usize >= self.k.expression_end {

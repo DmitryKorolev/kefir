@@ -987,7 +987,10 @@ impl State {
                         scope(Some(phase), parameters),
                         &self.environment,
                     )? {
-                        renovation_mismatch = s.renovation_field_mismatch;
+                        // A checked field can expose a Pi with the family itself
+                        // as domain. Only that completed negative survives wrappers.
+                        renovation_mismatch = s.renovation_field_mismatch
+                            || (family.renovation.is_some() && s.negative_domain);
                         #[cfg(feature = "introspection")]
                         capture_work(
                             work,
