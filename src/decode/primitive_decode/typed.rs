@@ -1519,7 +1519,7 @@ impl Decoder {
     /// In streaming mode the growing physical prefix is itself the complete
     /// expression ID index. Keep that frontier private until a run ends. The
     /// first line already passed dense_app. Every later line uses the same
-    /// parser and checks its three IDs against the latest published prefix.
+    /// app or binder parser and checks its IDs against the updated prefix.
     /// Never read across a chunk, declaration, or slow-path admission.
     #[inline]
     pub(super) fn publish_resident_apps(
@@ -1537,7 +1537,7 @@ impl Decoder {
         debug_assert!(self.expression_ids.next_dense(start));
         let (mut take, mut app) = first;
         let (mut used, mut next, mut reserved) = (0, start, 0_u64);
-        loop {
+        'run: loop {
             if take > line_room || app.id != next {
                 break;
             }
@@ -1563,10 +1563,49 @@ impl Decoder {
             b.observe(crate::resource::Event::TableLookups, 7);
             used += take;
             next += 1; // append_resident_app excludes u32::MAX.
-            let Some(row) = fast::app_line(&window[used..]) else {
-                break;
-            };
-            (take, app) = row;
+            loop {
+                if let Some(row) = fast::app_line(&window[used..]) {
+                    (take, app) = row;
+                    break;
+                }
+                let Some((length, binder)) = fast::binder_line(&window[used..]) else {
+                    break 'run;
+                };
+                if length > line_room
+                    || binder.id != next
+                    || binder.ty >= next
+                    || binder.body >= next
+                    || !self.name_ids.in_prefix(binder.name)
+                {
+                    break 'run;
+                }
+                // Use the same imported ordinal mapping as publish_dense_binder.
+                // Quotient initialization can introduce a physical gap.
+                let Ok(slot) = self.imported_name_slot(binder.name) else {
+                    break 'run;
+                };
+                let bytes = (length - 1) as u64 * SCRATCH_FACTOR;
+                if bytes > reserved {
+                    if b.reserve(bytes - reserved).is_err() {
+                        break 'run;
+                    }
+                    reserved = bytes;
+                }
+                if !self.expressions.append_resident_binder(
+                    next,
+                    NameId(slot),
+                    [binder.ty, binder.body],
+                    (binder.pi, binder.info),
+                    &self.names,
+                    b,
+                ) {
+                    break 'run;
+                }
+                // Four ID probes, three slot resolutions and three summaries.
+                b.observe(crate::resource::Event::TableLookups, 10);
+                used += length;
+                next += 1;
+            }
         }
         b.release(reserved).map_err(resource)?;
         let count = u64::from(next - start);

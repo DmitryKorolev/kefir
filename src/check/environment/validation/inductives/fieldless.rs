@@ -293,7 +293,13 @@ fn no_matching_family(
                     };
                     push(work, &mut todo, (a, false))?;
                 }
-                _ => (),
+                ExprKind::MData(..) => return Err(Stop::Unsupported),
+                ExprKind::Bound(_)
+                | ExprKind::Free(_)
+                | ExprKind::Sort(_)
+                | ExprKind::Natural(_)
+                | ExprKind::String(_)
+                | ExprKind::ByteArray(_) => (),
             }
         }
         Ok(true)

@@ -187,6 +187,15 @@ impl Directory {
         }
     }
 
+    // Pushing environment rows can move or fill a vacancy but cannot
+    // create a value. For a known absent value just relocate its slot.
+    pub(super) fn vacancy(&self, owner: u32, hash: u32) -> usize {
+        match self.pages.get(Self::page(owner)) {
+            Some(page) if !page.groups.is_empty() => Page::empty(&page.groups, hash),
+            _ => 0,
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn ensure_page(&mut self, i: usize, b: &mut Budget, reserved: &mut u64) -> R<()> {

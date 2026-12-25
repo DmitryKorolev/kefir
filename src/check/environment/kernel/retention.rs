@@ -512,7 +512,11 @@ impl GraphRetention {
             .saturating_add(inference_padding(k.infer_cache.len()))
             .saturating_add(replacement)
             .saturating_add(level_bytes as u64)
-            .saturating_add(crate::resource::charged::bytes::<Snapshot>() as u64);
+            // The actual allocation includes the spill directory. Its header
+            // does not influence the decision to keep a contiguous graph.
+            .saturating_add(
+                (crate::resource::charged::bytes::<Snapshot>() - dag::Stored::SPILL_HEADER) as u64,
+            );
         let quota = capture_quota(
             k.vals.len(),
             k.restored_end,

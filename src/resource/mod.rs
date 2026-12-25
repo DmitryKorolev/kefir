@@ -194,7 +194,7 @@ impl Budget {
         let free = self
             .storage_limit
             .saturating_sub(self.snapshot.live_capacity_bytes);
-        baseline.max((free / 4).min(256 << 20))
+        baseline.max((free / 4).min(MAX_CAPTURE))
     }
 
     pub(crate) fn worker_budget(&self, n: u64) -> Option<Self> {
@@ -848,3 +848,6 @@ impl Diagnostics {
 crate::resource::charged::charged! {
     (u32, u32, ReductionPath) => 12,
 }
+
+// Upper bound on the adaptive worker graph retention allowance.
+pub(crate) const MAX_CAPTURE: u64 = 256 << 20;

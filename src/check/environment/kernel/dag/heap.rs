@@ -3,6 +3,7 @@
 
 use super::directory::Directory;
 use super::*;
+use crate::resource::charged::bytes;
 
 struct Row {
     node: Node,
@@ -13,6 +14,7 @@ crate::resource::charged::charged! {
     Node => 20,
     Info => 12,
     Row => 32,
+    Vec<Row> => 24,
 }
 
 const EMPTY: Info = Info {
@@ -21,9 +23,91 @@ const EMPTY: Info = Info {
     whnf: NONE,
 };
 
+// A retained graph must fit its rows, their next doubling and a nonempty
+// header under the quota. Keep the largest eligible power of two contiguous.
+// Only graphs that must retire can enter the segmented suffix. Match the
+// source arena's 16 MiB growth unit, or one prefix for smaller quotas.
+const FIRST: usize =
+    1 << ((crate::resource::MAX_CAPTURE - 1) / (2 * bytes::<Row>() as u64)).ilog2();
+const CHUNK: usize = (16 << 20) / bytes::<Row>();
+const SPAN: usize = if FIRST < CHUNK { FIRST } else { CHUNK };
+
+#[derive(Default)]
+struct Rows {
+    first: Vec<Row>,
+    spill: Vec<Vec<Row>>,
+    len: Id,
+    limit: Id,
+}
+
+impl Rows {
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, b: &mut Budget, reserved: &mut u64) -> R<()> {
+        debug_assert_eq!(self.len, self.limit);
+        if (self.len as usize) >= FIRST {
+            return self.add_chunk(b, reserved);
+        }
+        room(b, reserved, &mut self.first, 1)?;
+        self.limit = logical(self.len as usize + 1) as Id;
+        Ok(())
+    }
+
+    fn add_chunk(&mut self, b: &mut Budget, reserved: &mut u64) -> R<()> {
+        room(b, reserved, &mut self.spill, 1)?;
+        charge_bytes(b, reserved, SPAN * bytes::<Row>())?;
+        let mut next = Vec::new();
+        next.try_reserve_exact(SPAN).map_err(|_| alloc_failed())?;
+        self.spill.push(next);
+        self.limit += SPAN as Id;
+        Ok(())
+    }
+
+    #[cold]
+    fn spilled(&self, x: usize) -> &Row {
+        let i = x - self.first.len();
+        &self.spill[i / SPAN][i % SPAN]
+    }
+
+    #[cold]
+    fn spilled_mut(&mut self, x: usize) -> &mut Row {
+        let i = x - self.first.len();
+        &mut self.spill[i / SPAN][i % SPAN]
+    }
+
+    #[inline(always)]
+    fn push(&mut self, row: Row) {
+        debug_assert!(self.len < self.limit);
+        self.spill.last_mut().unwrap_or(&mut self.first).push(row);
+        self.len += 1;
+    }
+}
+
+impl std::ops::Index<usize> for Rows {
+    type Output = Row;
+    #[inline(always)]
+    fn index(&self, x: usize) -> &Row {
+        if x < self.first.len() {
+            &self.first[x]
+        } else {
+            self.spilled(x)
+        }
+    }
+}
+impl std::ops::IndexMut<usize> for Rows {
+    #[inline(always)]
+    fn index_mut(&mut self, x: usize) -> &mut Row {
+        if x < self.first.len() {
+            &mut self.first[x]
+        } else {
+            self.spilled_mut(x)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Heap {
-    rows: Vec<Row>,
+    rows: Rows,
     edges: Vec<Id>,
     pub(super) envs: Vec<(u32, Id)>,
     // Only entries strictly below next_local are active. Reuse the
@@ -37,10 +121,11 @@ pub(super) struct Heap {
 }
 
 impl Stored {
+    pub(in super::super) const SPILL_HEADER: usize = bytes::<Vec<Row>>() + 2 * bytes::<Id>();
     // Occupied rows and edges only. Capacity padding and secondary
     // tables do not earn a higher retention allowance.
     pub(in super::super) fn payload_bytes(&self) -> u64 {
-        self.h.rows.len() as u64 * crate::resource::charged::bytes::<Row>() as u64
+        self.h.rows.len as u64 * crate::resource::charged::bytes::<Row>() as u64
             + self.h.edges.len() as u64 * crate::resource::charged::bytes::<Id>() as u64
     }
 
@@ -54,6 +139,11 @@ impl Stored {
             logical(xs.len()) as u64 * crate::resource::charged::bytes::<T>() as u64
         }
         let h = &self.h;
+        // Spilled graphs outgrew the quota under the doubling policy.
+        // Keep that decision even if the smaller actual charge now fits.
+        if !h.rows.spill.is_empty() {
+            return crate::resource::MAX_CAPTURE;
+        }
         let mut bytes =
             (2 * h.source.slots.len() as u64 * Exact::SLOT as u64).max(h.contexts.replacement());
         for pairs in &h.equal_pairs {
@@ -65,7 +155,7 @@ impl Stored {
         // Size the next replacement from the actual slots.
         bytes
             .max(h.index.replacement_bytes())
-            .max(grow(&h.rows))
+            .max(grow(&h.rows.first))
             .max(grow(&h.envs))
             .max(grow(&h.edges))
             .max(grow(&h.code))
@@ -105,17 +195,50 @@ fn fingerprint<const N: usize>(keys: [u32; N]) -> u32 {
 // operand (including the head) can own its immediate successor.
 // Compute the owner with the same fold as the fingerprint so splitting
 // the application differently never changes where we look for it.
-#[inline]
-fn call_key(head: Id, prefix: &[Id], tail: &[Id]) -> (Id, u32) {
-    // Run the two contiguous loops in order. Advancing a chained
-    // iterator one element at a time tests the transition on every edge.
-    let step = |(latest, hash): (Id, u32), &x: &Id| {
-        let hash = hash.rotate_left(7).wrapping_mul(0x9e37_79b1) ^ x;
-        (latest.max(x), hash)
-    };
-    let key = prefix.iter().fold((head, head), step);
-    let (newest, h) = tail.iter().fold(key, step);
-    (newest + 1, h)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CallKey {
+    newest: Id,
+    hash: u32,
+}
+
+impl CallKey {
+    #[inline]
+    fn new(head: Id) -> Self {
+        Self {
+            newest: head,
+            hash: head,
+        }
+    }
+
+    #[inline]
+    fn feed(&mut self, x: Id) {
+        self.newest = self.newest.max(x);
+        self.hash = self.hash.rotate_left(7).wrapping_mul(0x9e37_79b1) ^ x;
+    }
+
+    #[inline]
+    fn collect(head: Id, prefix: &[Id], tail: &[Id]) -> Self {
+        let mut key = Self::new(head);
+        for &x in prefix {
+            key.feed(x);
+        }
+        for &x in tail {
+            key.feed(x);
+        }
+        key
+    }
+
+    // The latest row has no successor yet. When it is the last argument
+    // the directory will not be consulted and the hash is immaterial.
+    #[inline]
+    fn for_join(next: Id, head: Id, prefix: &[Id], tail: &[Id]) -> Self {
+        let last = tail[tail.len() - 1];
+        if last + 1 == next {
+            Self::new(last)
+        } else {
+            Self::collect(head, prefix, tail)
+        }
+    }
 }
 
 impl Dag<'_, '_, '_> {
@@ -149,11 +272,13 @@ impl Dag<'_, '_, '_> {
 
     #[inline]
     fn publish(&mut self, entry: Option<(u32, usize, u32)>, node: Node) -> R<Id> {
-        if self.h.rows.len() >= (TYPED_BIT - 1) as usize {
+        let id = self.h.rows.len;
+        if id >= TYPED_BIT - 1 {
             return no();
         }
-        let id = self.h.rows.len() as Id;
-        room(self.k.b, &mut self.reserved, &mut self.h.rows, 1)?;
+        if id == self.h.rows.limit {
+            self.h.rows.grow(self.k.b, &mut self.reserved)?;
+        }
         if let Some((owner, at, hash)) = entry {
             self.h
                 .index
@@ -169,6 +294,8 @@ impl Dag<'_, '_, '_> {
             Node::Var(rank, ty) => (ty, fingerprint([0, rank, ty])),
             Node::Sort(l) => (0, fingerprint([1, l.slot()])),
             Node::Const(ci, li) => (0, fingerprint([2, ci, li])),
+            // Only closed and range-only binders use the whole environment.
+            // A nonempty exact mask uses captured_binder from both constructors.
             Node::Lam(d, s) => (d, fingerprint([3, d, s.body.slot(), s.env, s.li])),
             Node::Pi(d, s) => (d, fingerprint([4, d, s.body.slot(), s.env, s.li])),
             Node::Fun(d, s) => (d, fingerprint([5, d, s.body.slot(), s.env, s.li])),
@@ -190,6 +317,104 @@ impl Dag<'_, '_, '_> {
         }
     }
 
+    // A binder reads only its domain and the outer slots selected by
+    // its body's mask. Keep an existing environment as a witness for
+    // these slots. A compiled binder has only arguments at hand, so
+    // materialize its environment on a miss. Both paths compare every
+    // captured value, including zero, under the exact origin and instance.
+    #[inline(never)]
+    pub(super) fn captured_binder(
+        &mut self,
+        lambda: bool,
+        domain: Id,
+        mut scope: Scope,
+        mask: u32,
+        prefix: Option<Args>,
+    ) -> R<Id> {
+        let node = |s| {
+            if lambda {
+                Node::Lam(domain, s)
+            } else {
+                Node::Pi(domain, s)
+            }
+        };
+        if mask == 0 {
+            scope.env = 0;
+            return self.mk(node(scope));
+        }
+        let width = (u32::BITS - mask.leading_zeros()) as usize;
+        debug_assert!(prefix.is_none_or(|args| width <= args.len as usize));
+        self.k.steps_by(width as u64)?;
+        let mut values = [0; 31];
+        let captures = &mut values[..width];
+        let mut env = scope.env;
+        let mut fold = 0u32;
+        for (i, slot) in captures.iter_mut().enumerate() {
+            let x = if let Some(args) = prefix {
+                self.arg(args, args.len - 1 - i as u32)
+            } else {
+                if env == 0 {
+                    return no();
+                }
+                let (parent, x) = self.h.envs[(env - 1) as usize];
+                env = parent;
+                x
+            };
+            if (mask >> i) & 1 != 0 {
+                *slot = x;
+                fold = fold.rotate_left(7).wrapping_mul(0x9e37_79b1) ^ x;
+            }
+        }
+
+        let kind = if lambda { 3 } else { 4 };
+        let hash = fingerprint([kind, domain, scope.body.slot(), fold, scope.li]);
+        let extra = std::cell::Cell::new(0u64);
+        let probe = self.h.index.probe(domain, hash, |word| {
+            let other = match self.node(word - 1) {
+                Node::Lam(d, s) if lambda && d == domain => s,
+                Node::Pi(d, s) if !lambda && d == domain => s,
+                _ => return false,
+            };
+            if other.body != scope.body || other.li != scope.li {
+                return false;
+            }
+            if prefix.is_none() && scope.env == other.env {
+                return true;
+            }
+            // Charge every additional chain scan, even on a hash collision.
+            extra.set(extra.get() + width as u64);
+            let mut env = other.env;
+            for (i, &expected) in captures.iter().enumerate() {
+                if env == 0 {
+                    return false;
+                }
+                let (parent, x) = self.h.envs[(env - 1) as usize];
+                if (mask >> i) & 1 != 0 && x != expected {
+                    return false;
+                }
+                env = parent;
+            }
+            true
+        });
+        if extra.get() != 0 {
+            self.k.steps_by(extra.get())?;
+        }
+        let mut at = match probe {
+            Probe::Found(word) => return Ok(word - 1),
+            Probe::Vacant(at) => at,
+        };
+        if prefix.is_some() {
+            self.k.steps_by(width as u64)?;
+            let mut env = 0;
+            for &value in captures.iter().rev() {
+                env = self.push(env, value)?;
+            }
+            scope.env = env;
+            at = self.h.index.vacancy(domain, hash);
+        }
+        self.publish(Some((domain, at, hash)), node(scope))
+    }
+
     #[inline]
     pub(super) fn parts(&self, t: Id) -> (Id, Args) {
         match self.node(t) {
@@ -208,40 +433,95 @@ impl Dag<'_, '_, '_> {
         self.slice(a)[i as usize]
     }
 
+    // The short syntax walk already visits the arguments in order. Fold
+    // their graph IDs there, avoiding a second traversal. A substituted
+    // head may itself be an application, in which case its *operands*
+    // have to participate in the key instead of its ID.
+    #[inline(always)]
+    pub(super) fn read_call<const SRC: bool>(
+        &mut self,
+        f: Id,
+        ids: &mut [Id],
+        env: u32,
+        li: u32,
+    ) -> R<Id> {
+        debug_assert!((1..=MAX_ARITY).contains(&ids.len()));
+        let mut key = CallKey::new(f);
+        for x in ids.iter_mut() {
+            *x = self.read::<SRC>(ExprId::from_stored_original(*x), env, li)?;
+            key.feed(*x);
+        }
+        let head = self.node(f);
+        match head {
+            Node::Lam(_, scope) if !SRC => self.template_call(scope, ids),
+            Node::App(head, before, _) => self.join(head, before, Tail::Input(ids)),
+            _ => self.flat_call(f, ids, key),
+        }
+    }
+
     #[inline]
     pub(super) fn apps(&mut self, f: Id, args: &[Id]) -> R<Id> {
-        self.join(f, Tail::Input(args))
+        if args.is_empty() {
+            return Ok(f);
+        }
+        let (head, before) = self.parts(f);
+        if before.len == 0 && args.len() <= MAX_ARITY {
+            return self.flat_call(
+                head,
+                args,
+                CallKey::for_join(self.h.rows.len, head, &[], args),
+            );
+        }
+        self.join(head, before, Tail::Input(args))
     }
 
     #[inline]
     pub(super) fn apps_from(&mut self, f: Id, tail: Args) -> R<Id> {
-        self.join(f, Tail::Span(tail))
+        if tail.len == 0 {
+            return Ok(f);
+        }
+        let (head, before) = self.parts(f);
+        self.join(head, before, Tail::Span(tail))
+    }
+
+    // Keep one copy of each specialization. The flat one neither reads
+    // nor copies an old prefix and cannot borrow an existing edge span.
+    #[inline(never)]
+    fn flat_call(&mut self, head: Id, args: &[Id], key: CallKey) -> R<Id> {
+        debug_assert!(
+            key == CallKey::collect(head, &[], args)
+                || (key.newest + 1 == self.h.rows.len && args.last() == Some(&key.newest))
+        );
+        self.intern_call(head, Args::default(), Tail::Input(args), Some(key))
+    }
+
+    #[inline(never)]
+    fn join(&mut self, head: Id, before: Args, tail: Tail<'_>) -> R<Id> {
+        self.intern_call(head, before, tail, None)
     }
 
     #[inline(always)]
-    fn join(&mut self, f: Id, tail: Tail<'_>) -> R<Id> {
+    fn intern_call(
+        &mut self,
+        head: Id,
+        before: Args,
+        tail: Tail<'_>,
+        key: Option<CallKey>,
+    ) -> R<Id> {
         let suffix = match tail {
             Tail::Input(args) => args,
             Tail::Span(span) => &self.h.edges[range(span)],
         };
-        if suffix.is_empty() {
-            return Ok(f);
-        }
-        let (head, before) = self.parts(f);
+        debug_assert!(!suffix.is_empty());
         if suffix.len() > (NONE - before.len) as usize {
             return no();
         }
         let len = before.len + suffix.len() as u32;
         self.k.steps_by(u64::from(len) + 1)?;
         let prefix = self.slice(before);
-        let next = self.h.rows.len() as Id;
-        // A freshly constructed final operand proves absence immediately.
-        // No application containing it can have been published already.
-        let (adjacent, fold) = if suffix[suffix.len() - 1] + 1 == next {
-            (next, 0)
-        } else {
-            call_key(head, prefix, suffix)
-        };
+        let next = self.h.rows.len;
+        let key = key.unwrap_or_else(|| CallKey::for_join(next, head, prefix, suffix));
+        let adjacent = key.newest + 1;
         let entry = if adjacent == next {
             None
         } else {
@@ -270,7 +550,7 @@ impl Dag<'_, '_, '_> {
             if same(adjacent) {
                 return Ok(adjacent);
             }
-            let hash = fingerprint([9, fold, len]);
+            let hash = fingerprint([9, key.hash, len]);
             let probe = self
                 .h
                 .index

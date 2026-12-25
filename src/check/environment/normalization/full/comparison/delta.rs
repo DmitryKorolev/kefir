@@ -284,6 +284,23 @@ fn select_inner(
         );
     }
     let (a_regular, b_regular) = (a.regular_head, b.regular_head);
+    // Uncover the passed function before unfolding its counterpart.
+    // This changes only the next delta demand, never a comparison result.
+    if !source_delta
+        && let (Some((1, x)), Some((1, y))) = (a.priority, b.priority)
+        && x != y
+    {
+        let (lower, side) = if x < y {
+            (a_regular, 1)
+        } else {
+            (b_regular, 2)
+        };
+        if let Some((_, body, arity)) = lower
+            && forwards_head(body, arity, expressions, levels, budget)?
+        {
+            return Ok(side);
+        }
+    }
     Ok(match (a.priority, b.priority) {
         (Some(_), None) if b.projection != 0 => 9,
         (None, Some(_)) if a.projection != 0 => 6,
@@ -633,4 +650,37 @@ fn bounded_recursor_head(
         }
     }
     Ok(None)
+}
+
+// Only leading lambdas bind supplied parameters. Once we follow an
+// application spine, a lambda in function position is a redex, not
+// another binder of the wrapper. Trailing arguments may apply its result.
+fn forwards_head(
+    mut body: ExprId,
+    arity: usize,
+    expressions: &Expressions,
+    levels: &Levels,
+    budget: &mut Budget,
+) -> Result<bool, HeadError> {
+    let mut binders = 0;
+    let mut spine = false;
+    for _ in 0..16 {
+        budget.charge_work(1)?;
+        match expressions
+            .get(body, budget)?
+            .kind(expressions, levels, budget)?
+        {
+            ExprKind::Lambda(_, _, next, _) if !spine && binders < arity => {
+                binders += 1;
+                body = next;
+            }
+            ExprKind::App(function, _) => {
+                spine = true;
+                body = function;
+            }
+            ExprKind::Bound(index) => return Ok((index as usize) < binders),
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
 }

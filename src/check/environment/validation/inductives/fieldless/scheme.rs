@@ -663,15 +663,8 @@ impl Scratch {
                     }
                     let generated_ty = generated_domain(work, environment, domain)?;
                     let prop = work.levels.get(sort, work.budget)?.zero();
-                    let exposed = work.expose_checked(domain, path, scope, environment)?;
-                    let Some(classified) = self.recursive_field(
-                        work,
-                        domain,
-                        exposed.expression,
-                        exposed.path,
-                        scope,
-                        environment,
-                    )?
+                    let Some(classified) =
+                        self.recursive_field(work, domain, path, scope, environment)?
                     else {
                         return Ok(false);
                     };
@@ -784,34 +777,48 @@ impl Scratch {
         &mut self,
         work: &mut Working<'_>,
         domain: ExprId,
-        root: ExprId,
         mut path: ReductionPath,
         scope: Scope<'_>,
         environment: &Environment,
     ) -> Result<Option<RecursiveField>, Stop> {
         let start =
             u32::try_from(self.recursive_binders.len()).map_err(|_| ResourceError::Counter)?;
-        let exposed_free = no_block(work, root, &self.family_set)?;
-        let raw_pi = matches!(kind(work, domain)?, ExprKind::Pi(..));
-        if !self.recursive || (raw_pi && !self.reflexive) {
-            // The raw pass excluded block-named projections. On these checked
-            // domains the membership scan therefore detects family constants.
-            let raw_occurs = if domain == root {
-                !exposed_free
-            } else {
-                !no_block(work, domain, &self.family_set)?
-            };
-            self.recursive |= raw_occurs;
-            self.reflexive |= raw_pi && raw_occurs;
+        // The field is already checked. Earlier constants cannot refer to
+        // this block and opened locals have no bodies. Absence suffices for
+        // positivity without deriving any fact about the reduced head.
+        let plain = |path| RecursiveField {
+            family: 0,
+            indices: None,
+            telescope: FieldSpan { start, len: 0 },
+            path,
+        };
+        if no_block(work, domain, &self.family_set)? {
+            return Ok(Some(plain(path)));
         }
-        if exposed_free {
-            return Ok(Some(RecursiveField {
-                family: 0,
-                indices: None,
-                telescope: FieldSpan { start, len: 0 },
-                path,
-            }));
+        // Raw validation excluded block-named projections. Preserve raw
+        // metadata even if reduction discards every family occurrence.
+        self.recursive = true;
+        self.reflexive |= matches!(kind(work, domain)?, ExprKind::Pi(..));
+        let exposed = work.expose_checked(domain, path, scope, environment)?;
+        path = exposed.path;
+        let root = exposed.expression;
+        if root != domain && no_block(work, root, &self.family_set)? {
+            return Ok(Some(plain(path)));
         }
+        self.exposed_occurrence(work, root, path, scope, environment, start)
+    }
+
+    // The caller has completed exposure and found a family occurrence in
+    // the returned syntax. A missing committed head still cannot reject.
+    fn exposed_occurrence(
+        &mut self,
+        work: &mut Working<'_>,
+        root: ExprId,
+        mut path: ReductionPath,
+        scope: Scope<'_>,
+        environment: &Environment,
+        start: u32,
+    ) -> Result<Option<RecursiveField>, Stop> {
         let original = root;
         let mut root = root;
         while let ExprKind::Pi(_, domain, body, _) = kind(work, root)? {

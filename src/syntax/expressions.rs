@@ -166,6 +166,11 @@ const _: () = assert!(std::mem::size_of::<StoredExpression>() == 16);
 const WIDE_DEPTH_OFFSET: u32 = STRUCTURE_DEPTH + 1;
 const RANGE_ONLY_DEPTH: u32 = (1 << 17) - WIDE_DEPTH_OFFSET;
 
+// Applications have no binder annotation. When a range fits in u16,
+// this bit lets the row keep both ends of the interval in `loose`.
+// Otherwise the full u32 is still available for the upper bound.
+const WIDE_APP_BIT: u32 = 1 << BINDER_SHIFT;
+
 #[derive(Clone, Copy)]
 enum BoundReads {
     Mask(u32),
@@ -195,7 +200,44 @@ impl BoundReads {
     }
 }
 
+fn binder_ordinal(slot: u32, body: u32) -> Option<u32> {
+    slot.checked_sub(body)
+        .filter(|gap| (1..=16).contains(gap))
+        .map(|gap| gap - 1)
+}
+
+fn binder_summary(
+    name_depth: u32,
+    domain: StoredExpression,
+    body: StoredExpression,
+) -> (u32, BoundReads, u32) {
+    (
+        name_depth.max(domain.depth()).max(body.depth()),
+        domain.reads().union(body.reads().under_binder()),
+        domain.flags() | body.flags(),
+    )
+}
+
 impl StoredExpression {
+    #[inline]
+    fn encode(descriptor: Descriptor, reads: BoundReads, ordinal: u32, escape: bool) -> Self {
+        let depth = descriptor.header >> DEPTH_SHIFT;
+        let (depth_code, loose) = match reads {
+            BoundReads::Mask(bits) if depth < RANGE_ONLY_DEPTH => (depth, bits),
+            _ if depth < RANGE_ONLY_DEPTH => (depth + WIDE_DEPTH_OFFSET, reads.range()),
+            _ => (depth, reads.range()),
+        };
+        let header = (descriptor.header & ((1 << DEPTH_SHIFT) - 1))
+            | (depth_code << DEPTH_SHIFT)
+            | (ordinal << STORED_ORDINAL_SHIFT)
+            | if escape { STORED_ESCAPE } else { 0 };
+        Self {
+            header,
+            fields: [descriptor.fields[0], descriptor.fields[1]],
+            loose,
+        }
+    }
+
     // The application tag has no third operand. A nonzero private
     // nibble bounds construction along both edges, counting shared uses
     // separately. It never certifies that a constant is well typed.
@@ -208,16 +250,26 @@ impl StoredExpression {
     }
 
     fn construction_bound(self, argument: Self) -> u32 {
-        let function = match self.header & TAG_MASK {
-            6 if self.header & STORED_ESCAPE == 0
-                && (self.header & STORED_ORDINAL_MASK) <= (4 << STORED_ORDINAL_SHIFT) =>
-            {
-                0
+        // Rotate escape into bit zero, beside the four tag and four
+        // ordinal bits. Cost 16 denotes a lazy head or an overflow.
+        const FUNCTION: [u8; 512] = {
+            let mut table = [16; 512];
+            let mut n = 0;
+            while n <= 15 {
+                if n <= 4 {
+                    table[(6 | (n << STORED_ORDINAL_SHIFT)) << 1] = 1;
+                }
+                if n != 0 {
+                    let index = (3 | (n << STORED_ORDINAL_SHIFT)) << 1;
+                    table[index] = n as u8 + 1;
+                    table[index + 1] = n as u8 + 1;
+                }
+                n += 1;
             }
-            3 if self.application_bound() != 0 => self.application_bound(),
-            _ => return 0,
+            table
         };
-        let cost = function + 1 + argument.application_bound();
+        let index = self.header.rotate_left(1) & 511;
+        let cost = u32::from(FUNCTION[index as usize]) + argument.application_bound();
         if cost <= 15 { cost } else { 0 }
     }
 
@@ -234,9 +286,49 @@ impl StoredExpression {
         }
     }
 
+    // The stored summary must be independent of decoder buffer boundaries.
+    #[inline]
+    fn pack_interval(&mut self, x: Self, y: Self) {
+        if self.stored_depth() >= RANGE_ONLY_DEPTH && self.loose <= u16::MAX as u32 {
+            // Application introduces no binder, so both children use the
+            // same coordinates. A mask already supplies its own lower end.
+            let lo = x.first_possible_read().min(y.first_possible_read());
+            if lo != 0 && lo < self.loose {
+                self.header |= WIDE_APP_BIT;
+                self.loose = self.loose << 16 | lo;
+            }
+        }
+    }
+
+    fn has_interval(self) -> bool {
+        self.header & (TAG_MASK | WIDE_APP_BIT) == 3 | WIDE_APP_BIT
+    }
+    fn unpacked_loose(self) -> u32 {
+        if self.has_interval() {
+            self.loose >> 16
+        } else {
+            self.loose
+        }
+    }
+    // No bound variables is the identity for min. For a range without
+    // evidence about its lower end we must include position zero.
+    fn first_possible_read(self) -> u32 {
+        if self.loose == 0 {
+            return u32::MAX;
+        }
+        if self.stored_depth() < RANGE_ONLY_DEPTH {
+            self.loose.trailing_zeros()
+        } else if self.has_interval() {
+            self.loose & 0xffff
+        } else if self.header & TAG_MASK == 0 {
+            self.fields[0]
+        } else {
+            0
+        }
+    }
     fn reads(self) -> BoundReads {
         if self.stored_depth() >= RANGE_ONLY_DEPTH {
-            BoundReads::Range(self.loose)
+            BoundReads::Range(self.unpacked_loose())
         } else {
             BoundReads::Mask(self.loose)
         }
@@ -255,7 +347,7 @@ impl StoredExpression {
     fn alpha_fingerprint(&self) -> u32 {
         let tag = self.header & TAG_MASK;
         let flags = self.flags() & (FREE | PARAM | META);
-        mix(mix(tag, flags), self.loose)
+        mix(mix(tag, flags), self.unpacked_loose())
     }
     fn fingerprint(&self) -> u32 {
         mix(self.alpha_fingerprint(), self.depth())
@@ -345,8 +437,13 @@ impl Expression<'_> {
             .ok_or(ResourceError::Invariant)
     }
     fn raw_descriptor(self, expressions: &Expressions) -> Result<Descriptor, ResourceError> {
+        let private = if self.is_application() {
+            STORED_BITS | WIDE_APP_BIT
+        } else {
+            STORED_BITS
+        };
         Ok(Descriptor {
-            header: (self.stored.header & !STORED_BITS & ((1 << DEPTH_SHIFT) - 1))
+            header: (self.stored.header & !private & ((1 << DEPTH_SHIFT) - 1))
                 | (self.stored.depth() << DEPTH_SHIFT),
             fields: [
                 self.stored.fields[0],
@@ -420,6 +517,16 @@ impl Expression<'_> {
     pub(crate) fn plain_binding_mask(self) -> Option<u32> {
         if self.flags() & (FREE | META) == 0 {
             self.binding_mask()
+        } else {
+            None
+        }
+    }
+    /// A nonempty interval [first, end) covering all loose variables of
+    /// a wide application. Free locals and metadata still require the
+    /// full environment.
+    pub(crate) fn wide_interval(self) -> Option<(u32, u32)> {
+        if self.stored.has_interval() && self.flags() & (FREE | META) == 0 {
+            Some((self.stored.loose & 0xffff, self.stored.loose >> 16))
         } else {
             None
         }
@@ -1068,9 +1175,7 @@ impl Expressions {
         let third = expression.descriptor.fields[2];
         let first = (slot as usize).is_multiple_of(OPERAND_BLOCK);
         let inline = if matches!(expression.descriptor.header & TAG_MASK, 4 | 5) {
-            slot.checked_sub(third)
-                .filter(|gap| (1..=16).contains(gap))
-                .map(|gap| gap - 1)
+            binder_ordinal(slot, third)
         } else {
             (third <= 15).then_some(third)
         };
@@ -1106,16 +1211,6 @@ impl Expressions {
         } else {
             inline.ok_or(ResourceError::Invariant)?
         };
-        let depth = expression.descriptor.header >> DEPTH_SHIFT;
-        let (depth_code, loose) = match reads {
-            BoundReads::Mask(bits) if depth < RANGE_ONLY_DEPTH => (depth, bits),
-            _ if depth < RANGE_ONLY_DEPTH => (depth + WIDE_DEPTH_OFFSET, reads.range()),
-            _ => (depth, reads.range()),
-        };
-        let header = (expression.descriptor.header & ((1 << DEPTH_SHIFT) - 1))
-            | (depth_code << DEPTH_SHIFT)
-            | (ordinal << STORED_ORDINAL_SHIFT)
-            | if escape { STORED_ESCAPE } else { 0 };
         // The budget helper has no charges/events when capacity suffices.
         // Keep that predicate at the caller to avoid its growth-path frame on
         // ordinary appends; every actual growth still uses the same helper.
@@ -1139,14 +1234,7 @@ impl Expressions {
             self.grow_operands(export, budget)?;
         }
         Ok(NodePlan {
-            node: StoredExpression {
-                header,
-                fields: [
-                    expression.descriptor.fields[0],
-                    expression.descriptor.fields[1],
-                ],
-                loose,
-            },
+            node: StoredExpression::encode(expression.descriptor, reads, ordinal, escape),
             slot,
             block_base: first.then_some(base),
             extra: escape.then_some(third),
@@ -1391,9 +1479,35 @@ impl Expressions {
         ResourceError::Invariant
     }
 
-    /// Only the dense prefix with packed binding masks can use this route.
-    /// No fallible operation remains after charging the row. A refusal leaves
-    /// ordinary admission responsible for the record and its errors.
+    /// The resident route must not grow either allocation. On refusal
+    /// the decoder releases its shared reservation and retries one row.
+    #[inline]
+    fn resident_room(&self, slot: u32, budget: &Budget) -> bool {
+        let n = self.nodes.len();
+        self.renumber.is_none()
+            && slot != u32::MAX
+            && slot as usize == n
+            && nodes::has_room(&self.nodes, n + 1)
+            && budget.has_work_headroom(1)
+            && (!n.is_multiple_of(OPERAND_BLOCK)
+                || (self.extra_bases.len() < self.extra_bases.capacity()
+                    && self.extra_operands.len() <= u32::MAX as usize))
+    }
+
+    #[inline]
+    fn push_resident(&mut self, node: StoredExpression, budget: &mut Budget) -> bool {
+        // No fallible operation after charging. Inline operands leave
+        // the side array unchanged even at a new block boundary.
+        if budget.charge_work(1).is_err() {
+            return false;
+        }
+        if self.nodes.len().is_multiple_of(OPERAND_BLOCK) {
+            self.extra_bases.push(self.extra_operands.len() as u32);
+        }
+        self.nodes.push(node);
+        true
+    }
+
     #[inline]
     pub(crate) fn append_resident_app(
         &mut self,
@@ -1402,50 +1516,79 @@ impl Expressions {
         argument: u32,
         budget: &mut Budget,
     ) -> bool {
-        let n = self.nodes.len();
-        if self.renumber.is_some()
-            || slot == u32::MAX
-            || slot as usize != n
-            || function >= slot
-            || argument >= slot
-            || !nodes::has_room(&self.nodes, n + 1)
-            || !budget.has_work_headroom(1)
-        {
-            return false;
-        }
-        let first = n.is_multiple_of(OPERAND_BLOCK);
-        if first
-            && (self.extra_bases.len() == self.extra_bases.capacity()
-                || self.extra_operands.len() > u32::MAX as usize)
-        {
+        if function >= slot || argument >= slot || !self.resident_room(slot, budget) {
             return false;
         }
         let x = self.nodes[function as usize];
         let y = self.nodes[argument as usize];
         let depth = x.stored_depth().max(y.stored_depth()) + 1;
-        if depth >= RANGE_ONLY_DEPTH || budget.charge_work(1).is_err() {
+        let fields = [function, argument, 0];
+        let flags = x.flags() | y.flags();
+        let mut node = if depth < RANGE_ONLY_DEPTH {
+            StoredExpression {
+                header: Descriptor::new(3, BinderInfo::Default, depth, flags, fields).header,
+                fields: [function, argument],
+                loose: x.loose | y.loose,
+            }
+        } else {
+            // A range code need not order like the actual depth. Decode
+            // both depths and combine the logical reads as for scalar rows.
+            let actual = x.depth().max(y.depth()) + 1;
+            if actual > STRUCTURE_DEPTH {
+                return false;
+            }
+            StoredExpression::encode(
+                Descriptor::new(3, BinderInfo::Default, actual, flags, fields),
+                x.reads().union(y.reads()),
+                0,
+                false,
+            )
+        };
+        if self.nodes.len() >= CONSTRUCTION_HINT_FRONTIER {
+            node.header |= x.construction_bound(y) << STORED_ORDINAL_SHIFT;
+        }
+        node.pack_interval(x, y);
+        self.push_resident(node, budget)
+    }
+
+    #[inline]
+    pub(crate) fn append_resident_binder(
+        &mut self,
+        slot: u32,
+        name: NameId,
+        [domain, body]: [u32; 2],
+        (pi, info): (bool, BinderInfo),
+        names: &impl LevelNames,
+        budget: &mut Budget,
+    ) -> bool {
+        if domain >= slot || !self.resident_room(slot, budget) {
             return false;
         }
-        let mut header = Descriptor::new(
-            3,
-            BinderInfo::Default,
-            depth,
-            x.flags() | y.flags(),
-            [function, argument, 0],
+        let Some(ordinal) = binder_ordinal(slot, body) else {
+            return false;
+        };
+        let Ok(summary) = names.raw_summary(name) else {
+            return false;
+        };
+        let (depth, reads, flags) = binder_summary(
+            summary.depth,
+            self.nodes[domain as usize],
+            self.nodes[body as usize],
+        );
+        if depth >= STRUCTURE_DEPTH {
+            return false;
+        }
+        let descriptor = Descriptor::new(
+            if pi { 5 } else { 4 },
+            info,
+            depth + 1,
+            flags,
+            [name.0, domain, body],
+        );
+        self.push_resident(
+            StoredExpression::encode(descriptor, reads, ordinal, false),
+            budget,
         )
-        .header;
-        if n >= CONSTRUCTION_HINT_FRONTIER {
-            header |= x.construction_bound(y) << STORED_ORDINAL_SHIFT;
-        }
-        if first {
-            self.extra_bases.push(self.extra_operands.len() as u32);
-        }
-        self.nodes.push(StoredExpression {
-            header,
-            fields: [function, argument],
-            loose: x.loose | y.loose,
-        });
-        true
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -1479,6 +1622,7 @@ impl Expressions {
         if self.nodes.len() >= CONSTRUCTION_HINT_FRONTIER {
             plan.node.header |= x.construction_bound(y) << STORED_ORDINAL_SHIFT;
         }
+        plan.node.pack_interval(x, y);
         self.publish_node::<EXPORT>(plan);
         Ok(ExprId(slot))
     }
@@ -1543,14 +1687,7 @@ impl Expressions {
                 };
                 binder = annotation;
                 fields = [name.0, domain.0, body.0];
-                (
-                    name_summary
-                        .depth
-                        .max(domain_node.depth())
-                        .max(body_node.depth()),
-                    domain_node.reads().union(body_node.reads().under_binder()),
-                    domain_node.flags() | body_node.flags(),
-                )
+                binder_summary(name_summary.depth, domain_node, body_node)
             }
             ExprKind::Constant(name, args) => {
                 budget

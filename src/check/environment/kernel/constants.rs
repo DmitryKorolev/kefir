@@ -172,7 +172,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
 
     // Validated signatures have distinct formal names. Both callers have
     // checked arity before comparing the ordered actuals.
-    fn identity_arguments(&mut self, params: &[NameId], li: u32) -> R<bool> {
+    pub(super) fn identity_arguments(&mut self, params: &[NameId], li: u32) -> R<bool> {
         debug_assert_eq!(params.len(), self.li_levels(li).len());
         self.b.charge_work(
             (params.len() as u64)

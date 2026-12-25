@@ -12,7 +12,7 @@ impl Args {
         }
     }
     #[inline]
-    fn take(self, n: u32) -> Self {
+    pub(super) fn take(self, n: u32) -> Self {
         debug_assert!(n <= self.len);
         Self {
             start: self.start,

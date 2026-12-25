@@ -26,6 +26,8 @@ mod typing;
 
 // Zero is a value ID. NONE is reserved throughout the kernel.
 type Id = u32;
+// The source walker delegates longer spines to wide().
+const MAX_ARITY: usize = 15;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Scope {
@@ -73,6 +75,9 @@ struct Info {
 }
 
 const TYPED_BIT: u32 = 1 << 31;
+// publish() reserves this value. It marks a lambda whose domain
+// and body are verified but whose synthetic Pi was never demanded.
+const CHECKED_LAMBDA: Id = TYPED_BIT - 1;
 impl Info {
     // A definition or Pi can carry a substitution program until it has a WHNF.
     // No program offset can be read as a term or an equation.
@@ -87,7 +92,7 @@ impl Info {
 
     #[inline]
     fn ty(self) -> Id {
-        if self.inferred < TYPED_BIT {
+        if self.inferred < CHECKED_LAMBDA {
             self.inferred
         } else {
             NONE
@@ -95,11 +100,8 @@ impl Info {
     }
     #[inline]
     fn known(self) -> Id {
-        if self.inferred == NONE {
-            NONE
-        } else {
-            self.inferred & !TYPED_BIT
-        }
+        let t = self.inferred & !TYPED_BIT;
+        if t < CHECKED_LAMBDA { t } else { NONE }
     }
     #[inline]
     fn remember(&mut self, ty: Id) {
@@ -110,7 +112,7 @@ impl Info {
     }
     #[inline]
     fn verify(&mut self, ty: Id) {
-        debug_assert!(ty < TYPED_BIT - 1);
+        debug_assert!(ty <= CHECKED_LAMBDA);
         self.inferred = ty;
     }
 
@@ -140,7 +142,7 @@ pub(super) struct Stored {
     reserved: u64,
     next_local: u32,
 }
-crate::resource::charged::charged! { Stored => 400 }
+crate::resource::charged::charged! { Stored => 400 + Stored::SPILL_HEADER }
 
 // A direct context entry is the entire input triple and a graph handle.
 // The upper/lower halves of pair never truncate a source or capture. In
@@ -398,60 +400,25 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
     }
 
     #[inline]
-    fn trim_scope(&mut self, body: ExprId, env: u32, li: u32) -> R<Scope> {
+    fn binder(&mut self, lambda: bool, domain: Id, body: ExprId, env: u32, li: u32) -> R<Id> {
         let n = self.k.exprs.get(body, self.k.b)?;
         let li = if li != NONE && !n.has_param() && !n.has_free() {
             0
         } else {
             li
         };
-        let parents = match n.plain_binding_mask() {
-            Some(mask) => mask >> 1,
-            None => return Ok(Scope { body, env, li }),
-        };
-        let env = if parents == 0 {
-            0
-        } else {
-            self.project_scope(env, parents)?
-        };
-        Ok(Scope { body, env, li })
+        let scope = Scope { body, env, li };
+        match n.plain_binding_mask() {
+            Some(mask) => self.captured_binder(lambda, domain, scope, mask >> 1, None),
+            // A range records no gaps. Use the whole environment as before.
+            None => self.mk(if lambda {
+                Node::Lam(domain, scope)
+            } else {
+                Node::Pi(domain, scope)
+            }),
+        }
     }
 
-    fn project_scope(&mut self, mut env: u32, mut bits: u32) -> R<u32> {
-        let mut stack = [0; 31];
-        let mut k = 0;
-        let mut rebuild = 0;
-        let old = env;
-        let mut tail = env;
-        self.k
-            .steps_by(u64::from(u32::BITS - bits.leading_zeros()))?;
-        while bits != 0 {
-            if env == 0 {
-                return no();
-            }
-            let (parent, x) = self.h.envs[(env - 1) as usize];
-            let used = if bits & 1 == 0 { 0 } else { x };
-            stack[k] = used;
-            k += 1;
-            if x != used {
-                rebuild = k;
-                tail = parent;
-            }
-            env = parent;
-            bits >>= 1;
-        }
-        if env != 0 {
-            rebuild = k;
-            tail = 0
-        }
-        if rebuild == 0 {
-            return Ok(old);
-        }
-        for &x in stack[..rebuild].iter().rev() {
-            tail = self.push(tail, x)?;
-        }
-        Ok(tail)
-    }
     #[inline]
     fn extend_for_body(&mut self, env: u32, x: Id, n: Expression<'w>) -> R<u32> {
         match n.plain_binding_mask() {
@@ -536,6 +503,43 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
         self.read_scoped::<SRC>(n, env, li, NONE)
     }
 
+    // The caller charges the entire skipped distance, including any
+    // pending slot. Keep the same short walk for both mask encodings.
+    #[inline]
+    fn ancestor(&mut self, mut env: u32, skip: u32) -> R<u32> {
+        if skip >= 8 {
+            if env == 0 {
+                return no();
+            }
+            return self.displayed(env, skip);
+        }
+        for _ in 0..skip {
+            if env == 0 {
+                return no();
+            }
+            env = self.outer(env);
+        }
+        Ok(env)
+    }
+
+    // Only the cache key drops the unused prefix. A miss still evaluates
+    // the expression at its original de Bruijn indices.
+    #[inline(never)]
+    fn range_key(&mut self, n: Expression<'w>, env: u32) -> R<u32> {
+        let Some((skip, end)) = n.wide_interval() else {
+            return Ok(env);
+        };
+        // Beyond the lexical display, even a warm lookup would have
+        // to walk the tail again. Keep the constant-time full key there.
+        if skip >= WINDOW as u32 {
+            return Ok(env);
+        }
+        if skip + 1 == end {
+            return self.slot(env, skip);
+        }
+        self.k.steps_by(u64::from(skip))?;
+        self.ancestor(env, skip)
+    }
     // A binder can leave its newest slot pending until a context miss.
     // The key is either one captured value, an ancestor environment, or
     // the whole environment. Only the last case needs the extension to
@@ -585,22 +589,9 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
                     let skip = mask.trailing_zeros();
                     self.k.steps_by(u64::from(skip))?;
                     let skip = skip - u32::from(pending != NONE);
-                    if skip >= 8 {
-                        if env == 0 {
-                            return no();
-                        }
-                        self.displayed(env, skip)?
-                    } else {
-                        let mut c = env;
-                        for _ in 0..skip {
-                            if c == 0 {
-                                return no();
-                            }
-                            c = self.outer(c);
-                        }
-                        c
-                    }
+                    self.ancestor(env, skip)?
                 }
+                None => self.range_key(n, env)?,
                 _ => env,
             }
         };
@@ -774,7 +765,7 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
         // Use the same checked inline operands as for subsequent spine
         // edges. No argument is dropped even for a syntactic redex.
         if let Some((f, a)) = n.application_operands(self.k.b) {
-            let mut ids = [0u32; 16];
+            let mut ids = [0u32; MAX_ARITY + 1];
             let mut i = ids.len() - 1;
             ids[i] = a.slot();
             let mut head = f;
@@ -794,13 +785,7 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
                 ids[i] = arg.slot();
                 head = fun;
             };
-            for x in &mut ids[i..] {
-                *x = self.read::<SRC>(ExprId::from_stored_original(*x), env, li)?;
-            }
-            if !src && let Node::Lam(_, scope) = self.node(fun) {
-                return self.template_call(scope, &ids[i..]);
-            }
-            return self.apps(fun, &ids[i..]);
+            return self.read_call::<SRC>(fun, &mut ids[i..], env, li);
         }
         let tag = match n.kind(self.k.exprs, self.k.levels, self.k.b)? {
             ExprKind::App(..) => return no(),
@@ -820,14 +805,14 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
                 }
                 Node::Const(ci, cli)
             }
-            ExprKind::Lambda(_, dom, body, _) => Node::Lam(
-                self.read::<SRC>(dom, env, li)?,
-                self.trim_scope(body, env, li)?,
-            ),
-            ExprKind::Pi(_, dom, body, _) => Node::Pi(
-                self.read::<SRC>(dom, env, li)?,
-                self.trim_scope(body, env, li)?,
-            ),
+            ExprKind::Lambda(_, dom, body, _) => {
+                let d = self.read::<SRC>(dom, env, li)?;
+                return self.binder(true, d, body, env, li);
+            }
+            ExprKind::Pi(_, dom, body, _) => {
+                let d = self.read::<SRC>(dom, env, li)?;
+                return self.binder(false, d, body, env, li);
+            }
             ExprKind::Projection(name, idx, x) => {
                 let sci = self.k.const_info(name)?;
                 Node::Proj(sci, idx, self.read::<SRC>(x, env, li)?)

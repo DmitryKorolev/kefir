@@ -150,14 +150,42 @@ impl Dag<'_, '_, '_> {
         self.derive::<true>(t, expected).map(|_| ())
     }
 
-    /// Return the intrinsic type even in checking mode. Expected types never
-    /// populate the type memo. The verified path ignores every known-only hit.
+    // Only a successful check against an expectation can return
+    // CHECKED_LAMBDA. check discards the result and Let resolves it
+    // before recording its own type. Neither the expectation nor the
+    // marker may serve as an intrinsic type.
     #[inline]
+    fn checked_lambda_type(&mut self, t: Id) -> R<Id> {
+        let Node::Lam(domain, scope) = self.node(t) else {
+            return no();
+        };
+        let ty = self.mk(Node::Fun(domain, scope))?;
+        self.info_mut(t).verify(ty);
+        Ok(ty)
+    }
+
+    /// A verified lambda can postpone its intrinsic type until the
+    /// next query. No expected type ever populates the type memo.
+    /// The verified path ignores every known-only hit.
+    #[inline(always)]
     fn derive<const VERIFY: bool>(&mut self, t: Id, expected: Id) -> R<Id> {
         debug_assert!(VERIFY || expected == NONE);
         let info = self.info(t);
         let ty = if VERIFY { info.ty() } else { info.known() };
-        if ty != NONE {
+        if ty == NONE {
+            return self.derive_uncached::<VERIFY>(t, expected, info.inferred);
+        }
+        if VERIFY && expected != NONE && ty != expected {
+            self.require_type_equal(ty, expected)?;
+        }
+        Ok(ty)
+    }
+
+    // Set up the recursive checker and save the local frontier only on a miss.
+    #[inline(never)]
+    fn derive_uncached<const VERIFY: bool>(&mut self, t: Id, expected: Id, prior: Id) -> R<Id> {
+        if prior == CHECKED_LAMBDA {
+            let ty = self.checked_lambda_type(t)?;
             if VERIFY && expected != NONE && ty != expected {
                 self.require_type_equal(ty, expected)?;
             }
@@ -235,9 +263,13 @@ impl Dag<'_, '_, '_> {
                         let codomain = self.open_codomain(range, x)?;
                         let body = self.body(scope, x)?;
                         self.check(body, codomain)?;
-                        // The common fresh variable proves the whole binder
-                        // comparison. Keep the lambda's own type for reuse.
-                        return self.mk(Node::Fun(domain, scope));
+                        // A comparison can be the last use. Preserve
+                        // any previously established intrinsic identity.
+                        return if self.info(t).inferred == NONE {
+                            Ok(CHECKED_LAMBDA)
+                        } else {
+                            self.mk(Node::Fun(domain, scope))
+                        };
                     }
                     let x = self.fresh(domain)?;
                     let body = self.body(scope, x)?;
@@ -289,7 +321,12 @@ impl Dag<'_, '_, '_> {
                     self.push(self.outer(scope.env), x)?
                 };
                 let body = self.eval(scope.body, env, scope.li)?;
-                return self.derive::<VERIFY>(body, expected);
+                let ty = self.derive::<VERIFY>(body, expected)?;
+                return if ty == CHECKED_LAMBDA {
+                    self.checked_lambda_type(body)
+                } else {
+                    Ok(ty)
+                };
             }
             Node::Proj(sci, index, x) => self.projected_type::<VERIFY>(sci, index, x)?,
         };
@@ -316,7 +353,30 @@ impl Dag<'_, '_, '_> {
             return no();
         }
         let Some(ty) = info.ty else { return no() };
-        self.eval(ty, 0, li)
+        let substitution = self.signature_substitution(li)?;
+        self.eval(ty, 0, substitution)
+    }
+
+    // Keep the constant's full arguments. Only its formed signature
+    // can use typed identity (zero), never original syntax (NONE).
+    // As in eval_template, duplicate handles and raw imax rebuilding
+    // forbid this shortcut even when the parameter names agree.
+    #[inline]
+    fn signature_substitution(&mut self, li: u32) -> R<u32> {
+        if li == 0 || self.k.levels.has_raw_imax_rebuild() {
+            return Ok(li);
+        }
+        let inst = self.k.linsts[li as usize];
+        let formals: &[NameId] = match &inst.owner {
+            InstanceOwner::Singleton(name) => std::slice::from_ref(name),
+            InstanceOwner::Pair(names) => names,
+            _ => return Ok(li),
+        };
+        if self.k.identity_arguments(formals, li)? {
+            Ok(0)
+        } else {
+            Ok(li)
+        }
     }
 
     fn literal_type(&mut self, e: ExprId) -> R<Id> {
