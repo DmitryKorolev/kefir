@@ -289,7 +289,7 @@ impl Run {
     pub const MAX_PROOF_THREADS: usize = usize::MAX / 2;
 
     /// Like `check_file`, with a positive upper limit on proof workers.
-    /// One selects serial checking. CPU and input eligibility still apply.
+    /// One limits proof work to one lane. CPU and input eligibility still apply.
     pub fn check_file_parallel(
         &mut self,
         file: &mut std::fs::File,
@@ -340,7 +340,7 @@ impl Run {
         }
     }
     fn check_streaming(&mut self, reader: &mut impl Read, output: &mut impl Write) -> Outcome {
-        match self.check_here(reader, None, output, 1) {
+        match self.check_here(reader, None, output, None) {
             Ok(outcome) => outcome,
             Err(Restart) => Outcome::InternalError, // no hint, no contradiction
         }
@@ -352,7 +352,7 @@ impl Run {
         output: &mut impl Write,
         limit: usize,
     ) -> Outcome {
-        let threads = if limit > 1
+        let threads = if (self.budget.fast || limit > 1)
             && !cfg!(target_family = "wasm")
             && file
                 .metadata()
@@ -363,15 +363,22 @@ impl Run {
             let available = windows::process_cpus().unwrap_or_else(system);
             #[cfg(not(windows))]
             let available = system();
-            Self::team_size(limit, available)
+            Self::proof_team(self.budget.fast, limit, available)
         } else {
-            1
+            None
         };
         if self.budget.fast {
             self.check_file_with(file, output, |_| None, threads)
         } else {
             self.check_file_with(file, output, Self::prescan, threads)
         }
+    }
+
+    // None checks inline. Even one deferred worker must replay failures
+    // before publishing a verdict, and replay itself always checks inline.
+    fn proof_team(fast: bool, limit: usize, available: usize) -> Option<usize> {
+        let n = Self::team_size(limit, available);
+        (fast || n > 1).then_some(n)
     }
 
     fn team_size(limit: usize, available: usize) -> usize {
@@ -384,7 +391,7 @@ impl Run {
         file: &mut std::fs::File,
         output: &mut impl Write,
         prescan: impl FnOnce(&std::fs::File) -> Option<crate::syntax::expressions::Hint>,
-        proof_threads: usize,
+        proof_threads: Option<usize>,
     ) -> Outcome {
         use std::io::{Seek, SeekFrom};
         if self.phase != Phase::Ready {
@@ -444,7 +451,7 @@ impl Run {
         reader: &mut impl Read,
         hint: Option<crate::syntax::expressions::Hint>,
         output: &mut impl Write,
-        proof_threads: usize,
+        proof_threads: Option<usize>,
     ) -> Result<Outcome, Restart> {
         let stack_anchor = 0u8;
         if self.phase != Phase::Ready {
@@ -476,7 +483,7 @@ impl Run {
             proof_threads,
         );
         let restart = decoder.contradicted()
-            || (proof_threads > 1 && !matches!(&result, Ok(c) if c.rejection().is_none()));
+            || (proof_threads.is_some() && !matches!(&result, Ok(c) if c.rejection().is_none()));
         // A failed writeback could have let a released proof row read back
         // stale: publish an internal failure, never the result.
         let malformed_literal = decoder.malformed_literal;

@@ -406,6 +406,61 @@ impl Environment<'_> {
         Ok(Some(equality))
     }
 
+    fn certified_base_operation(&self, encoded: u32) -> Option<crate::check::natural::Operation> {
+        use crate::check::natural::Operation;
+        // Both callers have excluded the zero sentinel and pending slots.
+        self.predicates.0[6..10]
+            .iter()
+            .position(|&slot| slot == encoded)
+            .map(|index| {
+                [
+                    Operation::Add,
+                    Operation::Mul,
+                    Operation::Pow,
+                    Operation::Sub,
+                ][index]
+            })
+    }
+
+    /// Only the safe value kernel may read these four earlier
+    /// certificates during formation. A stage cannot certify its own entries.
+    pub(super) fn staged_base_operation(
+        &self,
+        site: &ConstantUse<'_>,
+        levels: &Levels,
+        names: &Names,
+        budget: &mut Budget,
+    ) -> Result<Option<crate::check::natural::Operation>, UseError> {
+        if site.formation.is_none()
+            || site.mode != constant_use::Mode::Safe
+            || !site.arguments.is_empty()
+        {
+            return Ok(None);
+        }
+        self.check_scope(
+            site.before,
+            site.formation,
+            site.expression_end,
+            site.level_end,
+        )?;
+        let canonical = names.summary(site.name, budget)?.canonical as usize;
+        let encoded = self.by_name.get(canonical).copied().unwrap_or(0);
+        if encoded == 0 || encoded as usize > site.before || encoded > self.committed {
+            return Ok(None);
+        }
+        let Some(op) = self.certified_base_operation(encoded) else {
+            return Ok(None);
+        };
+        let entry = self.check_use(site, levels, names, budget)?;
+        if entry.slot != Some(encoded - 1)
+            || entry.kind != StoredKind::Ordinary(Kind::Definition)
+            || entry.safety != Safety::Safe
+        {
+            return Err(ResourceError::Invariant.into());
+        }
+        Ok(Some(op))
+    }
+
     /// Same-owner committed arithmetic authority. No signature/auxiliary phase
     /// or generated declaration can query or mint these original referents.
     pub(crate) fn natural_arithmetic_kind(
@@ -434,18 +489,8 @@ impl Environment<'_> {
         if encoded == 0 || encoded as usize > site.before || encoded > self.committed {
             return Ok(None);
         }
-        let old = self.predicates.0[6..10]
-            .iter()
-            .position(|&slot| slot == encoded);
-        let operation = old
-            .map(|index| {
-                [
-                    Operation::Add,
-                    Operation::Mul,
-                    Operation::Pow,
-                    Operation::Sub,
-                ][index]
-            })
+        let operation = self
+            .certified_base_operation(encoded)
             .or_else(|| (division == Some(encoded)).then_some(Operation::Div))
             .or_else(|| (modulus == Some(encoded)).then_some(Operation::Mod));
         let operation = match operation {

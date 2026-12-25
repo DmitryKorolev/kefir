@@ -87,16 +87,12 @@ fn operation_plan<T: Operand>(op: Operation, a: &T, b: &T) -> Result<(Action, u6
                     plans::mul(&[32, plans::add(&[m, 2])?])?,
                 ));
             }
-            // Every two Euclidean iterations halve the smaller initial width.
+            // Reserve for the whole loop. Charge the input copies here and
+            // each remainder just before computing it, at its actual widths.
             // Include working clones beside the audited borrowed remainder's
             // normalized division vectors; no recursive gcd or new dependency.
             let n = plans::add(&[ab.div_ceil(32), bb.div_ceil(32), 4])?;
-            let iterations = plans::add(&[plans::mul(&[2, ab.min(bb)])?, 1])?;
-            Ok((
-                Action::Gcd,
-                plans::mul(&[192, n])?,
-                plans::mul(&[128, n, n, iterations])?,
-            ))
+            Ok((Action::Gcd, plans::mul(&[192, n])?, plans::mul(&[64, n])?))
         }
         Operation::Land | Operation::Lor | Operation::Xor => {
             let n = plans::add(&[ab.max(bb).div_ceil(32), 1])?;
@@ -301,7 +297,7 @@ pub(crate) fn arithmetic(
         let (action, bytes, work) = operation_plan(op, &a, &z)?;
         b.charge_work(work)?;
         reserve_more(bytes, &mut reserved, b)?;
-        let value = apply(action, &a, &z);
+        let value = apply(action, &a, &z, b)?;
         let bits = value.bits();
         let (bytes, work) = plans::format(bits)?;
         b.charge_work(work)?;
@@ -318,8 +314,8 @@ pub(crate) fn arithmetic(
     }
 }
 
-fn apply(action: Action, a: &BigUint, z: &BigUint) -> BigUint {
-    match action {
+fn apply(action: Action, a: &BigUint, z: &BigUint, b: &mut Budget) -> Result<BigUint, Error> {
+    Ok(match action {
         Action::Zero => BigUint::ZERO,
         Action::One => BigUint::from(1u32),
         Action::Left => a.clone(),
@@ -335,6 +331,10 @@ fn apply(action: Action, a: &BigUint, z: &BigUint) -> BigUint {
         Action::Gcd => {
             let (mut x, mut y) = (a.clone(), z.clone());
             while y != BigUint::ZERO {
+                // A nonzero divisor and a strictly smaller remainder keep
+                // both widths within the initial joint storage envelope.
+                let (_, _, work) = general_division_plan(Operation::Mod, x.bits(), y.bits())?;
+                b.charge_work(work)?;
                 let next = &x % &y;
                 x = y;
                 y = next;
@@ -346,7 +346,7 @@ fn apply(action: Action, a: &BigUint, z: &BigUint) -> BigUint {
         Action::Xor => a ^ z,
         Action::ShiftLeft(n) => a << n,
         Action::ShiftRight(n) => a >> n,
-    }
+    })
 }
 
 /// Planning view shared by decoded `BigUint` operands and retained values.
@@ -1118,7 +1118,7 @@ pub(crate) fn binary_arithmetic_in(
         let both = plans::add(&[conversion_bytes(left)?, conversion_bytes(right)?])?;
         reserve_more(both, &mut scratch, b)?;
         let (a, z) = (left.to_biguint()?, right.to_biguint()?);
-        keep_big(&apply(action, &a, &z), b, retained).map(Some)
+        keep_big(&apply(action, &a, &z, b)?, b, retained).map(Some)
     })();
     b.release(scratch)?;
     result

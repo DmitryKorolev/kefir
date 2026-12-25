@@ -519,7 +519,13 @@ impl GraphRetention {
             k.restored_hits,
             k.expression_end,
         );
-        let quota = k.b.capture_limit(quota);
+        let limit = k.b.capture_limit(quota);
+        let quota = if k.restored_hits == 0 && limit > 64 << 20 {
+            let adaptive = (64 << 20) + 3 * k.dag_graph.payload_bytes();
+            limit.min(quota.max(adaptive))
+        } else {
+            limit
+        };
         if footprint > quota {
             let need = footprint - quota;
 

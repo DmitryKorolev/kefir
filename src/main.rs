@@ -124,12 +124,12 @@ fn main() {
     std::process::exit(run_main());
 }
 
-/// Fix glibc's mmap threshold at its initial default and disable
+/// Pin glibc's mmap threshold and disable
 /// its dynamic adjustment, so peak RSS does not depend on which large blocks
 /// were freed earlier. Memory layout only: no verdict, charge or report
 /// field depends on it, so a failed call (return 0) is ignored.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn pin_glibc_mmap_threshold() {
+fn pin_glibc_mmap_threshold(bytes: i32) {
     use std::os::raw::c_int;
     // glibc `malloc.h`: M_MMAP_THRESHOLD.
     const M_MMAP_THRESHOLD: c_int = -3;
@@ -137,12 +137,19 @@ fn pin_glibc_mmap_threshold() {
         fn mallopt(param: c_int, value: c_int) -> c_int;
     }
     // SAFETY: `mallopt` is the platform C library's documented tuning call;
-    // it takes two integers, retains no pointer and is called once, before
+    // it takes two integers, retains no pointer and is called before
     // any checker thread exists.
-    let _ = unsafe { mallopt(M_MMAP_THRESHOLD, 128 * 1024) };
+    let _ = unsafe { mallopt(M_MMAP_THRESHOLD, bytes) };
 }
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn pin_glibc_mmap_threshold() {}
+fn pin_glibc_mmap_threshold(_: i32) {}
+
+// File size is only a hint for allocator policy. Never infer support or
+// available storage from it. Failure to read metadata keeps the startup pin.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn large_fast_input(low_memory: bool, metadata: impl FnOnce() -> Option<(bool, u64)>) -> bool {
+    !low_memory && metadata().is_some_and(|(regular, len)| regular && len >= 1 << 30)
+}
 
 /// The CLI's run: it opts in to proof-row release, so a storage
 /// fault reading a released row can end the process with SIGBUS before any
@@ -152,7 +159,7 @@ fn new_run(declarations: bool, policy: AxiomPolicy) -> Run {
 }
 
 fn run_main() -> i32 {
-    pin_glibc_mmap_threshold();
+    pin_glibc_mmap_threshold(128 * 1024);
     // No raw panic payload or attacker-controlled string reaches stderr.
     std::panic::set_hook(Box::new(|_| {}));
     let setup = catch_unwind(|| {
@@ -204,6 +211,12 @@ fn run_main() -> i32 {
             Ok(input) => input,
             Err(_) => return run.input_error(InputError::Io, &mut output),
         };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if large_fast_input(arguments.low_memory, || {
+            input.metadata().ok().map(|m| (m.is_file(), m.len()))
+        }) {
+            pin_glibc_mmap_threshold(2 << 20);
+        }
         if let Some(threads) = arguments.proof_threads {
             run.check_file_parallel(&mut input, &mut output, threads)
         } else {

@@ -37,6 +37,13 @@ pub(super) struct Heap {
 }
 
 impl Stored {
+    // Occupied rows and edges only. Capacity padding and secondary
+    // tables do not earn a higher retention allowance.
+    pub(in super::super) fn payload_bytes(&self) -> u64 {
+        self.h.rows.len() as u64 * crate::resource::charged::bytes::<Row>() as u64
+            + self.h.edges.len() as u64 * crate::resource::charged::bytes::<Id>() as u64
+    }
+
     // Leave room for the largest single growth while deciding on retention.
     // The actual growth remains independently charged by Directory / map_put.
     pub(in super::super) fn replacement(&self) -> u64 {
@@ -369,6 +376,16 @@ impl Dag<'_, '_, '_> {
             return no();
         }
         self.k.steps_by(u64::from(i) + 1)?;
+        // Same immutable environment and an already materialized
+        // prefix. The final row may denote the empty parent.
+        if i >= 3 && self.display.root == env && (i as usize) <= self.display.depth {
+            let at = self.display.start.wrapping_add(i as usize) & (WINDOW - 1);
+            let row = self.display.rows[at];
+            if row == 0 {
+                return no();
+            }
+            return Ok(self.h.envs[(row - 1) as usize].1);
+        }
         // Keep the short walk inline. Longer walks span at least a
         // cache line's worth of binding records, even when adjacent.
         if i >= 8 {

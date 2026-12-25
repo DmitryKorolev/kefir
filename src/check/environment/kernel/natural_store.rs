@@ -232,7 +232,14 @@ impl Kernel<'_, '_> {
         }
         if let NatLit::Evicted(recipe) = self.nats[id as usize] {
             let old = self.reserved;
-            let value = replay(&self.nats, recipe, self.b, &mut self.reserved, 0)?;
+            let value = replay(
+                &self.nats,
+                recipe,
+                self.b,
+                &mut self.reserved,
+                0,
+                self.stack_range,
+            )?;
             if !matches!(value, NatLit::Computed(..)) {
                 return Err(ResourceError::Invariant.into());
             }
@@ -254,46 +261,132 @@ impl Kernel<'_, '_> {
     }
 }
 
+const MAX_REPLAY_DEPTH: u32 = 1 << 16;
+const SLOTS: usize = 256;
+type ReplaySlot = Option<(u32, NatLit, u64)>;
+crate::resource::charged::charged! { ReplaySlot => 40 }
+
+// One replay, one immutable natural graph. Slots hold only complete
+// results, moved out on exact ID matches. Collisions discard work only.
+#[derive(Default)]
+struct ReplayScratch {
+    slots: Vec<ReplaySlot>,
+    bytes: u64,
+    storage: u64,
+}
+impl ReplayScratch {
+    fn save(&mut self, id: u32, val: Option<NatLit>, bytes: u64, b: &mut Budget) -> R<()> {
+        let Some(value) = val else { return Ok(()) };
+        if bytes > BYTES / 4 {
+            drop(value);
+            b.release(bytes)?;
+            return Ok(());
+        }
+        if self.slots.is_empty() {
+            charge_bytes(
+                b,
+                &mut self.storage,
+                SLOTS * crate::resource::charged::bytes::<ReplaySlot>(),
+            )?;
+            self.slots
+                .try_reserve_exact(SLOTS)
+                .map_err(|_| alloc_failed())?;
+            self.slots.resize_with(SLOTS, || None);
+        }
+        let slot = &mut self.slots[id as usize % SLOTS];
+        if let Some((_, old, n)) = slot.take() {
+            drop(old);
+            b.release(n)?;
+            self.bytes -= n;
+        }
+        if self.bytes + bytes <= BYTES / 4 {
+            *slot = Some((id, value, bytes));
+            self.bytes += bytes;
+        } else {
+            drop(value);
+            b.release(bytes)?;
+        }
+        Ok(())
+    }
+}
+// A replay owns all temporary allocations until it returns. No other
+// operation can install a payload in the immutable input during this call.
+// Only the successful root's retained bytes escape, including on late aborts
+// where one operand was already computed before the sibling failed.
 fn replay(
     nats: &[NatLit],
     recipe: Recipe,
     b: &mut Budget,
     retained: &mut u64,
     depth: u32,
+    stack_range: StackRange,
 ) -> R<NatLit> {
-    if depth == 32 {
+    let start = b.snapshot().live_capacity_bytes;
+    let mut memo = ReplayScratch::default();
+    let mut output = 0;
+    let value = replay_inner(&mut memo, nats, recipe, b, &mut output, depth, stack_range);
+    drop(memo);
+    let kept = if value.is_ok() { output } else { 0 };
+    let temporary = b
+        .snapshot()
+        .live_capacity_bytes
+        .checked_sub(start)
+        .and_then(|x| x.checked_sub(kept))
+        .ok_or(ResourceError::Invariant)?;
+    b.release(temporary)?;
+    *retained += kept;
+    value
+}
+fn replay_inner(
+    memo: &mut ReplayScratch,
+    nats: &[NatLit],
+    recipe: Recipe,
+    b: &mut Budget,
+    retained: &mut u64,
+    depth: u32,
+    stack_range: StackRange,
+) -> R<NatLit> {
+    let probe = 0u8;
+
+    if depth >= MAX_REPLAY_DEPTH || !stack_range.contains(std::ptr::addr_of!(probe) as usize) {
         return Err(KErr::Abort);
     }
     b.charge_work(1)?;
-    let mut tmp = 0;
-    let result = (|| {
-        let mut operand = |id| -> R<Option<NatLit>> {
-            match nat_literal(nats, id) {
-                NatLit::Evicted(r) => replay(nats, *r, b, &mut tmp, depth + 1).map(Some),
-                _ => Ok(None),
-            }
+    let mut operand = |id| -> R<(Option<NatLit>, u64)> {
+        let NatLit::Evicted(r) = nat_literal(nats, id) else {
+            return Ok((None, 0));
         };
-        let left = operand(recipe.left)?;
-        if recipe.left == recipe.right {
-            let value = left
-                .as_ref()
-                .unwrap_or_else(|| nat_literal(nats, recipe.left));
-            return computed_nat(recipe.op, value, value, b, retained);
+        if let Some(slot) = memo.slots.get_mut(id as usize % SLOTS)
+            && slot.as_ref().is_some_and(|(key, _, _)| *key == id)
+            && let Some((_, v, n)) = slot.take()
+        {
+            memo.bytes -= n;
+            return Ok((Some(v), n));
         }
-        let right = operand(recipe.right)?;
-        computed_nat(
-            recipe.op,
-            left.as_ref()
-                .unwrap_or_else(|| nat_literal(nats, recipe.left)),
-            right
-                .as_ref()
-                .unwrap_or_else(|| nat_literal(nats, recipe.right)),
-            b,
-            retained,
-        )
-    })();
-    b.release(tmp)?;
-    result
+        let mut used = 0;
+        let v = replay_inner(memo, nats, *r, b, &mut used, depth + 1, stack_range)?;
+        Ok((Some(v), used))
+    };
+    let (left, l) = operand(recipe.left)?;
+    let (right, r) = if recipe.left == recipe.right {
+        (None, 0)
+    } else {
+        operand(recipe.right)?
+    };
+    let x = left
+        .as_ref()
+        .unwrap_or_else(|| nat_literal(nats, recipe.left));
+    let y = if recipe.left == recipe.right {
+        x
+    } else {
+        right
+            .as_ref()
+            .unwrap_or_else(|| nat_literal(nats, recipe.right))
+    };
+    let result = computed_nat(recipe.op, x, y, b, retained)?;
+    memo.save(recipe.left, left, l, b)?;
+    memo.save(recipe.right, right, r, b)?;
+    Ok(result)
 }
 impl Store {
     pub(super) fn is_empty(&self) -> bool {

@@ -106,10 +106,21 @@ impl Dag<'_, '_, '_> {
         loop {
             let end = start + ends.trailing_zeros() as usize + 1;
             ends &= ends - 1;
-            if ends != 0 && end >= pc + 3 && self.matches_domain(pc, end, args, checked) {
-                checked += 1;
-                pc = end;
-                continue;
+            if ends != 0 && end >= pc + 3 && self.h.code[end - 1] == CALL | ((end - pc - 2) as u32)
+            {
+                let arg = self.arg(args, checked);
+                // Only an application ignores the expected type until
+                // conversion. Finish every argument judgment before
+                // inspecting the verified result. No borrowed code
+                // survives recursive inference.
+                if self.info(arg).ty() == NONE && matches!(self.node(arg), Node::App(..)) {
+                    self.infer(arg)?;
+                }
+                if self.matches_domain(pc, end, args, checked) {
+                    checked += 1;
+                    pc = end;
+                    continue;
+                }
             }
             // Only literals and argument indices can stand alone.
             let value = if end == pc + 1 {

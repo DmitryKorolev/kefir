@@ -588,7 +588,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
                 level_end: self.level_end,
             };
             let op = if info.params.is_empty() {
-                match env.natural_arithmetic_kind(&site, self.levels, self.names, self.b) {
+                let operation = if self.formation.is_some() {
+                    env.staged_base_operation(&site, self.levels, self.names, self.b)
+                } else {
+                    env.natural_arithmetic_kind(&site, self.levels, self.names, self.b)
+                };
+                match operation {
                     Ok(op) => op,
                     Err(UseError::Resource(e)) => return Err(e.into()),
                     Err(_) => None,

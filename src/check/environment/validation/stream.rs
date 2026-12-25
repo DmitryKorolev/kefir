@@ -189,7 +189,7 @@ pub(crate) fn check_with_axiom_policy<R: Read>(
     decoder: &mut Decoder,
     budget: &mut Budget,
     axiom_policy: crate::AxiomPolicy,
-    proof_threads: usize,
+    proof_threads: Option<usize>,
 ) -> Result<Complete, Stopped> {
     let state = match State::new(budget) {
         Ok(state) => state,
@@ -214,7 +214,7 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     budget: &mut Budget,
     axiom_policy: crate::AxiomPolicy,
     mut state: C,
-    proof_threads: usize,
+    proof_threads: Option<usize>,
 ) -> Result<Complete<C>, Stopped> {
     let mut stream = match Stream::<_, FailureReport>::new(reader, decoder, budget) {
         Ok(stream) => stream,
@@ -249,7 +249,7 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     };
     // Only this invocation can see provisional entries. Its caller publishes a
     // result after the pending jobs succeed, or rechecks the file serially.
-    let mut pending = (proof_threads > 1).then(super::super::frozen::Pending::default);
+    let mut pending = proof_threads.map(|n| (n, super::super::frozen::Pending::default()));
     let mut attempted = 0u64;
     let mut rejection = None;
     let mut kind;
@@ -281,7 +281,7 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
                         decoder,
                         budget,
                         axiom_policy,
-                        pending.as_mut(),
+                        pending.as_mut().map(|(_, jobs)| jobs),
                     )?,
                     Item::Inductive(request) => {
                         state.inductive(&request, attempted, decoder, budget)?
@@ -321,7 +321,7 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     let result_cause = result.err().or_else(|| {
         if cleanup.is_none()
             && rejection.is_none()
-            && let Some(jobs) = pending
+            && let Some((proof_threads, jobs)) = pending
             && !jobs.verify(
                 state.proof_environment(),
                 decoder,

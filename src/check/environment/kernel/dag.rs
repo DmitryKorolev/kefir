@@ -771,38 +771,39 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
         let src = SRC;
         let li = if SRC { NONE } else { li };
         let inst = if src { 0 } else { li };
-        let tag = match n.kind(self.k.exprs, self.k.levels, self.k.b)? {
-            ExprKind::App(f, a) => {
-                // Flatten only syntactic application edges. Every supplied
-                // argument remains in the final graph, including redexes.
-                let mut ids = [0u32; 16];
-                let mut i = ids.len() - 1;
-                ids[i] = a.slot();
-                let mut head = f;
-                let fun = loop {
-                    if i == 0 {
-                        return self.wide(head, &ids, env, li);
+        // Use the same checked inline operands as for subsequent spine
+        // edges. No argument is dropped even for a syntactic redex.
+        if let Some((f, a)) = n.application_operands(self.k.b) {
+            let mut ids = [0u32; 16];
+            let mut i = ids.len() - 1;
+            ids[i] = a.slot();
+            let mut head = f;
+            let fun = loop {
+                if i == 0 {
+                    return self.wide(head, &ids, env, li);
+                }
+                let node = self.k.exprs.get(head, self.k.b)?;
+                let Some((fun, arg)) = node.application_operands(self.k.b) else {
+                    if src && head.slot() as usize >= self.k.expression_end {
+                        return no();
                     }
-                    let node = self.k.exprs.get(head, self.k.b)?;
-                    let Some((fun, arg)) = node.application_operands(self.k.b) else {
-                        if src && head.slot() as usize >= self.k.expression_end {
-                            return no();
-                        }
-                        // The spine walk already resolved this source slot.
-                        break self.read_row::<SRC>(node, env, li)?;
-                    };
-                    i -= 1;
-                    ids[i] = arg.slot();
-                    head = fun;
+                    // The spine walk already resolved this source slot.
+                    break self.read_row::<SRC>(node, env, li)?;
                 };
-                for x in &mut ids[i..] {
-                    *x = self.read::<SRC>(ExprId::from_stored_original(*x), env, li)?;
-                }
-                if !src && let Node::Lam(_, scope) = self.node(fun) {
-                    return self.template_call(scope, &ids[i..]);
-                }
-                return self.apps(fun, &ids[i..]);
+                i -= 1;
+                ids[i] = arg.slot();
+                head = fun;
+            };
+            for x in &mut ids[i..] {
+                *x = self.read::<SRC>(ExprId::from_stored_original(*x), env, li)?;
             }
+            if !src && let Node::Lam(_, scope) = self.node(fun) {
+                return self.template_call(scope, &ids[i..]);
+            }
+            return self.apps(fun, &ids[i..]);
+        }
+        let tag = match n.kind(self.k.exprs, self.k.levels, self.k.b)? {
+            ExprKind::App(..) => return no(),
             ExprKind::Sort(l) => {
                 if src && l.slot() as usize >= self.k.level_end {
                     return no();

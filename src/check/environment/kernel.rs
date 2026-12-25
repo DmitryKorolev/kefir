@@ -61,6 +61,8 @@ mod infer;
 mod levels;
 mod natural;
 mod node_index;
+#[cfg(all(feature = "introspection", not(target_family = "wasm")))]
+pub(super) mod proofiler;
 use node_index::{NodeIndex, Probe};
 #[cfg(feature = "introspection")]
 mod describe;
@@ -2059,6 +2061,12 @@ fn attempt(
     frozen: Option<ScopedRequest<'_, '_>>,
     formation_proven: bool,
 ) -> Result<(Trial, bool), super::normalization::HeadError> {
+    #[cfg(all(
+        feature = "introspection",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    let marker = proofiler::start(frozen.is_some());
     let mut k = Kernel::new_in(environment, names, exprs, levels, budget, scope, lane);
     k.quot_types = quot_types;
     let retain = retention.is_some() && Retention::eligible(&k, request, quot_types.is_some());
@@ -2212,6 +2220,14 @@ fn attempt(
         other => other,
     };
     let wants_quot = k.wants_quot && quot_types.is_none();
+    #[cfg(all(
+        feature = "introspection",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    if let Some(marker) = marker {
+        marker.finish(names, request.name, scope.before, k.steps, result.is_ok());
+    }
     let steps = k.steps - k.charged;
     let reserved = k.reserved;
     #[cfg(feature = "introspection")]
