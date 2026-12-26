@@ -174,6 +174,11 @@ pub(crate) struct Levels {
     raw_imax_rebuild: bool,
     profile: crate::check::rules::RuleProfile,
     nodes: Vec<Level>,
+    // Only a frozen fast worker has a nonzero base. Its generated IDs
+    // start beyond every original slot, even those not yet visible.
+    generated_base: usize,
+    generated: Vec<Level>,
+    visible: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,6 +205,15 @@ impl Levels {
         scope: Option<&OriginalUniverseScope>,
         b: &mut Budget,
     ) -> Result<(), ResourceError> {
+        if b.fast
+            && (end > source.nodes.len()
+                || (self.generated_base != 0
+                    && (self.generated_base != source.nodes.len()
+                        || self.visible != self.nodes.len()
+                        || !self.generated.is_empty())))
+        {
+            return Err(ResourceError::Invariant);
+        }
         let next = source
             .nodes
             .get(self.nodes.len()..end)
@@ -207,6 +221,12 @@ impl Levels {
         b.grow_vec(&mut self.nodes, end)?;
         b.charge_work(next.len() as u64)?;
         self.nodes.extend_from_slice(next);
+        // Publish only after successful growth. A storage retry must still
+        // see exactly the old prefix and the old generated slot mapping.
+        if b.fast {
+            self.generated_base = source.nodes.len();
+            self.visible = end;
+        }
         if let Some(s) = scope {
             self.restore_original_scope(s);
         }
@@ -246,6 +266,9 @@ impl Levels {
             raw_imax_rebuild: false,
             profile: crate::check::rules::RuleProfile::LeanExport310,
             nodes,
+            generated_base: 0,
+            generated: Vec::new(),
+            visible: 0,
         })
     }
 
@@ -326,20 +349,73 @@ impl Levels {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
+        if !self.generated.is_empty() {
+            self.generated_base + self.generated.len()
+        } else {
+            self.nodes.len()
+        }
+    }
+    pub(crate) fn can_resume_levels(&self, old: usize, end: usize) -> bool {
+        old == end
+            || (self.generated_base != 0
+                && old < end
+                && end == self.visible
+                && end <= self.generated_base)
+    }
+    pub(crate) fn separated(&self) -> bool {
+        self.generated_base != 0
+    }
+    pub(crate) fn generated_bytes(&self) -> u64 {
+        Self::owned_bytes(&self.generated)
+    }
+    pub(crate) fn owned_bytes(v: &Vec<Level>) -> u64 {
+        v.capacity() as u64 * crate::resource::charged::bytes::<Level>() as u64
+    }
+    pub(crate) fn take_generated(&mut self) -> Vec<Level> {
+        std::mem::take(&mut self.generated)
+    }
+    pub(crate) fn install_generated(&mut self, v: Vec<Level>) -> Result<(), ResourceError> {
+        if !self.separated() || self.generated.capacity() != 0 {
+            return Err(ResourceError::Invariant);
+        }
+        self.generated = v;
+        Ok(())
+    }
+    fn next_slot(&self) -> usize {
+        if self.generated_base == 0 {
+            self.nodes.len()
+        } else {
+            self.generated_base + self.generated.len()
+        }
     }
 
     /// No-retained-root rollback: `end` was captured from this store before
     /// generation. All generated references (including expression references)
     /// must already be retired. Decoded IDs and retained roots lie below `end`.
     /// Caller must enforce that invariant before any slot can be reused.
-    /// Flat Copy nodes need no destructor work; capacity remains charged.
+    /// Flat and inner rollbacks keep capacity charged. The outer separated
+    /// rollback releases the generated allocation unless ownership moved.
     pub(crate) fn discard_since(
         &mut self,
         end: usize,
         budget: &mut Budget,
     ) -> Result<(), ResourceError> {
         budget.charge_work(2)?;
+        if self.separated() {
+            if end == self.visible {
+                let bytes = self.generated_bytes();
+                drop(self.take_generated());
+                return budget.release(bytes);
+            }
+            let keep = end
+                .checked_sub(self.generated_base)
+                .ok_or(ResourceError::Invariant)?;
+            if keep == 0 || keep > self.generated.len() {
+                return Err(ResourceError::Invariant);
+            }
+            self.generated.truncate(keep);
+            return Ok(());
+        }
         if end == 0 || end > self.nodes.len() {
             return Err(ResourceError::Invariant);
         }
@@ -362,10 +438,7 @@ impl Levels {
         self.raw_resolve_slot(slot)
     }
     fn raw_resolve_slot(&self, slot: u32) -> Result<LevelId, ResourceError> {
-        self.nodes
-            .get(slot as usize)
-            .map(|_| LevelId(slot))
-            .ok_or(ResourceError::Invariant)
+        self.raw_get(LevelId(slot)).map(|_| LevelId(slot))
     }
 
     pub(crate) fn get(&self, id: LevelId, budget: &mut Budget) -> Result<Level, ResourceError> {
@@ -380,6 +453,12 @@ impl Levels {
     pub(crate) fn retained_nodes_since(&self, base: usize) -> Result<&[Level], ResourceError> {
         if base == 0 {
             return Err(ResourceError::Invariant);
+        }
+        if self.separated() {
+            if base != self.visible {
+                return Err(ResourceError::Invariant);
+            }
+            return Ok(&self.generated);
         }
         self.nodes.get(base..).ok_or(ResourceError::Invariant)
     }
@@ -402,16 +481,42 @@ impl Levels {
             return Err(ResourceError::Invariant);
         }
         let end = base.checked_add(rows.len()).ok_or(ResourceError::Counter)?;
-        if end != 0 && u32::try_from(end - 1).is_err() {
+        if !rows.is_empty()
+            && u32::try_from(
+                self.next_slot()
+                    .checked_add(rows.len() - 1)
+                    .ok_or(ResourceError::Counter)?,
+            )
+            .is_err()
+        {
             return Err(ResourceError::Storage);
+        }
+        if self.separated() {
+            if !self.generated.is_empty() {
+                return Err(ResourceError::Invariant);
+            }
+            budget.grow_vec(&mut self.generated, rows.len())?;
+            self.generated.extend_from_slice(rows);
+            return Ok(());
         }
         budget.grow_vec(&mut self.nodes, end)?;
         self.nodes.extend_from_slice(rows);
         Ok(())
     }
     fn raw_get(&self, id: LevelId) -> Result<Level, ResourceError> {
-        self.nodes
-            .get(id.0 as usize)
+        let slot = id.0 as usize;
+        // Original storage ends at the visible prefix. Slots in the gap
+        // cannot address either vector. The base is fixed for this worker.
+        if let Some(level) = self.nodes.get(slot) {
+            return Ok(*level);
+        }
+        // A flat store never owns a generated vector. In a separated
+        // store, checked subtraction excludes the entire invisible gap.
+        self.generated
+            .get(
+                slot.checked_sub(self.generated_base)
+                    .ok_or(ResourceError::Invariant)?,
+            )
             .copied()
             .ok_or(ResourceError::Invariant)
     }
@@ -475,16 +580,17 @@ impl Levels {
         }) {
             return Err(ResourceError::StructureDepth);
         }
-        let slot = crate::resource::traced!("levels.slot_limit", self.nodes.len(), {
-            u32::try_from(self.nodes.len()).map_err(|_| ResourceError::Storage)
+        let slot = crate::resource::traced!("levels.slot_limit", self.next_slot(), {
+            u32::try_from(self.next_slot()).map_err(|_| ResourceError::Storage)
         })?;
-        let required = self
-            .nodes
-            .len()
-            .checked_add(1)
-            .ok_or(ResourceError::Counter)?;
-        budget.grow_vec(&mut self.nodes, required)?;
-        self.nodes.push(Level {
+        let dest = if self.separated() {
+            &mut self.generated
+        } else {
+            &mut self.nodes
+        };
+        let required = dest.len().checked_add(1).ok_or(ResourceError::Counter)?;
+        budget.grow_vec(dest, required)?;
+        dest.push(Level {
             kind,
             hash,
             depth,

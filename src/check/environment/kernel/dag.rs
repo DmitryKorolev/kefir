@@ -231,16 +231,26 @@ impl Contexts {
         budget: &mut Budget,
         reserved: &mut u64,
     ) -> R<bool> {
-        debug_assert_ne!(row.result, NONE);
-        if self.rows.len() < CONTEXTS && self.occupied * 2 >= self.rows.len() {
+        if self.needs_room() {
             self.grow(budget, reserved)?;
         }
+        Ok(self.install(row, address))
+    }
+
+    fn needs_room(&self) -> bool {
+        self.rows.len() < CONTEXTS && self.occupied * 2 >= self.rows.len()
+    }
+
+    #[inline]
+    fn install(&mut self, row: ContextRow, address: usize) -> bool {
+        debug_assert_ne!(row.result, NONE);
+        debug_assert!(!self.needs_room());
         let size = self.rows.len();
         let slot = &mut self.rows[address & (size - 1)];
         let displaced = slot.result != NONE;
         *slot = row;
         self.occupied += usize::from(!displaced);
-        Ok(displaced)
+        displaced
     }
 
     fn replacement(&self) -> u64 {
@@ -631,7 +641,7 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
         // further misses exactly. The existing meter includes the children,
         // so wide rows consume this allowance faster than cheap leaves.
         if self.conflict_work >= CONTEXTS as u64 {
-            return self.eval_protected(n, env, li, (pair >> 32) as u32);
+            return self.eval_protected(n, env, li, pair, address);
         }
         let before = self.k.steps;
         let prior = self.conflict_work;
@@ -660,9 +670,30 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
     // Existing exact directory, only used to break conflict amplification.
     // A direct insertion pending in an older frame cannot evict these rows.
     #[cold]
-    fn eval_protected(&mut self, n: Expression<'w>, env: u32, li: u32, capture: u32) -> R<Id> {
+    fn eval_protected(
+        &mut self,
+        n: Expression<'w>,
+        env: u32,
+        li: u32,
+        pair: u64,
+        address: usize,
+    ) -> R<Id> {
+        let capture = (pair >> 32) as u32;
         let vacancy = match self.h.source.dag_source(n.id().slot(), capture, li) {
             MemoProbe::Hit(id) => {
+                // Retain the exact entry so a colliding ancestor stays protected.
+                // Only the same source, capture and instance may use this value.
+                // A repeat never allocates, even before the first direct insert.
+                if !self.h.contexts.needs_room() {
+                    self.h.contexts.install(
+                        ContextRow {
+                            pair,
+                            instance: li,
+                            result: id,
+                        },
+                        address,
+                    );
+                }
                 return Ok(id);
             }
             MemoProbe::Miss(place) => place,

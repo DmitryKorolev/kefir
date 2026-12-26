@@ -45,6 +45,9 @@ enum Action {
 /// Zero is intercepted by the caller before this plan or any backend call.
 fn general_division_plan(op: Operation, ab: u64, bb: u64) -> Result<(Action, u64, u64), Error> {
     let size = plans::add(&[ab.div_ceil(32), bb.div_ceil(32), 4])?;
+    // Normalized division scans at most a divisor and
+    // constant slack per quotient position, including correction.
+    let span = size.min(4 * (bb.div_ceil(32) + 4));
     Ok((
         if op == Operation::Div {
             Action::GeneralDiv
@@ -52,7 +55,7 @@ fn general_division_plan(op: Operation, ab: u64, bb: u64) -> Result<(Action, u64
             Action::GeneralMod
         },
         plans::mul(&[128, size])?,
-        plans::mul(&[128, size, size])?,
+        plans::mul(&[128, size, span])?,
     ))
 }
 
@@ -862,27 +865,47 @@ fn deduct(out: &mut [u64], y: &[u64]) -> Result<(), Error> {
 }
 /// Little-endian product. Each schoolbook column fits u128 because
 /// (2^64-1)^2 + 2(2^64-1) = 2^128-1. The caller reserves the full
-/// recursive schedule before entry.
+/// scratch space before entry.
 fn limb_product(x: &[u64], y: &[u64]) -> Result<Vec<u64>, Error> {
+    multiply_limbs(x, y, None)
+}
+
+/// None means the enclosing power schedule or small subtree has
+/// already prepaid all remaining work. No result escapes a failed child.
+fn multiply_limbs(x: &[u64], y: &[u64], mut meter: Option<&mut Budget>) -> Result<Vec<u64>, Error> {
     let (x, y) = (trimmed(x), trimmed(y));
     let (x, y) = if x.len() < y.len() { (y, x) } else { (x, y) };
     if y.is_empty() {
         return Ok(Vec::new());
     }
+    if let Some(b) = meter.as_deref_mut() {
+        let (m, n) = (x.len() as u64, y.len() as u64);
+        if n <= 256 {
+            b.charge_work(product_price(64 * m, 64 * n))?;
+            meter = None;
+        } else {
+            // All child trims and this level's sums, differences and
+            // carry windows are linear in the parent operand lengths.
+            b.charge_work(split_work(m, n))?;
+        }
+    }
     let mut out = output(x.len() + y.len())?;
     if y.len() >= 96 {
         if x.len() >= 2 * y.len() {
             for (i, chunk) in x.chunks(y.len()).enumerate() {
-                accumulate(&mut out[i * y.len()..], &limb_product(chunk, y)?)?;
+                accumulate(
+                    &mut out[i * y.len()..],
+                    &multiply_limbs(chunk, y, meter.as_deref_mut())?,
+                )?;
             }
             return Ok(out);
         }
         let h = x.len() / 2;
         let (xl, xh) = x.split_at(h);
         let (yl, yh) = y.split_at(h);
-        let low = limb_product(xl, yl)?;
-        let high = limb_product(xh, yh)?;
-        let mut mid = limb_product(&limb_sum(xl, xh)?, &limb_sum(yl, yh)?)?;
+        let low = multiply_limbs(xl, yl, meter.as_deref_mut())?;
+        let high = multiply_limbs(xh, yh, meter.as_deref_mut())?;
+        let mut mid = multiply_limbs(&limb_sum(xl, xh)?, &limb_sum(yl, yh)?, meter)?;
         // The two subtractions leave xl*yh + xh*yl, always nonnegative.
         deduct(&mut mid, &low)?;
         deduct(&mut mid, &high)?;
@@ -905,9 +928,14 @@ fn limb_product(x: &[u64], y: &[u64]) -> Result<Vec<u64>, Error> {
     }
     Ok(out)
 }
+// At most 2^26 combined bits on the direct route. Both this
+// linear term and the prepaid product bound fit comfortably in u64.
+fn split_work(m: u64, n: u64) -> u64 {
+    1024 * (m + n + 16)
+}
 fn product_price(x: u64, y: u64) -> u64 {
     let (m, n) = (x.div_ceil(64), y.div_ceil(64));
-    128 * (m + 2) * (n + 2) + 1024 * (m + n + 16)
+    128 * (m + 2) * (n + 2) + split_work(m, n)
 }
 /// None only withholds an unaffordable optional power before execution.
 pub(crate) fn binary_arithmetic_in(
@@ -1021,20 +1049,17 @@ pub(crate) fn binary_arithmetic_in(
                 return keep_big(&scalar_power(factor as usize, exponent), b, retained).map(Some);
             }
         }
-        const MAX_DIRECT: u64 = 1 << 22;
-        if op == Operation::Mul
-            && ab.min(bb) > 1024
-            && ab.max(bb) <= MAX_DIRECT
-            && ab + bb <= MAX_DIRECT
+        const MAX_DIRECT_PRODUCT: u64 = 1 << 26;
+        const MAX_DIRECT_POWER: u64 = 1 << 22;
+        if op == Operation::Mul && ab.min(bb) > 1024 && ab.saturating_add(bb) <= MAX_DIRECT_PRODUCT
         {
-            b.charge_work(product_price(ab, bb))?;
             reserve_more(
                 576 * (ab.div_ceil(64) + bb.div_ceil(64) + 16),
                 &mut scratch,
                 b,
             )?;
             return keep_limbs(
-                limb_product(trimmed(left.limbs()), trimmed(right.limbs()))?,
+                multiply_limbs(left.limbs(), right.limbs(), Some(b))?,
                 b,
                 retained,
             )
@@ -1043,7 +1068,7 @@ pub(crate) fn binary_arithmetic_in(
         if let Some(e) = wide_exponent
             && ab > 32
             && let Some(bits) = product_bits
-            && bits <= MAX_DIRECT
+            && bits <= MAX_DIRECT_POWER
         {
             let mut work = 0;
             let mut width = ab;

@@ -71,6 +71,22 @@ pub(super) fn use_binary_operation(op: Operation, left: &NatLit, right: &NatLit)
     let wide = |n: &NatLit| {
         matches!(n, NatLit::Computed(..)) || matches!(n, NatLit::Big(digits) if digits.len() > 600)
     };
+    // The estimate only selects the exact representation. A decimal
+    // digit contributes fewer than four bits. Avoid a format/parse
+    // round trip when a small exponent produces a large intermediate.
+    if let (Operation::Pow, NatLit::Small(e)) = (op, right)
+        && *e > 1
+    {
+        let bits = match left {
+            NatLit::Small(v) => u64::from(64 - v.leading_zeros()),
+            NatLit::Big(d) => (d.len() as u64).saturating_mul(4),
+            NatLit::Computed(..) => return true,
+            NatLit::Evicted(_) => 0,
+        };
+        if bits.saturating_mul(*e) > 2016 {
+            return true;
+        }
+    }
     wide(left)
         || wide(right)
         || matches!((op, right), (Operation::Pow | Operation::ShiftLeft, NatLit::Small(n)) if *n > 2016)

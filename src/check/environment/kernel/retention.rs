@@ -412,7 +412,9 @@ impl GraphRetention {
             return Ok(false);
         };
         if snapshot.source_expression_end > k.expression_end
-            || snapshot.source_level_end != k.level_end
+            || !k
+                .levels
+                .can_resume_levels(snapshot.source_level_end, k.level_end)
             || snapshot.raw_imax_rebuild != k.levels.has_raw_imax_rebuild()
             || snapshot.before > k.before
             || snapshot.state.constant_epoch == u32::MAX
@@ -423,7 +425,7 @@ impl GraphRetention {
         let Snapshot {
             state,
             levels,
-            source_level_end: base,
+            source_level_end: _,
             source_expression_end: _,
             before: _,
             raw_imax_rebuild: _,
@@ -434,9 +436,20 @@ impl GraphRetention {
         // checked by validation before entry. Exact explicit levels and typed
         // bindings, not ambient parameter-list positions, key retained facts.
         k.reserved = reserved;
-        k.steps_by(levels.len() as u64)?;
-        k.levels.restore_retained_nodes(base, &levels, k.b)?;
-        drop_vec(k, levels)?;
+        if k.levels.separated() {
+            // Move the existing charge to the level store. Never release
+            // it while the vector is owned by either side.
+            let remain = k
+                .reserved
+                .checked_sub(crate::syntax::levels::Levels::owned_bytes(&levels))
+                .ok_or(ResourceError::Invariant)?;
+            k.levels.install_generated(levels)?;
+            k.reserved = remain;
+        } else {
+            k.steps_by(levels.len() as u64)?;
+            k.levels.restore_retained_nodes(k.level_end, &levels, k.b)?;
+            drop_vec(k, levels)?;
+        }
         state.install(k);
         k.restored_end = k.vals.len();
 
@@ -458,12 +471,10 @@ impl GraphRetention {
         }
 
         let base = k.level_end;
-        let count = k
-            .levels
-            .len()
-            .checked_sub(base)
-            .ok_or(ResourceError::Invariant)?;
-        let level_bytes = if count == 0 {
+        let count = k.levels.retained_nodes_since(base)?.len();
+        let level_bytes = if k.levels.separated() {
+            k.levels.generated_bytes() as usize
+        } else if count == 0 {
             0
         } else {
             logical(count) * crate::resource::charged::bytes::<crate::syntax::levels::Level>()
@@ -523,7 +534,10 @@ impl GraphRetention {
             k.restored_hits,
             k.expression_end,
         );
-        let limit = k.b.capture_limit(quota);
+        let mut limit = k.b.capture_limit(quota);
+        if k.levels.separated() {
+            limit = limit.min(64 << 20);
+        }
         let quota = if k.restored_hits == 0 && limit > 64 << 20 {
             let adaptive = (64 << 20) + 3 * k.dag_graph.payload_bytes();
             limit.min(quota.max(adaptive))
@@ -568,12 +582,21 @@ impl GraphRetention {
             }
         }
         self.allocate_header(k.b)?;
-        k.steps_by(count as u64)?;
-        let mut levels = Vec::new();
-        if count != 0 {
-            room(k.b, &mut k.reserved, &mut levels, count)?;
-            levels.extend_from_slice(k.levels.retained_nodes_since(base)?);
-        }
+        let levels = if k.levels.separated() {
+            k.reserved = k
+                .reserved
+                .checked_add(k.levels.generated_bytes())
+                .ok_or(ResourceError::Counter)?;
+            k.levels.take_generated()
+        } else {
+            k.steps_by(count as u64)?;
+            let mut levels = Vec::new();
+            if count != 0 {
+                room(k.b, &mut k.reserved, &mut levels, count)?;
+                levels.extend_from_slice(k.levels.retained_nodes_since(base)?);
+            }
+            levels
+        };
         // No semantic operation may use k after this take; only attempt cleanup
         // follows. Every retained reference is original or inside this graph.
         let state = Owned::take(k);

@@ -226,6 +226,35 @@ impl Dag<'_, '_, '_> {
         Ok(stack[0])
     }
 
+    // Conversion already has a typing premise. Only complete Pi programs
+    // of this exact arity can supply their final piece independently.
+    // A delta program also uses a tagged offset, but lives on the definition's constant.
+    // This produces a value, never a checked application judgment.
+    #[inline]
+    pub(super) fn signature_result(&mut self, ty: Id, args: Args) -> R<Option<Id>> {
+        let Some(at) = address(self.info(ty).whnf) else {
+            return Ok(None);
+        };
+        if args.len == 0 || !matches!(self.node(ty), Node::Pi(..)) {
+            return Ok(None);
+        }
+        let ends = self.h.code[at];
+        if ends.count_ones() != args.len {
+            return Ok(None);
+        }
+        // Each set bit terminates one complete postfix expression. Removing
+        // the last leaves zero for a unary signature (no earlier pieces).
+        let len = u32::BITS - ends.leading_zeros();
+        let domains = ends ^ (1 << (len - 1));
+        let start = at + 1 + (u32::BITS - domains.leading_zeros()) as usize;
+        let end = at + 1 + len as usize;
+        self.k.steps_by((end - start) as u64)?;
+        if start + 1 == end {
+            return Ok(Some(self.operand(self.h.code[start], args)));
+        }
+        self.run_piece(start, end, args, args.len).map(Some)
+    }
+
     // A Pi may share an instantiated signature with several heads.
     // Compile its literal domains, never an actual argument judgment.
     // Every invocation still checks all actual operands, in original order.
