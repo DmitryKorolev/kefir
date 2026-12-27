@@ -71,7 +71,13 @@ impl Job {
         let StoredKind::Ordinary(kind @ (Kind::Theorem | Kind::Definition)) = e.kind else {
             return None;
         };
-        if e.name != self.name || e.type_slot != self.ty.slot() || e.value != Some(self.body) {
+        // The mark was computed before this exact declaration was installed.
+        // Never substitute a result from a later visibility frontier.
+        if e.raw_universe()
+            || e.name != self.name
+            || e.type_slot != self.ty.slot()
+            || e.value != Some(self.body)
+        {
             return None;
         }
         Some(Request {

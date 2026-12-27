@@ -5,6 +5,27 @@ use super::directory::Directory;
 use super::*;
 use crate::resource::charged::bytes;
 
+// For N <= len <= 2N the first and last N entries cover every ID.
+// Overlap only repeats exact comparisons. The slices need no padding.
+#[inline(always)]
+fn same_arguments(a: &[Id], b: &[Id]) -> bool {
+    #[inline(always)]
+    fn ends<const N: usize>(a: &[Id], b: &[Id]) -> bool {
+        (a[..N] == b[..N]) & (a[a.len() - N..] == b[b.len() - N..])
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    match a.len() {
+        0 => true,
+        1 => a[0] == b[0],
+        2..=3 => ends::<2>(a, b),
+        4..=7 => ends::<4>(a, b),
+        8..=15 => ends::<8>(a, b),
+        _ => a == b,
+    }
+}
+
 struct Row {
     node: Node,
     info: Info,
@@ -50,6 +71,30 @@ impl Rows {
         }
         room(b, reserved, &mut self.first, 1)?;
         self.limit = logical(self.len as usize + 1) as Id;
+        Ok(())
+    }
+
+    // The contiguous prefix remains indexed by its physical length.
+    // Charge each increment exactly once. After spilling only add_chunk
+    // grows the graph, and the graph cannot be restored.
+    #[cold]
+    fn grow_worker(&mut self, b: &mut Budget, reserved: &mut u64) -> R<()> {
+        debug_assert_eq!(self.len, self.limit);
+        let boundary = FIRST;
+        let occupied = self.len as usize;
+        if occupied >= boundary {
+            return self.add_chunk(b, reserved);
+        }
+        let mut next = logical(occupied + 1);
+        if next == boundary && occupied == boundary / 2 {
+            next = next.min(occupied + SPAN);
+        }
+        let increment = next - occupied;
+        charge_bytes(b, reserved, increment * bytes::<Row>())?;
+        self.first
+            .try_reserve_exact(increment)
+            .map_err(|_| alloc_failed())?;
+        self.limit = next as Id;
         Ok(())
     }
 
@@ -277,7 +322,11 @@ impl Dag<'_, '_, '_> {
             return no();
         }
         if id == self.h.rows.limit {
-            self.h.rows.grow(self.k.b, &mut self.reserved)?;
+            if self.k.b.large_worker {
+                self.h.rows.grow_worker(self.k.b, &mut self.reserved)?;
+            } else {
+                self.h.rows.grow(self.k.b, &mut self.reserved)?;
+            }
         }
         if let Some((owner, at, hash)) = entry {
             self.h
@@ -535,7 +584,7 @@ impl Dag<'_, '_, '_> {
                 }
                 let edges = self.slice(span);
                 let equal = if prefix.is_empty() {
-                    edges == suffix
+                    same_arguments(edges, suffix)
                 } else {
                     let (left, right) = edges.split_at(prefix.len());
                     left == prefix && right == suffix

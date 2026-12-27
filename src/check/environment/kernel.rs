@@ -2011,18 +2011,9 @@ pub(super) fn frozen_declaration(
     lane: &mut Lane,
     formation_proven: bool,
 ) -> Result<bool, super::normalization::HeadError> {
-    if !eligible(request, scope)
-        || !matches!(request.kind, Kind::Theorem | Kind::Definition)
-        || super::raw_universe::reaches(
-            environment,
-            scope.before,
-            &[request.ty, request.value.unwrap_or(request.ty)],
-            names,
-            exprs,
-            levels,
-            budget,
-        )?
-    {
+    // The sole caller reconstructs this request through Job::request,
+    // which checks the published raw universe mark and original roots.
+    if !eligible(request, scope) || !matches!(request.kind, Kind::Theorem | Kind::Definition) {
         return Ok(false);
     }
     environment.check_scope(scope.before, None, scope.expression_end, scope.level_end)?;

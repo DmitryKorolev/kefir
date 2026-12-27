@@ -24,6 +24,7 @@ mod theorem_judgments;
 mod unsafe_candidate;
 
 pub(crate) struct State {
+    universe: super::raw_universe::Scratch,
     environment: Environment<'static>,
     retention: super::kernel::Retention,
     theorem_judgments: theorem_judgments::RootCaches,
@@ -33,7 +34,7 @@ pub(crate) struct State {
 }
 // Declaration entries remain unchanged.
 #[cfg(target_pointer_width = "64")]
-const _: [(); 1360 + size_of::<theorem_judgments::RootCaches>()] = [(); size_of::<State>()];
+const _: [(); 1416 + size_of::<theorem_judgments::RootCaches>()] = [(); size_of::<State>()];
 fn unsupported() -> FailureReport {
     FailureReport {
         outcome: FailureOutcome::Decline,
@@ -284,6 +285,7 @@ fn original_type_contradiction(
 /// Validation has read-only access to its historical declaration prefix.
 /// Only the admitting stream can prepare certificates and publish a result.
 struct Ordinary<'a> {
+    raw_imax_rebuild: bool,
     environment: &'a Environment<'a>,
     retention: &'a mut super::kernel::Retention,
     theorem_judgments: &'a mut theorem_judgments::RootCaches,
@@ -318,20 +320,7 @@ impl Ordinary<'_> {
             expression_end,
             level_end,
         };
-        // Original decoded roots only. This State is paired with the stream's
-        // single Decoder throughout; generated/staged requests never enter here.
-        // Only a declaration that can observe a decoded raw imax
-        // reconstruction keeps the ordinary route.
-        let raw_imax_rebuild = super::raw_universe::reaches(
-            self.environment,
-            before,
-            &[request.ty, request.value.unwrap_or(request.ty)],
-            decoder.syntax().0,
-            expressions,
-            levels,
-            budget,
-        )
-        .map_err(ResourceError::failure_report)?;
+        let raw_imax_rebuild = self.raw_imax_rebuild;
         let root_key = if raw_imax_rebuild {
             None
         } else {
@@ -729,6 +718,7 @@ impl State {
     pub(crate) fn new(budget: &mut Budget) -> Result<Self, ResourceError> {
         budget.charge_work(1)?; // prepay flat final owner retirement
         Ok(Self {
+            universe: Default::default(),
             environment: Environment::default(),
             retention: super::kernel::Retention::default(),
             theorem_judgments: theorem_judgments::RootCaches::new(),
@@ -756,11 +746,22 @@ impl State {
         {
             return None;
         }
+        let raw_imax_rebuild = super::raw_universe::reaches(
+            env,
+            env.len(),
+            &[req.ty, req.value.unwrap_or(req.ty)],
+            decoder.syntax().0,
+            decoder.syntax().2,
+            decoder.syntax().1,
+            budget,
+        )
+        .ok()?;
         let mut state = Self::new(budget).ok()?;
         #[cfg(all(feature = "introspection", not(target_family = "wasm")))]
         let _repair = super::kernel::proofiler::repairing(decoder.syntax().0, req.name, ordinal);
         budget.begin_declaration(ordinal, req.name, decoder.syntax().0);
         let result = Ordinary {
+            raw_imax_rebuild,
             environment: env,
             retention: &mut state.retention,
             theorem_judgments: &mut state.theorem_judgments,
@@ -900,7 +901,22 @@ impl State {
         if request.kind == Kind::Definition && request.safety == Safety::Unsafe {
             return self.check_unsafe_candidate(request, next, decoder, budget);
         }
+        // The original roots and committed prefix stay fixed until publication.
+        // Preparation may create temporary syntax, never change these roots.
+        let (names, levels, expressions) = decoder.syntax();
+        let raw_universe = self
+            .universe
+            .scan(
+                &self.environment,
+                &[request.ty, request.value.unwrap_or(request.ty)],
+                names,
+                expressions,
+                levels,
+                budget,
+            )
+            .map_err(ResourceError::failure_report)?;
         let judgment = Ordinary {
+            raw_imax_rebuild: raw_universe,
             environment: &self.environment,
             retention: &mut self.retention,
             theorem_judgments: &mut self.theorem_judgments,
@@ -961,16 +977,6 @@ impl State {
         } else {
             None
         };
-        let raw_universe = super::raw_universe::reaches(
-            &self.environment,
-            self.environment.len(),
-            &[request.ty, request.value.unwrap_or(request.ty)],
-            names,
-            decoder.syntax().2,
-            decoder.syntax().1,
-            budget,
-        )
-        .map_err(ResourceError::failure_report)?;
         self.environment
             .publish_validated(request, names, budget)
             .map_err(ResourceError::failure_report)?;
@@ -1005,10 +1011,11 @@ impl State {
     pub(super) fn retire_retention(&mut self, budget: &mut Budget) -> Result<(), ResourceError> {
         let retained = self.retention.retire(budget);
         let judgments = self.theorem_judgments.retire(budget);
-        super::kernel::select_cleanup([retained, judgments])
+        super::kernel::select_cleanup([retained, judgments, self.universe.retire(budget)])
     }
     pub(crate) fn retire(self, budget: &mut Budget) -> Result<(), ResourceError> {
         let Self {
+            mut universe,
             environment,
             mut retention,
             theorem_judgments: mut judgments,
@@ -1020,6 +1027,7 @@ impl State {
         let env_release = environment.retire(budget);
         let axiom_release = axioms.retire(budget);
         super::kernel::select_cleanup([
+            universe.retire(budget),
             retained_release,
             judgment_release,
             env_release,

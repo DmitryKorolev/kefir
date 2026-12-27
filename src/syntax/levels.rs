@@ -74,6 +74,7 @@ pub(crate) enum LevelKind {
     Param(NameId),
 }
 
+const _: () = assert!(STRUCTURE_DEPTH <= u32::MAX >> 4);
 const HAS_PARAM: u32 = 1;
 const POSITIVE: u32 = 2;
 const ZERO: u32 = 4;
@@ -107,7 +108,11 @@ pub(crate) enum LevelPositive {
 pub(crate) struct Level {
     kind: LevelKind,
     hash: u32,
-    depth: u32,
+    // Every successor inherits its child's first non-successor row.
+    // Other levels point at themselves. These handles move with the same
+    // immutable level prefix as the raw child handles.
+    base: LevelId,
+    // Four low bits are flags. Depth fits without increasing the 24-byte row.
     flags: u32,
 }
 
@@ -127,7 +132,7 @@ impl Level {
     }
 
     pub(crate) fn depth(self) -> u32 {
-        self.depth
+        self.flags >> 4
     }
 
     pub(crate) fn has_param(self) -> bool {
@@ -257,7 +262,7 @@ impl Levels {
         nodes.push(Level {
             kind: LevelKind::Zero,
             hash: mix(0, 0, 0),
-            depth: 0,
+            base: LevelId::ZERO,
             flags: ZERO,
         });
         Ok(Self {
@@ -535,6 +540,7 @@ impl Levels {
         budget: &mut Budget,
     ) -> Result<LevelId, ResourceError> {
         budget.charge_work(1)?;
+        let mut inherited = None;
         let (hash, child_depth, flags) = match kind {
             LevelKind::Zero => return Ok(LevelId::ZERO),
             LevelKind::Param(name) => {
@@ -543,9 +549,10 @@ impl Levels {
             }
             LevelKind::Succ(a) => {
                 let a = self.get(a, budget)?;
+                inherited = Some(a.base);
                 (
                     mix(1, a.hash, 0),
-                    a.depth,
+                    a.depth(),
                     (a.flags & (HAS_PARAM | RAW_IMAX)) | POSITIVE,
                 )
             }
@@ -567,7 +574,7 @@ impl Levels {
                 };
                 (
                     mix(if is_max { 2 } else { 3 }, a.hash, b.hash),
-                    a.depth.max(b.depth),
+                    a.depth().max(b.depth()),
                     ((a.flags | b.flags) & (HAS_PARAM | RAW_IMAX))
                         | if positive { POSITIVE } else { 0 }
                         | if zero { ZERO } else { 0 },
@@ -593,8 +600,8 @@ impl Levels {
         dest.push(Level {
             kind,
             hash,
-            depth,
-            flags,
+            base: inherited.unwrap_or(LevelId(slot)),
+            flags: (depth << 4) | flags,
         });
         Ok(LevelId(slot))
     }

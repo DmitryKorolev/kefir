@@ -30,6 +30,9 @@ struct Owned {
     absent: Map<u32, u64>,
     arg_proof_status: Map<(u32, u32), bool>,
     rule_rhs: Map<(u32, u32, u32), u32>,
+    // Exact completed comparisons, never provisional results. Retain only
+    // with both level IDs in the same worker snapshot and rule profile.
+    level_eq: Map<(u32, u32), bool>,
     level_subst: Map<(u32, u32), LevelId>,
     canon_of: Map<u32, LevelId>,
     level_index: Map<(u8, u32, u32), LevelId>,
@@ -83,6 +86,7 @@ impl Owned {
             absent: std::mem::take(&mut k.absent),
             arg_proof_status: std::mem::take(&mut k.arg_proof_status),
             rule_rhs: std::mem::take(&mut k.rule_rhs),
+            level_eq: std::mem::take(&mut k.level_eq),
             level_subst: std::mem::take(&mut k.level_subst),
             canon_of: std::mem::take(&mut k.canon_of),
             level_index: std::mem::take(&mut k.level_index),
@@ -138,6 +142,7 @@ impl Owned {
         k.absent = self.absent;
         k.arg_proof_status = self.arg_proof_status;
         k.rule_rhs = self.rule_rhs;
+        k.level_eq = self.level_eq;
         k.level_subst = self.level_subst;
         k.canon_of = self.canon_of;
         k.level_index = self.level_index;
@@ -487,8 +492,6 @@ impl GraphRetention {
         }
         let failures = std::mem::take(&mut k.args_fail);
         drop_map(k, failures)?;
-        let comparisons = std::mem::take(&mut k.level_eq);
-        drop_map(k, comparisons)?;
         // Syntax receipts belong to this attempt, never to the graph.
         // Keep only the normal lane allowance (see retire_into). Reset
         // before releasing the charge, so no receipt survives capture,
@@ -535,7 +538,7 @@ impl GraphRetention {
             k.expression_end,
         );
         let mut limit = k.b.capture_limit(quota);
-        if k.levels.separated() {
+        if k.levels.separated() && !k.b.large_worker {
             limit = limit.min(64 << 20);
         }
         let quota = if k.restored_hits == 0 && limit > 64 << 20 {
@@ -644,5 +647,5 @@ impl GraphRetention {
 
 // Charged sizes (64-bit layout) of this module's stored types.
 crate::resource::charged::charged! {
-    Snapshot => 1784 + crate::resource::charged::bytes::<dag::Stored>(),
+    Snapshot => 1816 + crate::resource::charged::bytes::<dag::Stored>(),
 }

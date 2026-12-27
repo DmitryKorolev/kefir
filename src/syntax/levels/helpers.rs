@@ -166,7 +166,6 @@ fn release_vec<T: Copy + crate::resource::charged::Charged>(
 enum Frame {
     Compare(LevelId, LevelId),
     Finish(LevelId, LevelId),
-    Offset(LevelId),
 }
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Frame>() <= 16);
@@ -176,7 +175,6 @@ pub(crate) struct Helpers<'a, N> {
     names: &'a N,
     budget: &'a mut Budget,
     equal: Memo<true>,
-    offsets: Memo<false>,
     frames: Vec<Frame>,
     failure: Option<ResourceError>,
 }
@@ -194,7 +192,7 @@ impl Levels {
         budget: &mut Budget,
         body: impl FnOnce(&mut Helpers<'_, N>) -> Result<T, ResourceError>,
     ) -> Result<T, ResourceError> {
-        // Three flat scratch allocations can be released even if later fuel is
+        // The original cleanup allowance covers both remaining flat stores if fuel is
         // exhausted. This constant charge covers normal and error cleanup.
         budget.charge_work(3)?;
         let mut h = Helpers {
@@ -202,7 +200,6 @@ impl Levels {
             names,
             budget,
             equal: Memo::default(),
-            offsets: Memo::default(),
             frames: Vec::new(),
             failure: None,
         };
@@ -217,7 +214,6 @@ impl Levels {
             release_vec(take(&mut h.frames), h.budget).err(),
             h.budget.release_frames(remaining).err(),
             release_vec(take(&mut h.equal.entries), h.budget).err(),
-            release_vec(take(&mut h.offsets.entries), h.budget).err(),
         ];
         let selected = errors
             .into_iter()
@@ -377,7 +373,6 @@ impl<N: LevelNames> Helpers<'_, N> {
                     self.equal
                         .insert(a.0, b.0, u32::from(result), self.budget)?;
                 }
-                Frame::Offset(_) => return Err(ResourceError::Invariant),
             }
         }
         self.known_equal(a, b)?.ok_or(ResourceError::Invariant)
@@ -388,35 +383,19 @@ impl<N: LevelNames> Helpers<'_, N> {
         if !self.frames.is_empty() {
             return Err(ResourceError::Invariant);
         }
-        let mut current = root;
-        let (base, mut count) = loop {
-            self.budget.charge_work(1)?;
-            self.budget.observe(crate::resource::Event::MachineSteps, 1);
-            let node = self.levels.get(current, self.budget)?;
-            if let Some(e) = self.offsets.get(current.0, 0, self.budget)? {
-                break (LevelId(e.b), e.value);
-            }
-            match node.kind {
-                LevelKind::Succ(child) => {
-                    self.push(Frame::Offset(current))?;
-                    current = child;
-                }
-                _ => {
-                    self.offsets.insert(current.0, current.0, 0, self.budget)?;
-                    break (current, 0);
-                }
-            }
-        };
-        while let Some(frame) = self.pop()? {
-            self.budget.charge_work(1)?;
-            self.budget.observe(crate::resource::Event::MachineSteps, 1);
-            let Frame::Offset(id) = frame else {
-                return Err(ResourceError::Invariant);
-            };
-            count = count.checked_add(1).ok_or(ResourceError::Counter)?;
-            self.offsets.insert(id.0, base.0, count, self.budget)?;
+        self.budget.charge_work(1)?;
+        self.budget.observe(crate::resource::Event::MachineSteps, 1);
+        let row = self.levels.get(root, self.budget)?;
+        if row.base == root {
+            return Ok((root, 0));
         }
-        Ok((base, count))
+        let base = self.levels.get(row.base, self.budget)?;
+        // Depth increases by exactly one on each successor edge.
+        let n = row
+            .depth()
+            .checked_sub(base.depth())
+            .ok_or(ResourceError::Invariant)?;
+        Ok((row.base, n))
     }
 
     /// Cheap M: applies the first applicable equation, without N.

@@ -200,17 +200,37 @@ impl Dag<'_, '_, '_> {
                     self.k.levels.profile(),
                     crate::check::rules::RuleProfile::LeanExport320
                 );
-                if renovation {
-                    if rec.rules.is_empty() {
-                        return Ok(None);
-                    }
-                    // Only the ordinary route distinguishes proof majors before
-                    // WHNF. Even a cached constructor can expose a folded proof.
-                    if !rec.data_major {
-                        return no();
-                    }
+                if renovation && rec.rules.is_empty() {
+                    return Ok(None);
                 }
-                let major = self.recursor_major(self.arg(args, at), rec, renovation)?;
+                let original = self.arg(args, at);
+                let major = if renovation && !rec.data_major {
+                    // Never unfold a possible proof, even through a cached head.
+                    // A K witness needs every index. Without one a proof recursor
+                    // may remain neutral while conversion tries the other side.
+                    if rec.k {
+                        if let Some(witness) = self.typed_major(original, rec)? {
+                            witness
+                        } else if self.proof_major(original)? {
+                            // A retained neutral head may cost a later retry a
+                            // reduction. It never proves mismatch or supplies
+                            // a constructor. Failed conversion still replays.
+                            return Ok(None);
+                        } else {
+                            return no();
+                        }
+                    } else {
+                        if !rec.eta || !self.proof_major(original)? {
+                            return no();
+                        }
+                        let Some(witness) = self.typed_major(original, rec)? else {
+                            return no();
+                        };
+                        witness
+                    }
+                } else {
+                    self.recursor_major(original, rec, renovation)?
+                };
                 if let Node::Small(a, b) = self.node(major) {
                     let Some((nat, z, s)) = self.k.nat_ctors()? else {
                         return no();
@@ -366,9 +386,36 @@ impl Dag<'_, '_, '_> {
         Ok(matches!(self.k.const_view(ci)?.ctor(), Some((parent, _)) if parent == family))
     }
 
+    fn proof_major(&mut self, major: Id) -> R<bool> {
+        // Check the slot before calling known. Inferring a cold projection
+        // here would walk its parents and populate the slot we need to test.
+        let ty = if matches!(self.node(major), Node::Proj(..)) {
+            let cached = self.info(major).known();
+            if cached == NONE {
+                return Ok(false);
+            }
+            cached
+        } else {
+            self.known(major)?
+        };
+        let sort = self.known(ty)?;
+        let u = self.sort_of(sort)?;
+        self.k.is_zero(u)
+    }
+
     fn typed_major(&mut self, major: Id, rec: Rec) -> R<Option<Id>> {
         let (h, _) = self.parts(major);
-        if !rec.k && !matches!(self.node(h), Node::Var(..) | Node::Const(..)) {
+        if !rec.k
+            && !matches!(self.node(h), Node::Var(..) | Node::Const(..))
+            && !(h == major
+                && matches!(self.node(h), Node::Proj(..))
+                && self.info(h).known() != NONE
+                && !rec.data_major
+                && matches!(
+                    self.k.levels.profile(),
+                    crate::check::rules::RuleProfile::LeanExport320
+                ))
+        {
             return Ok(None);
         }
         self.k.enter()?;

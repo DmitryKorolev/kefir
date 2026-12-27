@@ -866,10 +866,7 @@ fn deduct(out: &mut [u64], y: &[u64]) -> Result<(), Error> {
 /// Little-endian product. Each schoolbook column fits u128 because
 /// (2^64-1)^2 + 2(2^64-1) = 2^128-1. The caller reserves the full
 /// scratch space before entry.
-fn limb_product(x: &[u64], y: &[u64]) -> Result<Vec<u64>, Error> {
-    multiply_limbs(x, y, None)
-}
-
+///
 /// None means the enclosing power schedule or small subtree has
 /// already prepaid all remaining work. No result escapes a failed child.
 fn multiply_limbs(x: &[u64], y: &[u64], mut meter: Option<&mut Budget>) -> Result<Vec<u64>, Error> {
@@ -1050,7 +1047,6 @@ pub(crate) fn binary_arithmetic_in(
             }
         }
         const MAX_DIRECT_PRODUCT: u64 = 1 << 26;
-        const MAX_DIRECT_POWER: u64 = 1 << 22;
         if op == Operation::Mul && ab.min(bb) > 1024 && ab.saturating_add(bb) <= MAX_DIRECT_PRODUCT
         {
             reserve_more(
@@ -1068,29 +1064,38 @@ pub(crate) fn binary_arithmetic_in(
         if let Some(e) = wide_exponent
             && ab > 32
             && let Some(bits) = product_bits
-            && bits <= MAX_DIRECT_POWER
+            && bits <= MAX_DIRECT_PRODUCT
         {
-            let mut work = 0;
-            let mut width = ab;
-            for k in (0..e.ilog2()).rev() {
-                work += product_price(width, width);
-                width *= 2;
-                if e >> k & 1 != 0 {
-                    work += product_price(width, ab);
-                    width += ab;
+            // An optional comparison may withdraw before the first product.
+            // Mandatory arithmetic can meter recursive calls as reached.
+            // At most 40 products (ab >= 33, e < 2^21), each with
+            // at most 2^20 + 1 combined limbs. The quote fits u64.
+            if argument_probe {
+                let mut work = 0;
+                let mut width = ab;
+                for k in (0..e.ilog2()).rev() {
+                    work += product_price(width, width);
+                    width *= 2;
+                    if e >> k & 1 != 0 {
+                        work += product_price(width, ab);
+                        width += ab;
+                    }
                 }
+                if !b.work_quote_fits(work)? {
+                    return Ok(None);
+                }
+                b.charge_work(work)?;
             }
-            if argument_probe && !b.work_quote_fits(work)? {
-                return Ok(None);
-            }
-            b.charge_work(work)?;
             reserve_more(576 * (bits.div_ceil(64) + 16), &mut scratch, b)?;
             let base = trimmed(left.limbs());
             let mut v = copy(base)?;
+            // Only a probe has already paid for every child. Keep
+            // partial results local until the final multiplication succeeds.
+            let mut meter = if argument_probe { None } else { Some(&mut *b) };
             for k in (0..e.ilog2()).rev() {
-                v = limb_product(trimmed(&v), trimmed(&v))?;
+                v = multiply_limbs(&v, &v, meter.as_deref_mut())?;
                 if e >> k & 1 != 0 {
-                    v = limb_product(trimmed(&v), base)?;
+                    v = multiply_limbs(&v, base, meter.as_deref_mut())?;
                 }
             }
             return keep_limbs(v, b, retained).map(Some);

@@ -158,8 +158,88 @@ fn push(heap: &mut BinaryHeap<u32>, slot: u32, b: &mut Budget) -> Result<(), Res
     Ok(())
 }
 
+trait Frontier {
+    fn enqueue(&mut self, slot: u32, b: &mut Budget) -> Result<(), ResourceError>;
+    fn next_slot(&mut self) -> Option<u32>;
+}
+
+impl Frontier for BinaryHeap<u32> {
+    fn enqueue(&mut self, slot: u32, b: &mut Budget) -> Result<(), ResourceError> {
+        push(self, slot, b)
+    }
+    fn next_slot(&mut self) -> Option<u32> {
+        self.pop()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Scratch {
+    bits: Vec<u64>,
+    rows: Vec<u32>,
+    cursor: usize,
+}
+impl Frontier for Scratch {
+    fn enqueue(&mut self, slot: u32, b: &mut Budget) -> Result<(), ResourceError> {
+        let index = slot as usize / 64;
+        let mask = 1u64 << (slot % 64);
+        let word = self.bits.get_mut(index).ok_or(ResourceError::Invariant)?;
+        if *word & mask == 0 {
+            let n = self.rows.len() + 1;
+            b.grow_vec(&mut self.rows, n)?;
+            self.rows.push(slot);
+            *word |= mask;
+        }
+        Ok(())
+    }
+    fn next_slot(&mut self) -> Option<u32> {
+        let slot = *self.rows.get(self.cursor)?;
+        self.cursor += 1;
+        Some(slot)
+    }
+}
+impl Scratch {
+    pub(super) fn retire(&mut self, b: &mut Budget) -> Result<(), ResourceError> {
+        let bytes = self.bits.capacity() as u64 * 8 + self.rows.capacity() as u64 * 4;
+        *self = Self::default();
+        b.release(bytes)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn scan(
+        &mut self,
+        env: &Environment,
+        roots: &[ExprId],
+        names: &Names,
+        exprs: &Expressions,
+        levels: &Levels,
+        b: &mut Budget,
+    ) -> Result<bool, ResourceError> {
+        if !levels.has_raw_imax_rebuild() {
+            return Ok(false);
+        }
+        let words = roots
+            .iter()
+            .map(|r| r.slot() as usize / 64 + 1)
+            .max()
+            .unwrap_or(0);
+        if words > self.bits.len() {
+            b.charge_work((words - self.bits.len()) as u64)?;
+            b.grow_vec(&mut self.bits, words)?;
+            self.bits.resize(words, 0);
+        }
+        let answer = walk(env, env.len(), roots, names, exprs, levels, b, self);
+        // Every set bit has a queued row even on early exit or exhaustion.
+        // No other walk can observe these words until cleanup completes.
+        for &row in &self.rows {
+            self.bits[row as usize / 64] = 0;
+        }
+        self.rows.clear();
+        self.cursor = 0;
+        answer
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn walk(
+fn walk<F: Frontier>(
     env: &Environment,
     before: usize,
     roots: &[ExprId],
@@ -167,24 +247,24 @@ fn walk(
     exprs: &Expressions,
     levels: &Levels,
     b: &mut Budget,
-    heap: &mut BinaryHeap<u32>,
+    heap: &mut F,
 ) -> Result<bool, ResourceError> {
     for root in roots {
-        push(heap, root.slot(), b)?;
+        heap.enqueue(root.slot(), b)?;
     }
     let mut last = None;
-    while let Some(slot) = heap.pop() {
+    while let Some(slot) = heap.next_slot() {
         if last == Some(slot) {
             continue;
         }
         last = Some(slot);
         b.charge_work(1)?;
         let id = ExprId::from_stored_original(slot);
-        let child = |c: ExprId, heap: &mut BinaryHeap<u32>, b: &mut Budget| {
+        let child = |c: ExprId, heap: &mut F, b: &mut Budget| {
             if c.slot() >= slot {
                 return Ok(false);
             }
-            push(heap, c.slot(), b).map(|()| true)
+            heap.enqueue(c.slot(), b).map(|()| true)
         };
         let ordered = match exprs.get(id, b)?.kind(exprs, levels, b)? {
             ExprKind::Bound(_)

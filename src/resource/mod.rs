@@ -142,6 +142,7 @@ pub(crate) struct Budget {
     work_limit: u64,
     storage_limit: u64,
     pub(crate) fast: bool,
+    pub(crate) large_worker: bool,
     snapshot: Snapshot,
     progress: Progress,
     frames: usize,
@@ -164,6 +165,7 @@ impl Budget {
             work_limit,
             storage_limit,
             fast: false,
+            large_worker: false,
             snapshot: Snapshot::default(),
             progress: Progress::default(),
             frames: 0,
@@ -209,6 +211,9 @@ impl Budget {
     }
     pub(crate) fn group_budget(&self, threads: usize, divisor: u64) -> Option<Self> {
         let mut out = self.worker_budget(threads as u64)?;
+        // Frozen groups start only after the complete regular file has been read.
+        // Worker progress starts empty, so select once from the coordinator.
+        out.large_worker = self.fast && self.progress.input_bytes >= 1 << 30;
         out.work_limit = out.work_limit.checked_div(divisor)?;
         Some(out)
     }
