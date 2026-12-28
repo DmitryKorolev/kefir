@@ -223,14 +223,18 @@ impl Supports {
         let high = (bits >> 64) as u64;
         let folded = bits as u64 ^ (high ^ (high >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
         let index = ((folded ^ (folded >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 49) as u16;
-        let Some(entry) = self.0.get_mut(index as usize) else {
-            return UNKNOWN;
-        };
-        if *entry != 0 && *entry != bits {
-            return UNKNOWN;
+        // Tags already embedded in earlier rows cannot be moved or
+        // replaced. Try the home slot then its three neighbours within
+        // the same aligned group. UNKNOWN is outside the allocated table.
+        for candidate in [index, index ^ 1, index ^ 2, index ^ 3] {
+            if let Some(slot) = self.0.get_mut(usize::from(candidate))
+                && (*slot == 0 || *slot == bits)
+            {
+                *slot = bits;
+                return WIDE | candidate;
+            }
         }
-        *entry = bits;
-        WIDE | index
+        UNKNOWN
     }
     #[inline]
     fn join(&mut self, a: u16, c: u16) -> u16 {

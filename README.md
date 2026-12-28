@@ -32,14 +32,23 @@ a theorem states the intended claim or that its assumptions are justified.
 
 ### Fermat’s Last Theorem
 
-We checked the 37.76 GB export once per thread count on an eight-vCPU
-AMD EPYC 7643 Linux VM using a native PGO build and the default 16 GiB
+An earlier native PGO build checked the 37.76 GB export on an eight-vCPU
+AMD EPYC 7643 Linux VM once per thread count with the default 16 GiB
 managed memory limit. Wall time includes reading the compressed filesystem.
 
 | Proof threads | Wall time | User instructions | Peak RSS |
 | ---: | ---: | ---: | ---: |
 | 4 | 35m 14s | 13.41 T | 13.24 GiB |
 | 8 | 28m 23s | 13.62 T | 13.41 GiB |
+
+On an Apple M1 Max, the native PGO candidate checked the same export
+once per thread count while Lean compilation occupied about three cores.
+Both runs accepted all 1,044,230 declarations.
+
+| Proof threads | Wall time | Instructions retired | Peak RSS |
+| ---: | ---: | ---: | ---: |
+| 4 | 12m 37s | 11.64 T | 15.70 GiB |
+| 8 | 11m 11s | 11.61 T | 14.18 GiB |
 
 ## What it does differently
 
@@ -109,9 +118,9 @@ answers mean, and how it computes.
   the form "if these arguments are these constructors, the call is this field,
   this argument or this recursive call", and applies them instead of unfolding
   while they match. Nothing is keyed by name.
-- **Workers reuse checked results.** Each worker can retain up to 256 MiB
-  of evaluator state across declarations when its budget permits. The
-  low-memory policy limits this cache to 20 MiB.
+- **Decoding and checking overlap.** On large native exports, proof workers can
+  check earlier declarations while the reader decodes later ones. Each
+  proof sees only the declarations available at its original position.
 - **Caches are small and forgetful.** Most caches are fixed-size tables of at
   most 2¹⁹ slots that overwrite on collision, so a large input pays memory only
   where kefir must remember exactly. Every cache states which results it holds
@@ -253,8 +262,10 @@ exits 1 while retaining the `input_error` report. Without the flag it exits
 
 ## Resource limits
 
-Native checking streams the input by default. Each worker may retain
-up to 256 MiB of checked state when its budget has room. Use
+Native checking streams the input by default. When the budget permits,
+each proof worker can retain up to 64 MiB of checked state across
+declarations, or up to 192 MiB after the reader has admitted at least
+1 GiB of input. Use
 `--low-memory` to keep the smaller cache policy. On Linux this also
 enables a pre-scan for regular files of at least 640 MiB so checked
 proof pages can be released. This trades extra work for lower peak RSS.

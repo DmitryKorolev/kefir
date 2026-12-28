@@ -13,6 +13,15 @@ impl SequenceKey {
     fn new(base: u32, args: &[u32]) -> Self {
         debug_assert!((2..=8).contains(&args.len()));
 
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse4.2"),
+            all(target_arch = "aarch64", target_feature = "crc")
+        ))]
+        let hash = args.iter().copied().fold(base, table::crc::u32);
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse4.2"),
+            all(target_arch = "aarch64", target_feature = "crc")
+        )))]
         let hash = args.iter().fold(base, |h, &word| {
             h.rotate_left(7).wrapping_mul(0x85eb_ca6b) ^ word
         });

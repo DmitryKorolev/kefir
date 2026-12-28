@@ -345,6 +345,7 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
         self.next_local = state.next_local;
         self.conflict_work = 0;
         self.display.root = 0;
+        self.display.depth = 0;
         Ok(())
     }
 
@@ -517,6 +518,9 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
     // pending slot. Keep the same short walk for both mask encodings.
     #[inline]
     fn ancestor(&mut self, mut env: u32, skip: u32) -> R<u32> {
+        if env != 0 && self.display.root == env && skip as usize <= self.display.depth {
+            return Ok(self.display.rows[(self.display.start + skip as usize) & (WINDOW - 1)]);
+        }
         if skip >= 8 {
             if env == 0 {
                 return no();

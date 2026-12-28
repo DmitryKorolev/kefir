@@ -138,6 +138,12 @@ pub(crate) struct Progress {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Progress>() == 24);
 
+pub(crate) struct ConcurrentLimits {
+    work: u64,
+    storage: u64,
+    peak: u64,
+}
+
 pub(crate) struct Budget {
     work_limit: u64,
     storage_limit: u64,
@@ -196,7 +202,53 @@ impl Budget {
         let free = self
             .storage_limit
             .saturating_sub(self.snapshot.live_capacity_bytes);
-        baseline.max((free / 4).min(MAX_CAPTURE))
+        // This bounds retention after a job, never construction or spill
+        // allocation. Occupancy may reduce it further in the evaluator.
+        let ceiling = if self.large_worker {
+            192 << 20
+        } else {
+            MAX_CAPTURE
+        };
+        baseline.max((free / 4).min(ceiling))
+    }
+
+    // The child receives half of the free work and storage. During overlap
+    // the producer cannot borrow that allowance. Account the sum of both
+    // interval highs independently of the order in which they occurred.
+    pub(crate) fn begin_overlap(&mut self) -> ConcurrentLimits {
+        let saved = ConcurrentLimits {
+            work: self.work_limit,
+            storage: self.storage_limit,
+            peak: self.snapshot.peak_live_capacity_bytes,
+        };
+        self.work_limit -= (self.work_limit - self.snapshot.work_charged) / 2;
+        self.storage_limit -= (self.storage_limit - self.snapshot.live_capacity_bytes) / 2;
+        self.snapshot.peak_live_capacity_bytes = self.snapshot.live_capacity_bytes;
+        saved
+    }
+    pub(crate) fn end_overlap(
+        &mut self,
+        saved: ConcurrentLimits,
+        child: Option<Snapshot>,
+    ) -> Option<()> {
+        self.work_limit = saved.work;
+        self.storage_limit = saved.storage;
+        let own = self.snapshot.peak_live_capacity_bytes;
+        self.snapshot.peak_live_capacity_bytes = own.max(saved.peak);
+        let child = child?;
+        let peak = own.checked_add(child.peak_live_capacity_bytes)?;
+        if peak > self.storage_limit {
+            return None;
+        }
+        self.snapshot.peak_live_capacity_bytes = self.snapshot.peak_live_capacity_bytes.max(peak);
+        self.charge_work(child.work_charged).ok()
+    }
+    pub(crate) fn copy_prefix<T: charged::Charged + Copy>(&mut self, a: &[T]) -> Option<Vec<T>> {
+        let mut out = Vec::new();
+        self.charge_work(a.len() as u64).ok()?;
+        self.grow_vec(&mut out, a.len()).ok()?;
+        out.extend_from_slice(a);
+        Some(out)
     }
 
     pub(crate) fn worker_budget(&self, n: u64) -> Option<Self> {
@@ -211,7 +263,7 @@ impl Budget {
     }
     pub(crate) fn group_budget(&self, threads: usize, divisor: u64) -> Option<Self> {
         let mut out = self.worker_budget(threads as u64)?;
-        // Frozen groups start only after the complete regular file has been read.
+        // Use bytes admitted at this dispatch, including sealed prefixes.
         // Worker progress starts empty, so select once from the coordinator.
         out.large_worker = self.fast && self.progress.input_bytes >= 1 << 30;
         out.work_limit = out.work_limit.checked_div(divisor)?;

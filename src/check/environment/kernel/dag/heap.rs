@@ -258,7 +258,15 @@ impl CallKey {
     #[inline]
     fn feed(&mut self, x: Id) {
         self.newest = self.newest.max(x);
-        self.hash = self.hash.rotate_left(7).wrapping_mul(0x9e37_79b1) ^ x;
+        self.hash = self.hash.wrapping_mul(0x9e37_79b1) ^ x;
+    }
+
+    // The two operand slices share one running state. Finalize once,
+    // reserving the store bit. Only a full edge comparison can hit.
+    #[inline]
+    fn bucket_hash(self, arity: u32) -> u32 {
+        let mixed = arity ^ self.hash.wrapping_mul(0x9e37_79b1);
+        (mixed ^ (mixed >> 16)) & !ENV
     }
 
     #[inline]
@@ -599,7 +607,7 @@ impl Dag<'_, '_, '_> {
             if same(adjacent) {
                 return Ok(adjacent);
             }
-            let hash = fingerprint([9, key.hash, len]);
+            let hash = key.bucket_hash(len);
             let probe = self
                 .h
                 .index
@@ -707,7 +715,7 @@ impl Dag<'_, '_, '_> {
         self.k.steps_by(u64::from(i) + 1)?;
         // Same immutable environment and an already materialized
         // prefix. The final row may denote the empty parent.
-        if i >= 3 && self.display.root == env && (i as usize) <= self.display.depth {
+        if self.display.root == env && (i as usize) <= self.display.depth {
             let at = self.display.start.wrapping_add(i as usize) & (WINDOW - 1);
             let row = self.display.rows[at];
             if row == 0 {

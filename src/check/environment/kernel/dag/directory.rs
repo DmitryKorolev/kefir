@@ -39,7 +39,9 @@ fn find_eight(keys: &[u32; 8], target: u32) -> u32 {
 #[derive(Default)]
 pub(super) struct Page {
     groups: Vec<Group>,
-    used: usize,
+    // Six slots per group less the number of published ids. Pages
+    // only grow on exhaustion and never delete an individual id.
+    spare: usize,
 }
 
 impl Page {
@@ -96,8 +98,9 @@ impl Page {
         id: u32,
         b: &mut Budget,
         reserved: &mut u64,
-    ) -> R<()> {
-        if self.used >= self.groups.len() * 6 {
+    ) -> R<bool> {
+        let resized = self.spare == 0;
+        if resized {
             self.grow(b, reserved)?;
             at = Self::empty(&self.groups, hash);
         }
@@ -106,8 +109,8 @@ impl Page {
         debug_assert_eq!(g.ids[at % 8], 0);
         g.hashes[at % 8] = hash;
         g.ids[at % 8] = id;
-        self.used += 1;
-        Ok(())
+        self.spare -= 1;
+        Ok(resized)
     }
 
     fn empty(groups: &[Group], hash: u32) -> usize {
@@ -145,6 +148,8 @@ impl Page {
                 next[i / 8].ids[i % 8] = id;
             }
         }
+        debug_assert_eq!(self.spare, 0);
+        self.spare = 6 * (size - old);
         self.groups = next;
         let freed = old as u64 * BYTES as u64;
         b.release(freed)?;
@@ -220,9 +225,7 @@ impl Directory {
             self.ensure_page(i, b, reserved)?;
         }
         let page = &mut self.pages[i];
-        let old = page.groups.len();
-        page.insert(at, hash, id, b, reserved)?;
-        if old != page.groups.len() {
+        if page.insert(at, hash, id, b, reserved)? {
             self.replacement = self.replacement.max(page.replacement_bytes());
         }
         Ok(())

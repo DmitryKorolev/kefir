@@ -195,6 +195,16 @@ pub(crate) struct OriginalUniverseScope {
 }
 
 impl Levels {
+    pub(crate) fn copied(&self, b: &mut Budget) -> Option<Self> {
+        if self.separated() {
+            return None;
+        }
+        Some(Self {
+            nodes: b.copy_prefix(&self.nodes)?,
+            generated: Vec::new(),
+            ..*self
+        })
+    }
     pub(crate) fn original_scope(&self) -> OriginalUniverseScope {
         OriginalUniverseScope {
             decoded_params: self.decoded_params,

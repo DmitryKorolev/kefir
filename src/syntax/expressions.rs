@@ -550,6 +550,23 @@ impl Expression<'_> {
     pub(crate) fn bounded_constant_application(self) -> bool {
         self.stored.application_bound() != 0
     }
+    // Dependency scans need both children in the same order as kind().
+    // Binder metadata carries no levels. Preserve escaped body decoding.
+    #[inline]
+    pub(crate) fn dependency_pair(
+        self,
+        expressions: &Expressions,
+        b: &mut Budget,
+    ) -> Result<Option<[ExprId; 2]>, ResourceError> {
+        let [x, y] = self.stored.fields;
+        let pair = match self.tag() {
+            3 => [ExprId(x), ExprId(y)],
+            4 | 5 => [ExprId(y), ExprId(self.body(expressions)?)],
+            _ => return Ok(None),
+        };
+        b.observe(crate::resource::Event::TableLookups, 1);
+        Ok(Some(pair))
+    }
     /// Read the two inline operands when walking an application spine.
     /// A non-application is decoded by kind() at the head of the spine.
     #[inline]
@@ -727,6 +744,60 @@ pub(crate) struct Watermark {
 }
 
 impl Expressions {
+    pub(crate) fn detach(&mut self, budget: &mut Budget) -> Result<(), ResourceError> {
+        #[cfg(not(target_family = "wasm"))]
+        self.nodes.detach(budget)?;
+        #[cfg(target_family = "wasm")]
+        let _ = budget;
+        Ok(())
+    }
+    pub(crate) fn can_freeze(&self) -> bool {
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", target_pointer_width = "64")
+        ))]
+        {
+            self.nodes.can_freeze() && !self.is_renumbered()
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            all(target_os = "linux", target_pointer_width = "64")
+        )))]
+        {
+            false
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    )))]
+    pub(crate) fn copied(&mut self, _owner: &mut Budget) -> Option<(Self, Budget)> {
+        None
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
+    pub(crate) fn copied(&mut self, owner: &mut Budget) -> Option<(Self, Budget)> {
+        if !self.can_freeze() {
+            return None;
+        }
+        // The writer owns the lease flag beyond the join. Split only after
+        // that charge. All remaining snapshot allocations die with the child.
+        let mut out = Self {
+            nodes: self.nodes.freeze(owner)?,
+            ..Self::default()
+        };
+        let mut b = owner.worker_budget(2)?;
+        out.extra_bases = b.copy_prefix(&self.extra_bases)?;
+        out.extra_operands = b.copy_prefix(&self.extra_operands)?;
+        out.level_lists = b.copy_prefix(&self.level_lists)?;
+        out.lets = b.copy_prefix(&self.lets)?;
+        out.bytes = b.copy_prefix(&self.bytes)?;
+        out.byte_literal_seen = self.byte_literal_seen;
+        Some((out, b))
+    }
     /// Optional diagnostics inspect immutable validated storage without touching
     /// semantic lookup events or fuel. This grants no scope or checking fact.
     #[cfg(feature = "introspection")]

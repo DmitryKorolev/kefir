@@ -133,6 +133,77 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let names = self.names;
         Ok(self.levels.with_helpers(names, self.b, |h| h.imax(a, c))?)
     }
+    // A 3.2 maximum denotes the max of a floor and opaque atoms plus
+    // offsets. Each atom dominates its own offset. Compare identical
+    // handles only. Missing witnesses always defer to full conversion.
+    #[inline(never)]
+    fn maximum_witness(&mut self, left: LevelId, right: LevelId) -> R<bool> {
+        // Distinct handles are exact keys. Limit both unfolding (including
+        // repeated DAG visits) and table work, with no dynamic allocation.
+        let mut entries = [(0u32, [0u32; 2]); 32];
+        let mut floors = [0u32; 2];
+        let mut stack = [(LevelId::ZERO, 0u32); 32];
+        for (side, root) in [left, right].into_iter().enumerate() {
+            stack[0] = (root, 1); // encode offset + 1, reserving zero for absence
+            let mut pending = 1;
+            let mut remaining = 31;
+            while pending > 0 {
+                pending -= 1;
+                let (mut id, mut shift) = stack[pending];
+                self.b.charge_work(1)?;
+                let mut kind = self.levels.get(id, self.b)?.kind();
+                if matches!(kind, LevelKind::Succ(_)) {
+                    let (base, n) = self
+                        .levels
+                        .with_helpers(self.names, self.b, |h| h.offset(id))?;
+                    let Some(sum) = shift.checked_add(n) else {
+                        return Ok(false);
+                    };
+                    shift = sum;
+                    id = base;
+                    kind = self.levels.get(id, self.b)?.kind();
+                }
+                match kind {
+                    LevelKind::Max(x, y) => {
+                        if remaining == 0 {
+                            return Ok(false);
+                        }
+                        remaining -= 1;
+                        stack[pending] = (x, shift);
+                        stack[pending + 1] = (y, shift);
+                        pending += 2;
+                    }
+                    LevelKind::Succ(_) => return Ok(false),
+                    LevelKind::Zero => floors[side] = floors[side].max(shift),
+                    LevelKind::Param(_) | LevelKind::IMax(..) => {
+                        floors[side] = floors[side].max(shift);
+                        let key = id.slot();
+                        let start = (key.wrapping_mul(2654435769) >> 27) as usize;
+                        let mut probes = 0;
+                        loop {
+                            if probes == entries.len() {
+                                return Ok(false);
+                            }
+                            self.b.charge_work(1)?;
+                            let entry = &mut entries[(start + probes) & 31];
+                            if entry.0 == key || entry.0 == 0 {
+                                if side == 1 && entry.0 == 0 {
+                                    return Ok(false);
+                                }
+                                entry.0 = key;
+                                entry.1[side] = entry.1[side].max(shift);
+                                break;
+                            }
+                            probes += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.b.charge_work(entries.len() as u64)?;
+        Ok(floors[0] == floors[1] && entries.iter().all(|(_, pair)| pair[0] == pair[1]))
+    }
+
     pub(super) fn level_eq(&mut self, a: LevelId, c: LevelId) -> R<bool> {
         if a == c {
             return Ok(true);
@@ -146,10 +217,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
             return Ok(r);
         }
         let names = self.names;
-        let r = self
-            .levels
-            .with_helpers(names, self.b, |h| h.compare_universes(a, c))?
-            == UniverseComparison::Equal;
+        let r = (self.levels.profile() == crate::check::rules::RuleProfile::LeanExport320
+            && self.maximum_witness(a, c)?)
+            || self
+                .levels
+                .with_helpers(names, self.b, |h| h.compare_universes(a, c))?
+                == UniverseComparison::Equal;
         map_put(self.b, &mut self.reserved, &mut self.level_eq, key, r)?;
         Ok(r)
     }

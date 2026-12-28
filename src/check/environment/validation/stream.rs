@@ -250,6 +250,10 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     // Only this invocation can see provisional entries. Its caller publishes a
     // result after the pending jobs succeed, or rechecks the file serially.
     let mut pending = proof_threads.map(|n| (n, super::super::frozen::Pending::default()));
+    let mut early: Option<super::super::frozen::Early> = None;
+    let boundaries = [2u64 << 30, 4 << 30, 6 << 30];
+    let [mut cut, second, last] = boundaries;
+    let mut next = [second, last].into_iter();
     let mut attempted = 0u64;
     let mut rejection = None;
     let mut kind;
@@ -291,6 +295,33 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
                     }
                     Item::Syntax(_) => return Err(ResourceError::Invariant.failure_report()),
                 };
+                if budget.fast
+                    && budget.progress().input_bytes >= cut
+                    && let Some((n, jobs)) = pending.as_mut()
+                    && *n >= 4
+                    && decoder.syntax().2.can_freeze()
+                {
+                    if let Some(e) = early.take() {
+                        e.finish(budget).ok_or_else(super::unsupported)?;
+                    }
+                    // Each launch owns one interval. The last boundary only
+                    // joins, so later growth can spend the reconciled budget.
+                    if let Some(boundary) = next.next() {
+                        cut = boundary;
+                        early = Some(
+                            jobs.launch(
+                                state.proof_environment(),
+                                decoder,
+                                axiom_policy,
+                                *n,
+                                budget,
+                            )
+                            .ok_or_else(super::unsupported)?,
+                        );
+                    } else {
+                        cut = u64::MAX;
+                    }
+                }
                 if admission != Admission::Installed {
                     rejection = Some(Rejection {
                         record: std::num::NonZeroU64::new(budget.progress().records)
@@ -318,7 +349,11 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     let retained_cleanup = state.retire_retention(budget);
     let stream_cleanup = stream.retire(budget);
     let cleanup = super::super::kernel::select_cleanup([retained_cleanup, stream_cleanup]).err();
+    let complete = early.is_none_or(|v| v.finish(budget).is_some());
     let result_cause = result.err().or_else(|| {
+        if !complete {
+            return Some(Mapped::Consumer(super::unsupported()));
+        }
         if cleanup.is_none()
             && rejection.is_none()
             && let Some((proof_threads, jobs)) = pending

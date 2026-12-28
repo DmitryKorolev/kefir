@@ -56,13 +56,13 @@ struct Job {
     ty: ExprId,
     body: ExprId,
 }
-type WorkerResult = (crate::resource::Snapshot, Vec<u32>);
+type WorkerResult = (crate::resource::Snapshot, Vec<u32>, u64);
 type WorkerHandle<'scope> = std::thread::ScopedJoinHandle<'scope, Option<()>>;
 charged! {
     Job => 112,
     Authorities => 920,
     OriginalUniverseScope => 2064,
-    WorkerResult => 48,
+    WorkerResult => 56,
     WorkerHandle<'_> => 24,
 }
 impl Job {
@@ -385,6 +385,58 @@ impl Pending {
         }
         Ok(())
     }
+    fn allocation(&self) -> u64 {
+        self.statements.capacity() as u64 * bytes::<u32>() as u64
+            + self.reflections.capacity() as u64 * bytes::<u32>() as u64
+            + self.jobs.capacity() as u64 * bytes::<Job>() as u64
+            + self.authorities.capacity() as u64 * bytes::<Authorities>() as u64
+            + self.universes.capacity() as u64 * bytes::<OriginalUniverseScope>() as u64
+    }
+    pub(super) fn launch(
+        &mut self,
+        source: &Environment,
+        decoder: &mut Decoder,
+        policy: crate::AxiomPolicy,
+        n: usize,
+        b: &mut Budget,
+    ) -> Option<Early> {
+        use crate::syntax::column::Column::Owned;
+        #[cfg(feature = "introspection")]
+        if !self.jobs.is_empty() {
+            b.discard_detail();
+        }
+        let handle_bytes = bytes::<WorkerHandle<'_>>() as u64;
+        b.reserve(handle_bytes).ok()?;
+        let (mut frozen, mut local) = decoder.proof_copy(b)?;
+        local.admitted_input(b.progress().input_bytes);
+        let env = Environment {
+            entries: Owned(local.copy_prefix(&source.entries)?),
+            by_name: Owned(local.copy_prefix(&source.by_name)?),
+            names: Owned(local.copy_prefix(&source.names)?),
+            hints: Owned(local.copy_prefix(&source.hints)?),
+            recursors: Owned(local.copy_prefix(&source.recursors)?),
+            rules: Owned(local.copy_prefix(&source.rules)?),
+            ..Environment::default()
+        };
+        let mut jobs = std::mem::take(self);
+        self.scope_summary = std::mem::take(&mut jobs.scope_summary);
+
+        let allocation = jobs.allocation().checked_add(handle_bytes)?;
+        let handle = std::thread::Builder::new()
+            .stack_size(kernel::CHECK_STACK)
+            .spawn(move || {
+                let anchor = 0u8;
+                frozen.set_stack_base(&anchor);
+                let verdict = jobs.verify_all(&env, &mut frozen, policy, n - 1, &mut local)?;
+                verdict.then_some(local.snapshot())
+            })
+            .ok()?;
+        Some(Early {
+            handle: Some(handle),
+            limits: Some(b.begin_overlap()),
+            allocation,
+        })
+    }
     pub(super) fn verify(
         mut self,
         env: &Environment,
@@ -399,11 +451,7 @@ impl Pending {
         if b.release(bytes_held).is_err() {
             return false;
         }
-        let allocation = self.statements.capacity() as u64 * bytes::<u32>() as u64
-            + self.reflections.capacity() as u64 * bytes::<u32>() as u64
-            + self.jobs.capacity() as u64 * bytes::<Job>() as u64
-            + self.authorities.capacity() as u64 * bytes::<Authorities>() as u64
-            + self.universes.capacity() as u64 * bytes::<OriginalUniverseScope>() as u64;
+        let allocation = self.allocation();
         let checked = self.verify_all(env, decoder, policy, threads, b);
         drop(self);
         b.release(allocation).is_ok() && checked == Some(true)
@@ -484,9 +532,10 @@ impl Pending {
         boundaries.resize(parts + 1, 0);
         let last = self.jobs.last()?;
         let cost = |j: &Job| u128::from(j.scheduling_rows) + u128::from(j.ordinal) * 32;
-        let total = cost(last);
+        let start = cost(self.jobs.first()?);
+        let total = cost(last) - start;
         for (id, boundary) in boundaries[1..parts].iter_mut().enumerate() {
-            let target = total * (id + 1) as u128 / parts as u128;
+            let target = start + total * (id + 1) as u128 / parts as u128;
             *boundary = self.jobs.partition_point(|j| cost(j) < target);
         }
         boundaries[parts] = self.jobs.len();
@@ -548,14 +597,17 @@ impl Pending {
             complete.then_some(())
         })?;
         let mut workers = slots.into_inner().ok()?;
-        let mut peaks = workers.iter().map(|(b, _)| b.peak_live_capacity_bytes);
+        let mut peaks = workers.iter().map(|(b, _, _)| b.peak_live_capacity_bytes);
         let peak = if factor == 1 {
             peaks.try_fold(0u64, u64::checked_add)?
         } else {
             concurrent_peak(peaks, n)?
         };
         let (mut work, mut missed) = (0u64, 0usize);
-        for (budget, indices) in workers.iter() {
+        if workers.iter().try_fold(0u64, |s, w| s.checked_add(w.2))? != self.jobs.len() as u64 {
+            return None;
+        }
+        for (budget, indices, _) in workers.iter() {
             work = work.checked_add(budget.work_charged)?;
             missed += indices.len();
         }
@@ -565,7 +617,7 @@ impl Pending {
         if missed == 0 {
             return Some(true);
         }
-        let capacity = workers.iter().try_fold(0u64, |sum, (_, v)| {
+        let capacity = workers.iter().try_fold(0u64, |sum, (_, v, _)| {
             sum.checked_add(v.capacity() as u64 * bytes::<u32>() as u64)
         })?;
         b.reserve(capacity).ok()?;
@@ -631,7 +683,7 @@ impl Pending {
             }
         }
         env.retire(b).ok()?;
-        Some(workers.iter().all(|(_, v)| v.is_empty()))
+        Some(workers.iter().all(|(_, v, _)| v.is_empty()))
     }
     // The readback release peeks at the next index only on Linux.
     #[cfg_attr(not(target_os = "linux"), allow(clippy::while_let_on_iterator))]
@@ -641,7 +693,7 @@ impl Pending {
         source: &Environment,
         syntax: (&Names, &Levels, &Expressions),
         mut b: Budget,
-    ) -> Option<(crate::resource::Snapshot, Vec<u32>)> {
+    ) -> Option<(crate::resource::Snapshot, Vec<u32>, u64)> {
         let anchor = 0u8;
         let mut env = Environment::default();
         let mut levels = Levels::new(&mut b).ok()?;
@@ -651,6 +703,7 @@ impl Pending {
         let mut lane = kernel::Lane::default();
         lane.set_stack_base(&anchor);
         let mut missed = Vec::new();
+        let mut visited = 0u64;
         let mut indices = indices.peekable();
         #[cfg(target_os = "linux")]
         let mut first: Option<usize> = None;
@@ -729,6 +782,7 @@ impl Pending {
                     Err(_) => return None,
                 }
             };
+            visited += 1;
             if checked {
                 retention.take_checked_judgment();
                 retention.publish();
@@ -752,7 +806,7 @@ impl Pending {
             }
         }
         retention.retire(&mut b).ok()?;
-        Some((b.snapshot(), missed))
+        Some((b.snapshot(), missed, visited))
     }
 }
 // The upstream evaluator owns generated levels until session rollback.
@@ -806,5 +860,25 @@ impl<'source> Environment<'source> {
         self.annotation_identity = a.annotation;
         self.epoch = a.epoch;
         self.committed = job.before;
+    }
+}
+
+pub(super) struct Early {
+    handle: Option<std::thread::JoinHandle<Option<crate::resource::Snapshot>>>,
+    limits: Option<crate::resource::ConcurrentLimits>,
+    allocation: u64,
+}
+impl Early {
+    pub(super) fn finish(mut self, b: &mut Budget) -> Option<()> {
+        let snapshot = self.handle.take()?.join().ok().flatten();
+        b.end_overlap(self.limits.take()?, snapshot)?;
+        b.release(self.allocation).ok()
+    }
+}
+impl Drop for Early {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }

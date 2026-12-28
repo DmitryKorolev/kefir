@@ -51,12 +51,16 @@ pub(in crate::syntax::expressions) struct Nodes {
         all(target_os = "linux", target_pointer_width = "64")
     ))]
     reservation: Option<reservation::Reservation>,
+    sealed: usize,
+    reader: bool,
     #[cfg(all(windows, target_pointer_width = "64"))]
     reservation: Option<windows::Reservation>,
 }
 
-// SAFETY: `Nodes` exclusively owns its rows, like `Vec<StoredExpression>`; the
-// raw pointer is never shared outside a borrow of `self`.
+// SAFETY: the sole writer only appends above the immutable sealed prefix.
+// Readers have cap == len, refuse growth, truncation and mutable indexing,
+// and hold the mapping alive. The writer can only shrink below the seal or
+// mutate the prefix after observing sole ownership via the lease flag.
 unsafe impl Send for Nodes {}
 // SAFETY: shared access only reads initialized rows.
 unsafe impl Sync for Nodes {}
@@ -68,6 +72,8 @@ impl Default for Nodes {
             len: 0,
             cap: 0,
             logical: 0,
+            sealed: 0,
+            reader: false,
             gap: 0,
             limit: 0,
             #[cfg(target_os = "linux")]
@@ -86,6 +92,67 @@ fn layout(rows: usize) -> Result<Layout, ResourceError> {
 }
 
 impl Nodes {
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
+    pub(in crate::syntax::expressions) fn freeze(&mut self, b: &mut Budget) -> Option<Self> {
+        if self.reader || self.gap != 0 {
+            return None;
+        }
+        let lease = self.reservation.as_mut()?.lease(b)?;
+        self.sealed = self.len;
+        Some(Self {
+            ptr: self.ptr,
+            len: self.len,
+            cap: self.len,
+            logical: self.len,
+            limit: self.len,
+            reader: true,
+            sealed: self.len,
+            reservation: Some(lease),
+            gap: 0,
+            #[cfg(target_os = "linux")]
+            region: None,
+        })
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
+    pub(in crate::syntax::expressions) fn can_freeze(&self) -> bool {
+        !self.reader && self.reservation.is_some()
+    }
+
+    pub(in crate::syntax::expressions) fn detach(
+        &mut self,
+        b: &mut Budget,
+    ) -> Result<(), ResourceError> {
+        if !self.reader {
+            return Ok(());
+        }
+        let mut out = Self::default();
+        b.charge_work(self.len as u64)?;
+        grow(b, &mut out, self.len)?;
+        for i in 0..self.len {
+            out.push(self[i]);
+        }
+        *self = out;
+        Ok(())
+    }
+    fn require_exclusive(&mut self, index: usize) {
+        assert!(!self.reader);
+        if index < self.sealed {
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", target_pointer_width = "64")
+            ))]
+            assert!(self.reservation.as_mut().is_some_and(|r| r.exclusive()));
+            self.sealed = 0;
+        }
+    }
+
     /// Renumbered mode: rows `0..len` of `region` are readable (zero until
     /// written), and generated rows are pushed from `len`. None of them is
     /// decoded yet, so the logical length is zero.
@@ -100,6 +167,8 @@ impl Nodes {
             len,
             cap,
             logical: 0,
+            sealed: 0,
+            reader: false,
             gap: len,
             limit: len,
             region: Some(region),
@@ -173,6 +242,7 @@ impl Nodes {
     }
     pub(in crate::syntax::expressions) fn truncate(&mut self, len: usize) {
         if len < self.len {
+            self.require_exclusive(len);
             self.len = len;
         }
     }
@@ -233,6 +303,7 @@ impl std::ops::Index<usize> for Nodes {
 impl std::ops::IndexMut<usize> for Nodes {
     #[inline(always)]
     fn index_mut(&mut self, index: usize) -> &mut StoredExpression {
+        self.require_exclusive(index);
         assert!(index < self.len, "node index in range");
         // SAFETY: index < len <= cap; `&mut self` makes the borrow exclusive.
         unsafe { &mut *self.ptr.as_ptr().add(index) }
@@ -255,6 +326,9 @@ pub(in crate::syntax::expressions) fn grow(
     nodes: &mut Nodes,
     required: usize,
 ) -> Result<(), ResourceError> {
+    if nodes.reader {
+        return Err(ResourceError::Invariant);
+    }
     let mapped = nodes.mapped();
     let logical_required = required
         .checked_sub(nodes.gap)

@@ -266,7 +266,14 @@ fn walk<F: Frontier>(
             }
             heap.enqueue(c.slot(), b).map(|()| true)
         };
-        let ordered = match exprs.get(id, b)?.kind(exprs, levels, b)? {
+        let row = exprs.get(id, b)?;
+        if let Some([first, second]) = row.dependency_pair(exprs, b)? {
+            if !child(first, heap, b)? || !child(second, heap, b)? {
+                return Ok(true);
+            }
+            continue;
+        }
+        let ordered = match row.kind(exprs, levels, b)? {
             ExprKind::Bound(_)
             | ExprKind::Free(_)
             | ExprKind::Natural(_)

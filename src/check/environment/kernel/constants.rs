@@ -304,7 +304,9 @@ impl<'e, 'w> Kernel<'e, 'w> {
                     sig.slot,
                     env.len(),
                 ) && self.mode == Mode::Safe
-                    && !self.levels.has_raw_imax_rebuild()
+                    // Confirmation compares the exact level constructors
+                    // of an imax-free schema. Unrelated raw levels cannot
+                    // change this type. Substitution keeps its own guards.
                     && let Some(ty) = self.env.quotient.as_ref().and_then(|package| {
                         package.original_type(role, self.exprs.descriptor_end(self.expression_end))
                     }) =>

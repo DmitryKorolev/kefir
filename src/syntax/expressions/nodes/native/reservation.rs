@@ -2,6 +2,7 @@
 use super::{Nodes, StoredExpression, layout};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // The supported 64-bit ABIs use a signed 64-bit off_t.
 unsafe extern "C" {
@@ -26,10 +27,41 @@ const ROWS: usize = BYTES / size_of::<StoredExpression>();
 const THRESHOLD: usize = (1 << 20) / size_of::<StoredExpression>();
 const _: () = assert!(BYTES <= isize::MAX as usize && size_of::<StoredExpression>() == 16);
 
-/// Owns the entire mapping. Only Nodes may access rows through its base.
-pub(super) struct Reservation(NonNull<StoredExpression>);
+/// At most one writer and one immutable prefix reader. The optional
+/// flag lives in a separate fallible allocation and is true exactly while
+/// the two owners share this mapping. Never duplicate a handle by copying.
+pub(super) struct Reservation(NonNull<StoredExpression>, Option<NonNull<AtomicBool>>);
 
 impl Reservation {
+    pub(super) fn exclusive(&self) -> bool {
+        // SAFETY: each live handle keeps the flag and mapping allocated.
+        self.1
+            .is_none_or(|flag| !unsafe { flag.as_ref() }.load(Ordering::Acquire))
+    }
+    pub(super) fn lease(&mut self, b: &mut super::Budget) -> Option<Self> {
+        let flag = match self.1 {
+            Some(flag) => flag,
+            None => {
+                let layout = std::alloc::Layout::new::<AtomicBool>();
+                b.reserve(layout.size() as u64).ok()?;
+                // SAFETY: nonzero layout, initialized before either handle escapes.
+                let Some(flag) =
+                    NonNull::new(unsafe { std::alloc::alloc(layout) }.cast::<AtomicBool>())
+                else {
+                    b.release(layout.size() as u64).ok()?;
+                    return None;
+                };
+                unsafe { flag.as_ptr().write(AtomicBool::new(false)) };
+                self.1 = Some(flag);
+                flag
+            }
+        };
+        // SAFETY: &mut self is the sole issuer. No third owner is permitted.
+        unsafe { flag.as_ref() }
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(Self(self.0, Some(flag)))
+    }
     fn new() -> Option<Self> {
         // SAFETY: request a new read/write mapping, with no fixed address,
         // file or offset. The mapping is page aligned and fits in isize.
@@ -47,7 +79,7 @@ impl Reservation {
             return None;
         }
         if let Some(base) = NonNull::new(p.cast()) {
-            Some(Self(base))
+            Some(Self(base, None))
         } else {
             // SAFETY: a successful mapping at zero cannot back Rust references.
             unsafe { munmap(p, BYTES) };
@@ -58,7 +90,21 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        // SAFETY: sole owner of this live mapping. Nodes has finished using it.
+        if let Some(flag) = self.1 {
+            // SAFETY: both owners release their row accesses before swapping.
+            // The first drop leaves exactly one owner, which may reissue
+            // a reader or free both allocations. No flag access after release.
+            if unsafe { flag.as_ref() }.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            unsafe {
+                std::alloc::dealloc(
+                    flag.as_ptr().cast(),
+                    std::alloc::Layout::new::<AtomicBool>(),
+                )
+            };
+        }
+        // SAFETY: sole remaining owner of this live mapping.
         unsafe { munmap(self.0.as_ptr().cast(), BYTES) };
     }
 }
@@ -70,6 +116,9 @@ impl Nodes {
         &mut self,
         budget: &mut super::Budget,
     ) -> Result<(), super::ResourceError> {
+        if self.reader {
+            return Err(super::ResourceError::Invariant);
+        }
         let Some(region) = &self.reservation else {
             return Ok(());
         };

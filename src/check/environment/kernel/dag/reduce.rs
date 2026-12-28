@@ -125,24 +125,28 @@ impl Dag<'_, '_, '_> {
                     }
                     Node::Lam(_, s) if args.len != 0 => self.beta(s, args)?,
                     Node::Proj(sci, i, x) => {
-                        let w = self.whnf(x)?;
-                        let (ctor, fields) = self.parts(w);
-                        let Node::Const(c, _) = self.node(ctor) else {
-                            return Ok(cur);
-                        };
-                        let Some((family, _)) = self.k.const_view(c)?.ctor() else {
-                            return Ok(cur);
-                        };
-                        let ty = self.k.const_view(sci)?;
-                        if ty.canon != family {
-                            return Ok(cur);
+                        if let Some(field) = self.select_literal_field(sci, i, x)? {
+                            self.apps_from(field, args)?
+                        } else {
+                            let w = self.whnf(x)?;
+                            let (ctor, fields) = self.parts(w);
+                            let Node::Const(c, _) = self.node(ctor) else {
+                                return Ok(cur);
+                            };
+                            let Some((family, _)) = self.k.const_view(c)?.ctor() else {
+                                return Ok(cur);
+                            };
+                            let ty = self.k.const_view(sci)?;
+                            if ty.canon != family {
+                                return Ok(cur);
+                            }
+                            let Some(ind) = ty.ind() else { return no() };
+                            let field = ind.nparams.checked_add(i).ok_or(ResourceError::Counter)?;
+                            if field >= fields.len {
+                                return no();
+                            }
+                            self.apps_from(self.arg(fields, field), args)?
                         }
-                        let Some(ind) = ty.ind() else { return no() };
-                        let field = ind.nparams.checked_add(i).ok_or(ResourceError::Counter)?;
-                        if field >= fields.len {
-                            return no();
-                        }
-                        self.apps_from(self.arg(fields, field), args)?
                     }
                     Node::Const(ci, li) if args.len != 0 => {
                         let Some(x) = self.eliminate(ci, li, args)? else {
@@ -168,6 +172,96 @@ impl Dag<'_, '_, '_> {
         self.info_mut(t).reduction = result;
         Ok(result)
     }
+    // The caller supplies the typing premise. The definition's body
+    // has been checked independently. Never mark the original argument
+    // or any of its fields verified from a successful selection.
+    #[inline(never)]
+    fn select_literal_field(&mut self, family: u32, index: u32, record: Id) -> R<Option<Id>> {
+        if self.info(record).normal() != NONE {
+            return Ok(None);
+        }
+        let (head, args) = self.parts(record);
+        let Node::Const(ci, li) = self.node(head) else {
+            return Ok(None);
+        };
+        if args.len as usize > MAX_ARITY {
+            return Ok(None);
+        }
+        let def = self.k.const_view(ci)?;
+        let Some(mut body) = def.value().filter(|_| def.delta().is_some()) else {
+            return Ok(None);
+        };
+        let target = self.k.const_view(family)?;
+        let canon = target.canon;
+        let Some(ind) = target.ind() else {
+            return Ok(None);
+        };
+        if ind.nidx != 0 || !ind.permissions.has_projections() {
+            return Ok(None);
+        }
+        let [rule] = ind.ctors.rule_slice(self.k.env)? else {
+            return Ok(None);
+        };
+        let Some(count) = ind.nparams.checked_add(rule.num_fields) else {
+            return Ok(None);
+        };
+        if index >= rule.num_fields || count as usize > MAX_ARITY {
+            return Ok(None);
+        }
+        let ctor = rule.constructor;
+        let wanted = ind.nparams + index;
+        self.k
+            .steps_by(1 + u64::from(args.len) + u64::from(count))?;
+        for _ in 0..args.len {
+            let row = self.k.exprs.get(body, self.k.b)?;
+            let Some((_, inner)) = row.lambda_operands(self.k.exprs, self.k.b)? else {
+                return Ok(None);
+            };
+            body = inner;
+        }
+        let mut selected = None;
+        for position in (0..count).rev() {
+            let Some((f, x)) = self
+                .k
+                .exprs
+                .get(body, self.k.b)?
+                .application_operands(self.k.b)
+            else {
+                return Ok(None);
+            };
+            if position == wanted {
+                selected = Some(x);
+            }
+            body = f;
+        }
+        let ExprKind::Constant(name, us) =
+            self.k
+                .exprs
+                .get(body, self.k.b)?
+                .kind(self.k.exprs, self.k.levels, self.k.b)?
+        else {
+            return Ok(None);
+        };
+        let (actual, inst) = self.k.inference_instance(name, us, li, false)?;
+        if inst == NONE
+            || actual != self.k.const_info(ctor)?
+            || !matches!(self.k.const_view(actual)?.ctor(), Some((c,_)) if c==canon)
+        {
+            return Ok(None);
+        }
+        let Some(field) = selected else {
+            return Ok(None);
+        };
+        let mut env = 0;
+        for j in 0..args.len {
+            env = self.push(env, self.arg(args, j))?;
+        }
+        self.k.enter()?;
+        let value = self.eval(field, env, li);
+        self.k.leave();
+        value.map(Some)
+    }
+
     // Applied lambdas already have well-typed inputs. Evaluate the
     // substituted body once at the end of a syntactic lambda sequence.
     pub(super) fn beta(&mut self, s: Scope, args: Args) -> R<Id> {
@@ -176,6 +270,50 @@ impl Dag<'_, '_, '_> {
             self.apply_binders(s, args.len as usize, |d, i| d.arg(args, i as u32))?;
         self.apps_from(value, args.after(used as u32))
     }
+    // The result is the same flat application as four consecutive
+    // appends. No intermediate prefix is checked, reduced or returned.
+    // Copy only bounded operands before apps can grow the edge store.
+    fn assemble(
+        &mut self,
+        f: Id,
+        first: Args,
+        second: Args,
+        extra: Option<Id>,
+        last: Args,
+    ) -> R<Id> {
+        let n = u64::from(first.len)
+            + u64::from(second.len)
+            + u64::from(extra.is_some())
+            + u64::from(last.len);
+        if n <= MAX_ARITY as u64 {
+            if n == u64::from(first.len) {
+                return self.apps_from(f, first);
+            }
+            if n == u64::from(second.len) {
+                return self.apps_from(f, second);
+            }
+            if n == u64::from(last.len) {
+                return self.apps_from(f, last);
+            }
+            let mut ids = [NONE; MAX_ARITY];
+            let mut end = 0;
+            for part in [
+                self.slice(first),
+                self.slice(second),
+                extra.as_slice(),
+                self.slice(last),
+            ] {
+                ids[end..end + part.len()].copy_from_slice(part);
+                end += part.len();
+            }
+            return self.apps(f, &ids[..end]);
+        }
+        let f = self.apps_from(f, first)?;
+        let f = self.apps_from(f, second)?;
+        let f = self.apps(f, extra.as_slice())?;
+        self.apps_from(f, last)
+    }
+
     // Only validated constructor matches or the two quotient eliminators
     // may reduce here. All other cases remain stuck, including a neutral
     // major of a K-like family (which may require a separate typed proof).
@@ -255,12 +393,20 @@ impl Dag<'_, '_, '_> {
                             return no();
                         }
                         let rhs = self.eval(rule.rhs, 0, li)?;
-                        let mut out = self.apps_from(rhs, args.take(rec.common))?;
-                        if x != 0 {
-                            let pred = self.small(x - 1)?;
-                            out = self.apps(out, &[pred])?;
-                        }
-                        return self.apps_from(out, args.after(at + 1)).map(Some);
+                        let pred = if x == 0 {
+                            None
+                        } else {
+                            Some(self.small(x - 1)?)
+                        };
+                        return self
+                            .assemble(
+                                rhs,
+                                args.take(rec.common),
+                                Args::default(),
+                                pred,
+                                args.after(at + 1),
+                            )
+                            .map(Some);
                     }
                     return no();
                 }
@@ -292,20 +438,34 @@ impl Dag<'_, '_, '_> {
                             .is_none_or(|f| rec.nidx == 0 && f.get() <= rule.num_fields)
                     {
                         let minor = self.arg(args, plan.minor.get());
-                        let mut out = self.apps_from(minor, xs.after(rec.cparams))?;
-                        if let Some(field) = plan.self_field {
-                            let child = self.arg(xs.after(rec.cparams), field.get() - 1);
+                        let fields = xs.after(rec.cparams);
+                        let ih = if let Some(field) = plan.self_field {
+                            let child = self.arg(fields, field.get() - 1);
                             let head = self.mk(Node::Const(ci, li))?;
-                            let prefix = self.apps_from(head, args.take(rec.common))?;
-                            let ih = self.apps(prefix, &[child])?;
-                            out = self.apps(out, &[ih])?;
-                        }
-                        return self.apps_from(out, args.after(at + 1)).map(Some);
+                            Some(self.assemble(
+                                head,
+                                args.take(rec.common),
+                                Args::default(),
+                                Some(child),
+                                Args::default(),
+                            )?)
+                        } else {
+                            None
+                        };
+                        return self
+                            .assemble(minor, fields, Args::default(), ih, args.after(at + 1))
+                            .map(Some);
                     }
                     let rhs = self.eval(rule.rhs, 0, li)?;
-                    let minor = self.apps_from(rhs, args.take(rec.common))?;
-                    let out = self.apps_from(minor, xs.after(rec.cparams))?;
-                    return self.apps_from(out, args.after(at + 1)).map(Some);
+                    return self
+                        .assemble(
+                            rhs,
+                            args.take(rec.common),
+                            xs.after(rec.cparams),
+                            None,
+                            args.after(at + 1),
+                        )
+                        .map(Some);
                 }
                 Ok(None)
             }
@@ -326,8 +486,14 @@ impl Dag<'_, '_, '_> {
                 if xs.len != 3 || self.k.const_view(c)?.quot() != Some(QuotientRole::Constructor) {
                     return Ok(None);
                 }
-                let x = self.apps(self.arg(args, 3), &[self.arg(xs, 2)])?;
-                self.apps_from(x, args.after(at + 1)).map(Some)
+                self.assemble(
+                    self.arg(args, 3),
+                    Args::default(),
+                    Args::default(),
+                    Some(self.arg(xs, 2)),
+                    args.after(at + 1),
+                )
+                .map(Some)
             }
             _ => Ok(None),
         }

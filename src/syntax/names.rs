@@ -46,6 +46,9 @@ struct Name {
     depth_tag: u32,
     prefix: u32,
     canonical: u32,
+    // Non-root canonical parents own their first child directly. Under
+    // reverse suffix removal it outlives all its siblings.
+    first: u32,
     offset: u32,
     len: u32,
 }
@@ -58,7 +61,7 @@ impl Name {
         self.depth_tag >> 2
     }
 }
-const _: () = assert!(size_of::<Name>() == 20);
+const _: () = assert!(size_of::<Name>() == 24);
 
 #[derive(Clone, Copy, Default)]
 // The hash can be four-byte aligned. Always copy it by value, including
@@ -170,6 +173,10 @@ impl<'a> Names<'a> {
         };
         b.charge_work(bytes.len() as u64 + 1)?;
         let prefix = self.get(prefix)?.canonical;
+        let first = self.nodes[prefix as usize].first;
+        if first != 0 && self.same_child(first, tag, bytes, b)? {
+            return Ok(Some(NameId(first)));
+        }
         if self.entries.is_empty() {
             return Ok(None);
         }
@@ -210,13 +217,17 @@ impl<'a> Names<'a> {
                 // descendant of this first representative. Its prefix survives.
                 let prefix = self.get(NameId(n.prefix))?.canonical;
                 b.charge_work(n.len as u64 + 1)?;
-                let hash = Self::hash(prefix, n.tag(), self.payload(n));
-                let slot = self.position(hash, prefix, n.tag(), self.payload(n), b)?;
-                if self.entries[slot].name as usize != id || self.unique == 0 {
-                    return Err(ResourceError::Invariant);
+                if self.nodes[prefix as usize].first as usize == id {
+                    self.nodes[prefix as usize].first = 0;
+                } else {
+                    let hash = Self::hash(prefix, n.tag(), self.payload(n));
+                    let slot = self.position(hash, prefix, n.tag(), self.payload(n), b)?;
+                    if self.entries[slot].name as usize != id || self.unique == 0 {
+                        return Err(ResourceError::Invariant);
+                    }
+                    self.remove_entry(slot, b)?;
+                    self.unique -= 1;
                 }
-                self.remove_entry(slot, b)?;
-                self.unique -= 1;
             }
             self.bytes.truncate(n.offset as usize);
             self.nodes.pop();
@@ -300,6 +311,18 @@ impl<'a> Names<'a> {
             _ => return Err(ResourceError::Invariant),
         })
     }
+    pub(crate) fn copied(&self, b: &mut Budget) -> Option<Names<'static>> {
+        if self.prefix.is_some() {
+            return None;
+        }
+        Some(Names {
+            prefix: None,
+            nodes: b.copy_prefix(&self.nodes)?,
+            bytes: b.copy_prefix(&self.bytes)?,
+            entries: b.copy_prefix(&self.entries)?,
+            unique: self.unique,
+        })
+    }
     pub(crate) fn new(b: &mut Budget) -> Result<Self, ResourceError> {
         b.charge_work(1)?;
         let mut nodes = Vec::new();
@@ -350,6 +373,20 @@ impl<'a> Names<'a> {
         if hash == 0 { 1 } else { hash }
     }
 
+    fn same_child(
+        &self,
+        child: u32,
+        tag: u32,
+        bytes: &[u8],
+        b: &mut Budget,
+    ) -> Result<bool, ResourceError> {
+        let n = self.get(NameId(child))?;
+        if n.tag() != tag || n.len as usize != bytes.len() {
+            return Ok(false);
+        }
+        b.charge_work(bytes.len() as u64 + 1)?;
+        Ok(self.payload(n) == bytes)
+    }
     fn position(
         &self,
         hash: u64,
@@ -471,20 +508,27 @@ impl<'a> Names<'a> {
         let slot = crate::resource::traced!("names.slot_limit", self.nodes.len(), {
             u32::try_from(self.nodes.len()).map_err(|_| ResourceError::Storage)
         })?;
-        let hash = Self::hash(p.canonical, tag, bytes);
-        let mut position = if self.entries.is_empty() {
-            None
+        let first = self.nodes[p.canonical as usize].first;
+        let (canonical, bucket) = if p.canonical != 0 && first == 0 {
+            (slot, None)
+        } else if first != 0 && self.same_child(first, tag, bytes, b)? {
+            (first, None)
         } else {
-            Some(self.position(hash, p.canonical, tag, bytes, b)?)
+            let hash = Self::hash(p.canonical, tag, bytes);
+            if self.entries.is_empty() {
+                self.grow_index(b)?;
+            }
+            let mut index = self.position(hash, p.canonical, tag, bytes, b)?;
+            if self.entries[index].hash != 0 {
+                (self.entries[index].name, None)
+            } else {
+                if self.unique + 1 > self.entries.len() / 4 * 3 {
+                    self.grow_index(b)?;
+                    index = self.position(hash, p.canonical, tag, bytes, b)?;
+                }
+                (slot, Some((index, hash)))
+            }
         };
-        let existing = position
-            .filter(|pos| self.entries[*pos].hash != 0)
-            .map(|pos| self.entries[pos].name);
-        if existing.is_none() && self.unique + 1 > self.entries.len() / 4 * 3 {
-            self.grow_index(b)?;
-            position = Some(self.position(hash, p.canonical, tag, bytes, b)?);
-        }
-        let position = position.ok_or(ResourceError::Invariant)?;
         let required = self
             .nodes
             .len()
@@ -492,20 +536,23 @@ impl<'a> Names<'a> {
             .ok_or(ResourceError::Counter)?;
         b.grow_vec(&mut self.nodes, required)?;
         b.grow_vec(&mut self.bytes, end)?;
-        let canonical = existing.unwrap_or(slot);
+
         let offset = self.bytes.len() as u32;
         self.bytes.extend_from_slice(bytes);
         self.nodes.push(Name {
             depth_tag: (depth << 2) | tag,
             prefix: prefix.0,
             canonical,
+            first: 0,
             offset,
             len,
         });
         // All failure points precede simultaneous raw/canonical publication.
-        if existing.is_none() {
+        if let Some((position, hash)) = bucket {
             self.entries[position] = Entry { hash, name: slot };
             self.unique += 1;
+        } else if canonical == slot {
+            self.nodes[p.canonical as usize].first = slot;
         }
         Ok(NameId(slot))
     }

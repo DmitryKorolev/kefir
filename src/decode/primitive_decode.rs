@@ -206,6 +206,27 @@ fn canonical_u32(digits: &[u8]) -> Option<u32> {
 }
 
 impl Decoder {
+    // Proof-only copy. Never use this decoder to import new records.
+    pub(crate) fn proof_copy(&mut self, owner: &mut Budget) -> Option<(Self, Budget)> {
+        let (expressions, mut local) = self.expressions.copied(owner)?;
+        let b = &mut local;
+        Some((
+            Self {
+                lane: Default::default(),
+                names: self.names.copied(b)?,
+                levels: self.levels.copied(b)?,
+                expressions,
+                name_gap: self.name_gap,
+                name_ids: IdIndex::new(true),
+                level_ids: IdIndex::new(true),
+                expression_ids: IdIndex::new(false),
+                failure: None,
+                metadata_seen: false,
+                malformed_literal: false,
+            },
+            local,
+        ))
+    }
     /// Rewind the checker to an original record frontier before replaying a proof.
     pub(crate) fn restore_original_prefix(
         &mut self,
@@ -215,6 +236,7 @@ impl Decoder {
         scope: &crate::syntax::levels::OriginalUniverseScope,
         b: &mut Budget,
     ) -> Result<(), ResourceError> {
+        self.expressions.detach(b)?;
         self.expressions.discard_since(mark, b)?;
         self.levels.discard_since(levels, b)?;
         self.levels.restore_original_scope(scope);
