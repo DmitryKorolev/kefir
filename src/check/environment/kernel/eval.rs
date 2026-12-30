@@ -101,6 +101,21 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let result = self.eval_inner(e, env, li, kind);
         self.leave();
         let result = result?;
+        if env == 0
+            && li == 0
+            && !self.in_interval
+            && let Val::Const {
+                ci,
+                li: 0,
+                spine,
+                reduction: NONE,
+            } = self.vals[result as usize]
+            && self.cells.get(spine).len == 2
+            && let Some(keys) = self.env.finite.visible_320(self.before)
+            && self.const_view(ci)?.name == keys[0]
+        {
+            self.try_interval(e, result, keys)?;
+        }
         self.vals[v as usize] = Val::Ind(result);
         Ok(result)
     }

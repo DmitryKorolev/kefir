@@ -6,7 +6,7 @@ use crate::decode::primitive_decode::inductives::{
     Constructor, Inductive, Recursor, Request as Group, Span,
 };
 
-fn list<T>(values: &[T], span: Span) -> Result<&[T], ResourceError> {
+pub(super) fn list<T>(values: &[T], span: Span) -> Result<&[T], ResourceError> {
     let end = (span.start as usize)
         .checked_add(span.len as usize)
         .ok_or(ResourceError::Counter)?;
@@ -280,9 +280,14 @@ impl Environment<'_> {
         b: &mut Budget,
     ) -> Result<Certificate, ResourceError> {
         self.require_public_stage()?;
-        if previous.frontier != 0
-            || matches!(l.profile(), crate::check::rules::RuleProfile::LeanExport320)
-        {
+        if matches!(l.profile(), crate::check::rules::RuleProfile::LeanExport320) {
+            if previous.slots[4] != 0 {
+                return Ok(previous);
+            }
+            let next = rc::group(previous, request, n, l, e, b)?;
+            return rc::seal(next, self.entries.len());
+        }
+        if previous.frontier != 0 {
             return Ok(previous);
         }
         let Some(first) = request.types.first() else {

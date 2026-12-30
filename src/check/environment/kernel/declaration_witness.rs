@@ -43,6 +43,7 @@ struct Schedule {
     contextual: bool,
     projection_only: bool,
     allow_k: bool,
+    mandatory_argument: bool,
     k_indices: bool,
     renovation_concrete: bool,
     renovation_difference: bool,
@@ -205,6 +206,7 @@ impl Kernel<'_, '_> {
             contextual: false,
             projection_only: false,
             allow_k: false,
+            mandatory_argument: false,
             renovation_concrete: false,
             renovation_difference: false,
             k_indices: true,
@@ -247,8 +249,28 @@ impl Kernel<'_, '_> {
                     let family = self.const_view(ci)?.canon;
                     let (a, b) = (self.whnf(a)?, self.whnf(b)?);
                     if let Some(i) = self.contextual_constructor(a, family, ind)?
-                        && self.contextual_constructor(b, family, ind)? == Some(i)
+                        && let Some(j) = self.contextual_constructor(b, family, ind)?
                     {
+                        if i != j {
+                            // Both endpoints were checked at convertible domains
+                            // of positive sort. A bare constructor of this
+                            // monomorphic family is saturated only if fieldless.
+                            // K-major and speculative comparisons have no authority.
+                            return Ok(schedule.mandatory_argument
+                                && ind.nparams == 0
+                                && ind.nidx == 0
+                                && !ind.permissions.has_eta()
+                                && [ty, a, b].into_iter().all(|v| {
+                                    matches!(
+                                        self.vals[v as usize],
+                                        Val::Const {
+                                            li: 0,
+                                            spine: 0,
+                                            ..
+                                        }
+                                    )
+                                }));
+                        }
                         let (left, right) =
                             (self.witness_application(a)?, self.witness_application(b)?);
                         return self.witness_arguments(
@@ -494,7 +516,12 @@ impl Kernel<'_, '_> {
         )
     }
 
-    pub(super) fn distinct_k_types(&mut self, left: u32, right: u32) -> R<bool> {
+    pub(super) fn distinct_argument_types(
+        &mut self,
+        left: u32,
+        right: u32,
+        mandatory_argument: bool,
+    ) -> R<bool> {
         let (left, right) = (self.whnf(left)?, self.whnf(right)?);
         if !matches!(
             (self.vals[left as usize], self.vals[right as usize]),
@@ -524,6 +551,7 @@ impl Kernel<'_, '_> {
             contextual: true,
             projection_only: false,
             allow_k: false,
+            mandatory_argument,
             renovation_concrete: false,
             renovation_difference: false,
         };
@@ -855,6 +883,7 @@ fn attempt(
         contextual,
         projection_only,
         allow_k: contextual && !projection_only,
+        mandatory_argument: false,
         renovation_concrete: false,
         renovation_difference: false,
     };

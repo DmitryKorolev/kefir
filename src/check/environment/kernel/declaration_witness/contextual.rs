@@ -482,7 +482,11 @@ impl Kernel<'_, '_> {
             let Some(candidate) = self.k_candidate(major, rec)? else {
                 return Ok(false);
             };
-            return self.distinct_k_types(candidate.constructor_type, candidate.major_type);
+            return self.distinct_argument_types(
+                candidate.constructor_type,
+                candidate.major_type,
+                false,
+            );
         }
         Ok(self.levels.get(level, self.b)?.positive()
             == crate::syntax::levels::LevelPositive::Proven)

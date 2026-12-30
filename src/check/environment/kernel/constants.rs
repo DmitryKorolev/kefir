@@ -380,6 +380,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             epoch: self.constant_epoch,
             natop: 0,
             natpred: 0,
+            data_bound: 0,
             body: Body::Plain {
                 value: sig.value,
                 delta,

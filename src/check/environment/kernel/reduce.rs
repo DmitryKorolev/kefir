@@ -1,6 +1,7 @@
 //! Checked reductions for lets, naturals, quotients and recursors.
 
 use super::*;
+mod interval;
 mod powers;
 
 /// Probe hooks: no-ops outside introspection builds.
@@ -149,11 +150,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
     }
     // Optional-query admission, never a closedness certificate. A reached
-    // open case withholds the fold; an inspection-cap exit retains the old
-    // query under its existing budgets/errors. No value is forced here and
+    // open case withholds the fold; a visit-cap exit retains the old
+    // query on shallow descents or without active binders. No value is forced here and
     // neither Boolean result grants equality, inequality or checkedness.
     pub(super) fn admit_native_query(&mut self, root: u32) -> R<bool> {
-        // The inspection cap admits the fold, so it must reach past the type
+        // On shallow descents the inspection cap admits the fold, so it must reach past the type
         // and instance arguments of a power tower: at 128 visits a Mathlib
         // tower over an open exponent was admitted, and reducing it unfolded
         // `Nat.pow` once per unit of that exponent. Reading only the slots a
@@ -175,7 +176,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let (mut len, mut visits) = (1, 0);
         while len != 0 {
             if visits == ADMISSION_VISITS {
-                return Ok(probe_exit(true, 3));
+                return Ok(probe_exit(!self.deep_fold_context(), 3));
             }
             visits += 1;
             self.step()?;
@@ -275,6 +276,17 @@ impl<'e, 'w> Kernel<'e, 'w> {
         }
         self.nat_reduce_candidate(v, lazy, ci, spine)
     }
+    #[inline]
+    fn deep_fold_context(&self) -> bool {
+        // Scheduling only. An empty binder stack is not a closedness proof.
+        self.nat_fold_nesting >= DEEP_FOLD_INTERVAL && !self.binders.is_empty()
+    }
+    #[inline]
+    fn deep_fold_checkpoint(&self) -> bool {
+        self.deep_fold_context()
+            && !self.recovering_fold
+            && self.nat_fold_nesting.is_multiple_of(DEEP_FOLD_INTERVAL)
+    }
     #[inline(never)]
     fn nat_reduce_candidate(&mut self, v: u32, lazy: bool, ci: u32, spine: u32) -> R<Option<u32>> {
         // `Nat.succ` of a literal is the next literal (Lean's reduce_nat).
@@ -285,18 +297,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
             let Some(arg) = self.arg_item(spine) else {
                 return Ok(None);
             };
-            // Withhold the fold when a free local is reachable. Such an
-            // argument never becomes a literal, but reducing it can: `x + n`
-            // exposes `Nat.succ (x + (n - 1))`, which re-enters this rule, so
-            // an open sum with a literal near 10^19 would run one whnf per
-            // unit of `n`. Without the fold, `Nat.succ arg` is already a
-            // constructor application in whnf, so refusing it loses no
-            // equation; the admission query forces nothing. On the ordinary
-            // path the query runs once per descent, where folds first nest
-            // `NAT_FOLD_QUERY_NESTING` deep: reduction introduces no free
-            // locals, so a closed term there stays closed below it, and an
-            // open one is refused before the descent goes further.
-            if (lazy || self.nat_fold_nesting == NAT_FOLD_QUERY_NESTING)
+            // Folding x + n can expose succ (x + (n - 1)) once per
+            // unit of n. Withholding leaves a constructor in WHNF.
+            if (lazy
+                || self.nat_fold_nesting == NAT_FOLD_QUERY_NESTING
+                || self.deep_fold_checkpoint())
                 && !self.admit_native_query(v)?
             {
                 probe_fold(1);
@@ -360,10 +365,18 @@ impl<'e, 'w> Kernel<'e, 'w> {
         // `x * (n - 1) + x`, whose fold would reduce the open product again,
         // one level per unit of `n`. The unfolded application is a valid
         // result without the fold.
-        if (lazy || self.nat_fold_nesting == NAT_FOLD_QUERY_NESTING)
+        if (lazy
+            || self.nat_fold_nesting == NAT_FOLD_QUERY_NESTING
+            || (self.deep_fold_checkpoint()
+                && !(op == Some(Operation::Add)
+                    && self
+                        .arg_item(self.cells.get(spine).prev)
+                        .is_some_and(|left| visible_sum_head(&self.vals, left, ci)))))
             && !self.admit_native_query(v)?
         {
+            // Only the first checkpoint may initiate bounded recovery.
             if lazy
+                || self.nat_fold_nesting != NAT_FOLD_QUERY_NESTING
                 || self.fold_recovery_left == 0
                 || (self.testing_nonzero
                     && op == Some(Operation::Add)
@@ -1036,14 +1049,29 @@ impl<'e, 'w> Kernel<'e, 'w> {
     // ---------- inference ----------
 }
 
-/// Fold nesting at which the ordinary path asks the open-term admission query,
-/// once per descent. Shallow literal arithmetic never reaches it; the open
-/// descent nests once per unit of a literal. Deep closed chains (the Arena
-/// `*-bad` perf files) pay one query instead of one per level.
+// A repeated probe on a left-associated sum can make ordinary unfolding
+// revisit the same prefix at every step. Inspect only existing values in
+// this kernel. A delayed operand could hide a product and must keep the
+// probe. Matching the head schedules the normal fold, never certifies a
+// literal, a type or equality. In particular the fold must check both operands.
+fn visible_sum_head(vals: &Values, mut left: u32, add: u32) -> bool {
+    for _ in 0..4 {
+        match vals[left as usize] {
+            Val::Ind(next) => left = next,
+            Val::Const { ci, .. } => return ci == add,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The initial inspection can exhaust its visits before reaching a local.
+/// Recheck on deep descents outside bounded recovery.
 const NAT_FOLD_QUERY_NESTING: u32 = 16;
+const DEEP_FOLD_INTERVAL: u32 = 256;
 const RECOVERY_NESTING: u32 = 512;
 
-/// Nodes the open-term admission query inspects before it admits a fold.
+/// Maximum visits per inspection. Deep open contexts defer on this cap.
 pub(super) const ADMISSION_VISITS: usize = 4096;
 
 // A final partial charge block can cross the global cap even when a

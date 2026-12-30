@@ -238,9 +238,44 @@ impl<'a> Cursor<'a> {
     }
 }
 
+// Exact 53-byte row. A mismatch leaves the ordinary cursor at byte zero.
+#[inline(always)]
+fn wide_app(input: &[u8]) -> Option<super::DenseApp> {
+    let row = input.first_chunk::<53>()?;
+    if &row[51..] != b"}\n"
+        || &row[..14] != br#"{"app":{"arg":"#
+        || &row[22..28] != br#","fn":"#
+        || &row[36..43] != br#"},"ie":"#
+    {
+        return None;
+    }
+    let read =
+        |at: usize| u64::from_le_bytes(row[at..at + 8].try_into().unwrap()) ^ 0x3030_3030_3030_3030;
+    let (a, f, i) = (read(14), read(28), read(43));
+    // Any non-decimal lane either has a high bit set in the upper
+    // nibble or acquires one on adding six. A carry into the next
+    // byte is possible only from an already invalid lane.
+    let mark = |x: u64| x | x.wrapping_add(0x0606_0606_0606_0606);
+    if (mark(a) | mark(f) | mark(i)) & 0xf0f0_f0f0_f0f0_f0f0 != 0
+        || a as u8 == 0
+        || f as u8 == 0
+        || i as u8 == 0
+    {
+        return None;
+    }
+    Some(super::DenseApp {
+        function: reduce_digits(f) as u32,
+        argument: reduce_digits(a) as u32,
+        id: reduce_digits(i) as u32,
+    })
+}
+
 pub(in crate::decode::primitive_decode) fn app_line(
     input: &[u8],
 ) -> Option<(usize, super::DenseApp)> {
+    if let Some(row) = wide_app(input) {
+        return Some((53, row));
+    }
     let mut c = Cursor::new(input);
     let fields = c.app_tokens()?;
     c.literal(b"\n")?;

@@ -9,6 +9,8 @@ use std::cmp::Ordering;
 mod group;
 mod manifest;
 mod matching;
+mod rc;
+mod rc_rows;
 mod runtime;
 mod schema;
 pub(crate) use runtime::{Referent, Request as FiniteRequest};
@@ -67,20 +69,17 @@ impl Certificate {
         Ok(())
     }
 }
-fn bytes(start: u32, len: u32) -> Result<&'static [u8], ResourceError> {
-    let end = (start as usize)
-        .checked_add(len as usize)
-        .ok_or(ResourceError::Counter)?;
-    manifest::UTF8_BYTES
-        .get(start as usize..end)
-        .ok_or(ResourceError::Invariant)
-}
-fn last(expected: u32, actual: Component<'_>) -> Result<Ordering, ResourceError> {
-    let [_, tag, a, c] = *manifest::NAMES
+fn last<const RC: bool>(expected: u32, actual: Component<'_>) -> Result<Ordering, ResourceError> {
+    let names = if RC {
+        &rc_rows::NAMES[..]
+    } else {
+        &manifest::NAMES[..]
+    };
+    let [_, tag, a, c] = *names
         .get(expected.checked_sub(1).ok_or(ResourceError::Invariant)? as usize)
         .ok_or(ResourceError::Invariant)?;
     match (tag, actual) {
-        (0, Component::String(value)) => Ok(bytes(a, c)?.cmp(value.as_bytes())),
+        (0, Component::String(value)) => Ok(matching::bytes_in::<RC>(a, c)?.cmp(value.as_bytes())),
         (0, Component::Number(_)) => Ok(Ordering::Less),
         (1, Component::String(_)) => Ok(Ordering::Greater),
         (1, Component::Number(value)) => {
@@ -116,7 +115,7 @@ fn candidate(actual: NameId, n: &Names, b: &mut Budget) -> Result<Option<usize>,
     let (mut low, mut high) = (0, manifest::REFERENT_NAMES.len());
     while low < high {
         let middle = low + (high - low) / 2;
-        if last(manifest::REFERENT_NAMES[middle], component)? == Ordering::Less {
+        if last::<false>(manifest::REFERENT_NAMES[middle], component)? == Ordering::Less {
             low = middle + 1;
         } else {
             high = middle;
@@ -124,7 +123,7 @@ fn candidate(actual: NameId, n: &Names, b: &mut Budget) -> Result<Option<usize>,
     }
     while let Some(&expected) = manifest::REFERENT_NAMES.get(low) {
         b.charge_work(length as u64 + 1)?;
-        if last(expected, component)? != Ordering::Equal {
+        if last::<false>(expected, component)? != Ordering::Equal {
             break;
         }
         if matching::name(expected, actual, n, b)? {
@@ -169,10 +168,14 @@ impl Environment<'_> {
         if self.stage.is_some() || self.entries.len() != self.committed as usize {
             return Err(ResourceError::Invariant);
         }
-        if previous.frontier != 0
-            || request.safety != Safety::Safe
-            || matches!(l.profile(), crate::check::rules::RuleProfile::LeanExport320)
-        {
+        if matches!(l.profile(), crate::check::rules::RuleProfile::LeanExport320) {
+            if previous.slots[4] != 0 {
+                return Ok(previous);
+            }
+            let next = rc::ordinary(previous, request, n, l, e, b)?;
+            return rc::seal(next, self.entries.len() + 1);
+        }
+        if previous.frontier != 0 || request.safety != Safety::Safe {
             return Ok(previous);
         }
         let kind = match request.kind {
@@ -236,5 +239,13 @@ impl Environment<'_> {
                 .ok_or(ResourceError::Counter)?,
         )?;
         Ok(next)
+    }
+}
+
+impl Certificate {
+    pub(super) fn visible_320(&self, before: usize) -> Option<[NameId; 4]> {
+        let [a, b, c, d, frontier] = self.slots;
+        (frontier != 0 && frontier != u32::MAX && frontier as usize <= before && self.frontier == 0)
+            .then_some([NameId(a), NameId(b), NameId(c), NameId(d)])
     }
 }

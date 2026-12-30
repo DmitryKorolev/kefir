@@ -141,6 +141,7 @@ pub(super) struct Stored {
     h: heap::Heap,
     reserved: u64,
     next_local: u32,
+    edge_spare: u32,
 }
 crate::resource::charged::charged! { Stored => 400 + Stored::SPILL_HEADER }
 
@@ -291,6 +292,7 @@ struct Dag<'k, 'e, 'w> {
     h: heap::Heap,
     reserved: u64,
     next_local: u32,
+    edge_spare: u32,
     conflict_work: u64,
     display: Display,
     // An unfinished congruence can justify one more attempt at the
@@ -322,6 +324,7 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
             h: heap::Heap::default(),
             reserved: 0,
             next_local: 0,
+            edge_spare: 0,
             conflict_work: 0,
             display: Display::default(),
             uncertain: false,
@@ -343,6 +346,7 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
         self.h = state.h;
         self.reserved = state.reserved;
         self.next_local = state.next_local;
+        self.edge_spare = state.edge_spare;
         self.conflict_work = 0;
         self.display.root = 0;
         self.display.depth = 0;
@@ -359,6 +363,7 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
             h: std::mem::take(&mut self.h),
             reserved: std::mem::take(&mut self.reserved),
             next_local: std::mem::take(&mut self.next_local),
+            edge_spare: std::mem::take(&mut self.edge_spare),
         };
         // Even a stopped attempt can own completed subderivations. They
         // can be retained only after the ordinary evaluator proves the

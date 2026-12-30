@@ -95,8 +95,8 @@ impl Environment<'_> {
             if tag != 0 {
                 return Err(ResourceError::Invariant);
             }
-            let component =
-                std::str::from_utf8(bytes(a, c)?).map_err(|_| ResourceError::Invariant)?;
+            let component = std::str::from_utf8(matching::bytes_in::<false>(a, c)?)
+                .map_err(|_| ResourceError::Invariant)?;
             let Some(next) = n.find_component(name, Component::String(component), b)? else {
                 return Err(ResourceError::Invariant);
             };

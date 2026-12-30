@@ -634,27 +634,39 @@ impl Dag<'_, '_, '_> {
                 // place. Its old length is fixed in its own node.
                 let reuse = before.len != 0 && range(before).end == edges.len();
                 let extra = if reuse { len - before.len } else { len };
-                if edges.len() > (NONE - extra) as usize {
-                    return no();
+                // This is the only edge append path. Outstanding credit names
+                // physical, charged and representable slots beyond the current
+                // length. Borrowed spans above consume none of those slots.
+                if self.edge_spare < extra {
+                    if edges.len() > (NONE - extra) as usize {
+                        return no();
+                    }
+                    let end = edges.len() + extra as usize;
+                    if end > isize::MAX as usize / std::mem::size_of::<Id>() {
+                        return no();
+                    }
+                    room(self.k.b, &mut self.reserved, edges, extra as usize)?;
+                    let bound = logical(end).min(edges.capacity()).min(NONE as usize);
+                    self.edge_spare = (bound - edges.len()) as u32;
                 }
+                self.edge_spare -= extra;
                 let start = if reuse {
                     before.start
                 } else {
                     edges.len() as u32
                 };
-                let end = edges.len() + extra as usize;
-                if end > edges.capacity() || end > logical(edges.len()) {
-                    if end > isize::MAX as usize / std::mem::size_of::<Id>() {
-                        return no();
-                    }
-                    room(self.k.b, &mut self.reserved, edges, extra as usize)?;
-                }
                 if !reuse && before.len != 0 {
                     edges.extend_from_within(range(before));
                 }
                 match tail {
                     Tail::Span(a) => edges.extend_from_within(range(a)),
-                    Tail::Input(xs) => edges.extend_from_slice(xs),
+                    Tail::Input(xs) => match xs.len() {
+                        1 => edges.push(xs[0]),
+                        2 => edges.extend_from_slice(&xs[..2]),
+                        3 => edges.extend_from_slice(&xs[..3]),
+                        4 => edges.extend_from_slice(&xs[..4]),
+                        _ => edges.extend_from_slice(xs),
+                    },
                 }
                 Args { start, len }
             }

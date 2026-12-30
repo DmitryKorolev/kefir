@@ -203,10 +203,29 @@ struct Tree {
     len: u32,
 }
 
+/// A rule index fixes the definition, level instance and both recursive
+/// field positions. The guard position distinguishes two Nat arguments.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Walk {
+    rule: u32,
+    spine: u32,
+    countdown: u8,
+}
+
+#[derive(Default)]
+struct Prefix {
+    key: Option<Walk>,
+    // Keep the charged high-water length on a switch. Only the first
+    // valid entries are field IDs for this key. Never retained.
+    valid: usize,
+    tails: Vec<u32>,
+}
+
 /// Per-attempt state. Charged through the attempt's ordinary storage rules;
 /// `trees`, `list` and `rules` may move with a snapshot (`Kept`).
 #[derive(Default)]
 pub(super) struct Derived {
+    prefix: Prefix,
     heat: Map<u32, u32>,
     /// Failed derivations can depend on the remaining step allowance. They
     /// expire with the attempt even if its successful trees survive.
@@ -242,6 +261,9 @@ pub(super) struct Kept {
     titems: Vec<TItem>,
 }
 impl Derived {
+    pub(super) fn in_derivation(&self) -> bool {
+        self.deriving
+    }
     /// Move the trees out for capture, after `keep_trees`.
     pub(super) fn take_kept(&mut self) -> Kept {
         Kept {
@@ -366,6 +388,7 @@ impl Kernel<'_, '_> {
             s = c.prev;
         }
         let mut calls = 0u32;
+        let mut cursor = None;
         loop {
             self.step()?;
             let mut heads = [(u8::MAX, Head::Stuck); MAX_SPLITS];
@@ -452,6 +475,43 @@ impl Kernel<'_, '_> {
                         args[guard.arg as usize] = self.field(guard, heads[g].1, fields[g])?;
                     }
                     calls += 1;
+                    if rule.len == 2 && !self.derived.deriving {
+                        let (i, j) = if matches!(heads[0].1, Head::Nat(_)) {
+                            (0, 1)
+                        } else {
+                            (1, 0)
+                        };
+                        if let (Head::Nat(n), Head::Ctor { spine, .. }) = (heads[i].1, heads[j].1) {
+                            let a = rule.guards[i].arg as usize;
+                            let b = rule.guards[j].arg as usize;
+                            let key = Walk {
+                                rule: at,
+                                spine,
+                                countdown: i as u8,
+                            };
+                            if calls == 1 {
+                                cursor = Some(key);
+                                if let Some((steps, tail)) = self.replay_prefix(key, n)? {
+                                    args[b] = u64::from(tail);
+                                    args[a] = NAT | (n - u64::from(steps));
+                                    calls = steps;
+                                    continue;
+                                }
+                            }
+                            if let Some(first) = cursor
+                                && first.rule == at
+                                && first.countdown == key.countdown
+                            {
+                                self.extend_prefix(first, calls, args[b] as u32)?;
+                            } else {
+                                cursor = None;
+                            }
+                        } else {
+                            cursor = None;
+                        }
+                    } else {
+                        cursor = None;
+                    }
                 }
             }
         }
@@ -465,6 +525,42 @@ impl Kernel<'_, '_> {
         }
         let v = self.push(Val::constant(ci, li, s))?;
         Ok(Some(self.apply_extra(v, &extra[..ne])?))
+    }
+
+    // A successful Call consumes a successor and one recursive field.
+    // The two guards see no other arguments. Each recorded field therefore
+    // justifies one step for any still-positive countdown. The first
+    // match has already paid one step. Leave the next match to the loop.
+    fn replay_prefix(&mut self, key: Walk, n: u64) -> R<Option<(u32, u32)>> {
+        let prefix = &mut self.derived.prefix;
+        if prefix.key != Some(key) {
+            prefix.key = Some(key);
+            prefix.valid = 0;
+        }
+        let steps = n.min(prefix.valid as u64) as usize;
+        if steps == 0 {
+            return Ok(None);
+        }
+        let tail = prefix.tails[steps - 1];
+        self.precharge_congruence_spine(steps as u64 - 1)?;
+        Ok(Some((steps as u32, tail)))
+    }
+
+    fn extend_prefix(&mut self, key: Walk, depth: u32, tail: u32) -> R<()> {
+        let prefix = &mut self.derived.prefix;
+        // Nested forcing can replace the prefix. A matching key at
+        // exactly the preceding depth still denotes the same sequence.
+        if prefix.key != Some(key) || depth as usize != prefix.valid + 1 || depth > 65536 {
+            return Ok(());
+        }
+        if prefix.valid == prefix.tails.len() {
+            room(self.b, &mut self.reserved, &mut prefix.tails, 1)?;
+            prefix.tails.push(tail);
+        } else {
+            prefix.tails[prefix.valid] = tail;
+        }
+        prefix.valid += 1;
+        Ok(())
     }
 
     /// `v` applied to the arguments beyond a tree's arity.
@@ -724,6 +820,8 @@ impl Kernel<'_, '_> {
     /// Successful trees and their index already have the graph's lifetime.
     /// Only attempt-local lookup failures and heat need retirement here.
     pub(super) fn keep_trees(&mut self) -> R<()> {
+        let prefix = std::mem::take(&mut self.derived.prefix);
+        retention::drop_vec(self, prefix.tails)?;
         let heat = std::mem::take(&mut self.derived.heat);
         retention::drop_map(self, heat)?;
         let failures = std::mem::take(&mut self.derived.failures);

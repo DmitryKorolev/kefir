@@ -1180,7 +1180,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
         let t = self.infer_node(node, env, 0, true)?;
         if t == ty || self.defeq_types(t, ty)? {
             Ok(())
-        } else if self.refute_body && self.distinct_k_types(t, ty)? {
+        } else if self.refute_body && self.distinct_argument_types(t, ty, true)? {
             Err(KErr::Refuted)
         } else {
             no()

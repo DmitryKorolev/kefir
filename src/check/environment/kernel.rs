@@ -880,6 +880,7 @@ struct CInfo {
     epoch: u32,
     natop: u8,
     natpred: u8,
+    data_bound: u8,
     body: Body,
 }
 
@@ -1093,6 +1094,7 @@ pub(crate) struct Kernel<'e, 'w> {
     params: &'e [NameId],
     before: usize,
     formation: Option<Formation>,
+    in_interval: bool,
     checked_context: Option<&'w LocalContext>,
     /// Completed values of checked free locals, scoped to this immutable query/context.
     /// Never transferred between queries, contexts, formation epochs or universe scopes.
@@ -1322,6 +1324,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             params: scope.parameters,
             before: scope.before,
             formation: scope.formation,
+            in_interval: false,
             checked_context: None,
             free_values: Map::default(),
             mode: scope.mode,

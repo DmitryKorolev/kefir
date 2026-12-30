@@ -94,6 +94,106 @@ impl<'w> Dag<'_, '_, 'w> {
         result
     }
 
+    // This hint can only suppress an optional proof-irrelevance attempt.
+    // 0 = unexamined, 1 = no exclusion, 2+n = data through n arguments.
+    // It is independent of arguments and universes. CInfo travels with
+    // its committed signature and a reloaded descriptor starts cold.
+    #[inline]
+    fn data_result(&mut self, a: Id) -> R<bool> {
+        let (head, args) = self.parts(a);
+        let Node::Const(ci, _) = self.node(head) else {
+            return Ok(false);
+        };
+        let view = self.k.const_view(ci)?;
+        let mut bound = view.data_bound;
+        if bound == 0 {
+            let ty = view.ty;
+            bound = self.result_bound(ty)?;
+            self.k.const_view_mut(ci)?.data_bound = bound;
+        }
+        Ok(bound >= 2 && args.len <= u32::from(bound - 2))
+    }
+
+    #[inline(never)]
+    fn result_bound(&mut self, ty: Option<ExprId>) -> R<u8> {
+        let Some(mut id) = ty else {
+            return Ok(1);
+        };
+        // A literal telescope supplies the domains of bound families.
+        let mut domains = [id; 32];
+        let mut n = 0;
+        loop {
+            self.k.step()?;
+            let e = self.k.exprs.get(id, self.k.b)?;
+            let Some((d, body)) = e.pi_operands(self.k.exprs, self.k.b)? else {
+                break;
+            };
+            if n == domains.len() {
+                return Ok(1);
+            }
+            domains[n] = d;
+            n += 1;
+            id = body;
+        }
+        let limit = 2 + n as u8;
+        // A sort is never a proof, including Prop itself.
+        let mut arity = 0;
+        let mut family = loop {
+            self.k.step()?;
+            let row = self.k.exprs.get(id, self.k.b)?;
+            if let Some((f, _)) = row.application_operands(self.k.b) {
+                if arity == 32 {
+                    return Ok(1);
+                }
+                arity += 1;
+                id = f;
+                continue;
+            }
+            match row.kind(self.k.exprs, self.k.levels, self.k.b)? {
+                ExprKind::Sort(_) if arity == 0 => return Ok(limit),
+                ExprKind::Bound(i) if (i as usize) < n => break domains[n - 1 - i as usize],
+                ExprKind::Constant(name, _) => {
+                    let Some(sig) = self.k.env.lookup_visible(
+                        name,
+                        self.k.before,
+                        self.k.formation,
+                        self.k.names,
+                        self.k.b,
+                    )?
+                    else {
+                        return Ok(1);
+                    };
+                    let TypeSource::Original(t) = sig.ty else {
+                        return Ok(1);
+                    };
+                    if sig.safety != Safety::Safe {
+                        return Ok(1);
+                    }
+                    break t;
+                }
+                _ => return Ok(1),
+            }
+        };
+        // Require exact arity, and a sort positive under every level
+        // substitution. Partial Pi results preserve that positivity.
+        for _ in 0..arity {
+            self.k.step()?;
+            let e = self.k.exprs.get(family, self.k.b)?;
+            let Some((_, body)) = e.pi_operands(self.k.exprs, self.k.b)? else {
+                return Ok(1);
+            };
+            family = body;
+        }
+        let e = self.k.exprs.get(family, self.k.b)?;
+        if let ExprKind::Sort(u) = e.kind(self.k.exprs, self.k.levels, self.k.b)?
+            && self.k.levels.get(u, self.k.b)?.positive()
+                == crate::syntax::levels::LevelPositive::Proven
+        {
+            return Ok(limit);
+        }
+        Ok(1)
+    }
+
     fn conv_inner(&mut self, mut a: Id, mut b: Id, mode: Compared) -> R<bool> {
         let mut proofs = mode == Compared::Terms;
         loop {
@@ -142,7 +242,8 @@ impl<'w> Dag<'_, '_, 'w> {
                 if !matches!(
                     self.node(a),
                     Node::Sort(_) | Node::Lit(_) | Node::Small(..) | Node::Pi(..) | Node::Fun(..)
-                ) {
+                ) && !self.data_result(a)?
+                {
                     let ty = self.known(a)?;
                     if self.conv_prop(ty)? {
                         let other = self.known(b)?;

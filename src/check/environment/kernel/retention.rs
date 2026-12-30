@@ -271,7 +271,10 @@ fn release(k: &mut Kernel<'_, '_>, bytes: u64) -> R<()> {
     k.reserved = remaining;
     Ok(())
 }
-fn drop_vec<T: crate::resource::charged::Charged>(k: &mut Kernel<'_, '_>, values: Vec<T>) -> R<()> {
+pub(super) fn drop_vec<T: crate::resource::charged::Charged>(
+    k: &mut Kernel<'_, '_>,
+    values: Vec<T>,
+) -> R<()> {
     let bytes = if values.is_empty() {
         0
     } else {

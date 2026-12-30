@@ -251,9 +251,9 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     // result after the pending jobs succeed, or rechecks the file serially.
     let mut pending = proof_threads.map(|n| (n, super::super::frozen::Pending::default()));
     let mut early: Option<super::super::frozen::Early> = None;
-    let boundaries = [2u64 << 30, 4 << 30, 6 << 30];
-    let [mut cut, second, last] = boundaries;
-    let mut next = [second, last].into_iter();
+    let boundaries = [1u64 << 30, 2 << 30, 4 << 30, 6 << 30];
+    let [mut cut, second, third, last] = boundaries;
+    let mut next = [second, third, last].into_iter();
     let mut attempted = 0u64;
     let mut rejection = None;
     let mut kind;
