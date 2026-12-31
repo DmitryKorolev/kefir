@@ -28,6 +28,7 @@ const CONTEXTUAL_STEPS: u64 = 1 << 16;
 const CONTEXTUAL_BINDERS: usize = 12;
 
 enum AttemptMode {
+    ByteReader,
     Concrete,
     Symbolic,
     Contextual,
@@ -623,6 +624,37 @@ impl Kernel<'_, '_> {
         })
     }
 
+    // The two constants are themselves propositions. Proof irrelevance
+    // applies to their inhabitants, never to distinct family heads.
+    fn bare_proposition(&mut self, value: u32) -> R<u32> {
+        let head = self.whnf(value)?;
+        let app = self.witness_application(head)?;
+        let info = *self.const_view(app.ci)?;
+        let family = info.ind().ok_or(KErr::Unsupported)?;
+        if app.len != 0 || family.nparams != 0 || family.nidx != 0 {
+            return no();
+        }
+        let ty = self.const_type(app.ci, app.li)?;
+        let level = self.sort_of(ty)?;
+        if !self.is_zero(level)? {
+            return no();
+        }
+        Ok(info.canon)
+    }
+
+    fn byte_reader_witness(&mut self, request: &Request<'_>) -> R<bool> {
+        self.byte_negative = true;
+        self.byte_symbols()?;
+        let ty = self.infer(request.ty, 0, 0, true)?;
+        let sort = self.sort_of(ty)?;
+        if !self.is_zero(sort)? {
+            return Ok(false);
+        }
+        let actual = self.infer(request.value.ok_or(KErr::Unsupported)?, 0, 0, true)?;
+        let expected = self.eval(request.ty, 0, 0)?;
+        Ok(self.bare_proposition(actual)? != self.bare_proposition(expected)?)
+    }
+
     fn theorem_witness(&mut self, request: &Request<'_>, schedule: &mut Schedule) -> R<bool> {
         let sort = self.infer(request.ty, 0, 0, true)?;
         let level = self.sort_of(sort)?;
@@ -856,6 +888,49 @@ pub(in crate::check::environment) fn different_open(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(in crate::check::environment) fn byte_reader_difference(
+    environment: &Environment,
+    request: &Request<'_>,
+    scope: &Scope<'_>,
+    names: &Names,
+    exprs: &Expressions,
+    levels: &mut Levels,
+    budget: &mut Budget,
+    lane: &mut super::Lane,
+) -> Result<bool, super::super::normalization::HeadError> {
+    if request.kind != Kind::Theorem
+        || !request.parameters.is_empty()
+        || !eligible(request, scope)
+        || !matches!(
+            levels.profile(),
+            crate::check::rules::RuleProfile::LeanExport320
+        )
+    {
+        return Ok(false);
+    }
+    environment.check_scope(
+        scope.before,
+        scope.formation,
+        scope.expression_end,
+        scope.level_end,
+    )?;
+    let (witness, _) = attempt(
+        environment,
+        request,
+        scope,
+        names,
+        exprs,
+        levels,
+        budget,
+        false,
+        AttemptMode::ByteReader,
+        None,
+        lane,
+    )?;
+    Ok(witness == Witness::RenovationDifferent)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attempt(
     environment: &Environment,
     request: &Request<'_>,
@@ -893,6 +968,11 @@ fn attempt(
         }
         if contextual {
             k.limit_total(k.steps.saturating_add(CONTEXTUAL_STEPS));
+        }
+        if matches!(mode, AttemptMode::ByteReader) {
+            k.limit_total(k.steps.saturating_add(CONTEXTUAL_STEPS));
+            schedule.renovation_difference = k.byte_reader_witness(request)?;
+            return Ok(schedule.renovation_difference);
         }
         let binders_before = k.binders.len();
         let result = k.theorem_witness(request, &mut schedule);

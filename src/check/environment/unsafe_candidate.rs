@@ -1,10 +1,10 @@
-//! Validator-only full unsafe-definition candidate transaction.
+//! Validator-only full unsafe or partial definition candidate transaction.
 use super::*;
 
 impl<'source> Environment<'source> {
     /// Header checking and its session cleanup have succeeded in the prior
     /// environment. No other staged entry exists. The returned phase is usable
-    /// only by this candidate's unsafe body session; check_use enforces safety.
+    /// only by this candidate's private body session; check_use enforces safety.
     pub(super) fn stage_unsafe_candidate(
         &mut self,
         request: &Request<'_>,
@@ -14,7 +14,8 @@ impl<'source> Environment<'source> {
         budget: &mut Budget,
     ) -> Result<Formation, ResourceError> {
         if request.kind != Kind::Definition
-            || request.safety != Safety::Unsafe
+            || request.safety == Safety::Safe
+            || (request.safety == Safety::Partial && request.all != [request.name])
             || request.value.is_none()
             || request.ty.slot() as usize >= expression_end
             || request
@@ -33,7 +34,7 @@ impl<'source> Environment<'source> {
                 ty: TypeSource::Original(request.ty),
                 value: request.value,
                 all: request.all,
-                safety: Safety::Unsafe,
+                safety: request.safety,
                 hint: request.hint,
             },
             names,
@@ -65,7 +66,7 @@ impl<'source> Environment<'source> {
             return Err(ResourceError::Invariant);
         };
         if entry.kind != StoredKind::Ordinary(Kind::Definition)
-            || entry.safety != Safety::Unsafe
+            || entry.safety == Safety::Safe
             || entry.value.is_none()
         {
             return Err(ResourceError::Invariant);

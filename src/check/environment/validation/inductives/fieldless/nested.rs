@@ -36,29 +36,6 @@ impl State {
             {
                 return Err(unsupported());
             }
-            if let Some(flags) = request.types.first().and_then(|family| family.renovation) {
-                budget
-                    .charge_work(request.types.len() as u64)
-                    .map_err(resource)?;
-                for family in request.types {
-                    let member = family
-                        .renovation
-                        .ok_or_else(|| resource(ResourceError::Invariant))?;
-                    if member.impredicative() != flags.impredicative()
-                        || member.large() != flags.large()
-                        || member.k()
-                        || (member.eta() && !member.projections())
-                        || (member.projections() && flags.impredicative())
-                    {
-                        return Ok(Admission::RenovationMismatch);
-                    }
-                }
-                if (flags.impredicative() && flags.large())
-                    || (!flags.large() && !request.rules.is_empty())
-                {
-                    return Ok(Admission::RenovationMismatch);
-                }
-            }
             // One owner keeps generated syntax alive throughout original and
             // expanded checking. Only imported associations can cross cleanup.
             let mut duplicate = false;
@@ -209,6 +186,29 @@ impl State {
                     work.budget,
                 )?;
             }
+            // Only local members can be typed against this formation
+            // scope. A foreign constructor can refer to a later family.
+            order.build(request, work)?;
+            // Only a reconstructed group can establish joint flag contradictions.
+            if let Some(flags) = request.types.first().and_then(|family| family.renovation) {
+                work.budget.charge_work(request.types.len() as u64)?;
+                for family in request.types {
+                    let member = family.renovation.ok_or(ResourceError::Invariant)?;
+                    if member.impredicative() != flags.impredicative()
+                        || member.large() != flags.large()
+                        || member.k()
+                        || (member.eta() && !member.projections())
+                        || (member.projections() && flags.impredicative())
+                    {
+                        return Err(Stop::Judgment(Negative::RenovationInductiveMismatch));
+                    }
+                }
+                // Compare equations only after matching the derived names.
+                // Surplus records can carry another family's rules.
+                if flags.impredicative() && flags.large() {
+                    return Err(Stop::Judgment(Negative::RenovationInductiveMismatch));
+                }
+            }
             for constructor in request.constructors {
                 let parameters = list(request.names, constructor.parameters)?;
                 // Keeps unsupported parameter contexts declining here.
@@ -287,7 +287,6 @@ impl State {
             if shape != RawConstructor::Valid {
                 return Err(Stop::Judgment(Negative::TypeMismatch));
             }
-            order.build(request, work)?;
             let mut queue = queue::Queue::default();
             let expansion = queue
                 .run(

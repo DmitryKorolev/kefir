@@ -215,15 +215,12 @@ impl Environment<'_> {
         Ok(names.summary(family.name, b)?.canonical == canon)
     }
 
-    /// Only a committed complete constructor closure at this
-    /// prefix may supply these exact names. A visible reader must belong
-    /// to that same pin, including its transitive dependencies. A missing
-    /// reader is harmless because it cannot be used in this prefix.
-    pub(super) fn byte_symbols(
+    /// Constructor-only permission for isolated negative replay. Does
+    /// not authorize native readers, acceptance or later publication.
+    pub(super) fn byte_constructors(
         &self,
         before: usize,
         formation: Option<Formation>,
-        names: &Names,
         b: &mut Budget,
     ) -> Result<Option<[NameId; 7]>, ResourceError> {
         self.check_visibility(before, formation)?;
@@ -243,6 +240,24 @@ impl Environment<'_> {
                 .ok_or(ResourceError::Invariant)?
                 .name;
         }
+        Ok(Some(result))
+    }
+
+    /// Only a committed complete constructor closure at this
+    /// prefix may supply these exact names. A visible reader must belong
+    /// to that same pin, including its transitive dependencies. A missing
+    /// reader is harmless because it cannot be used in this prefix.
+    pub(super) fn byte_symbols(
+        &self,
+        before: usize,
+        formation: Option<Formation>,
+        names: &Names,
+        b: &mut Budget,
+    ) -> Result<Option<[NameId; 7]>, ResourceError> {
+        let Some(result) = self.byte_constructors(before, formation, b)? else {
+            return Ok(None);
+        };
+        let cert = &self.string;
         for (reader, &id) in ["size", "getAsNat!"]
             .into_iter()
             .zip(&manifest::BYTE_ROLES[7..])

@@ -7,6 +7,7 @@ use crate::syntax::levels::{Instance, LevelId, Levels, ScopeError};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Mode {
     Safe,
+    Partial,
     Unsafe,
 }
 /// The validator fixes these frontiers and the caller's universe scope. They
@@ -282,7 +283,11 @@ impl Environment<'_> {
         let entry = self
             .lookup_visible(use_site.name, use_site.before, use_site.formation, names, b)?
             .ok_or(UseError::Unavailable)?;
-        if use_site.mode == Mode::Safe && entry.safety != Safety::Safe {
+        if match entry.safety {
+            Safety::Safe => false,
+            Safety::Partial => use_site.mode == Mode::Safe,
+            Safety::Unsafe => use_site.mode != Mode::Unsafe,
+        } {
             return Err(UseError::UnsafeUse);
         }
         if entry.parameters.len() != use_site.arguments.len() {

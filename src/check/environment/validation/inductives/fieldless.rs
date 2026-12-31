@@ -2,7 +2,7 @@
 use super::*;
 use crate::check::environment::{
     EliminationPermissions, Environment, Formation, InductivePermissions, NullaryMetadata,
-    NullaryRule,
+    NullaryRule, StoredKind,
 };
 use crate::decode::primitive_decode::inductives::{Inductive, RenovationFlags};
 use crate::syntax::levels::{LevelPositive, LevelZero};
@@ -711,7 +711,10 @@ impl State {
         let [family] = request.types else {
             return Err(unsupported());
         };
-        if family.is_unsafe || request.constructors.iter().any(|c| c.is_unsafe) {
+        if family.is_unsafe
+            || request.constructors.iter().any(|c| c.is_unsafe)
+            || request.recursors.iter().any(|r| r.is_unsafe)
+        {
             #[cfg(feature = "introspection")]
             super::capture(
                 request,
@@ -736,25 +739,153 @@ impl State {
         let constructors = list(request.names, family.constructors).map_err(resource)?;
         let all = list(request.names, family.all).map_err(resource)?;
         let (names, _, expressions) = decoder.syntax();
-        if constructors.len() != request.constructors.len()
-            || !singleton(names, all, family.name, budget).map_err(resource)?
-        {
-            return Ok(Admission::TypeMismatch);
-        }
-        let [recursor] = request.recursors else {
-            // Legacy rejects this layout before inspecting individual recursors.
-            if family.renovation.is_none() {
+        // The local record may contain only one part of a mutual block.
+        if !singleton(names, all, family.name, budget).map_err(resource)? {
+            // Replay may ignore this member's list when another member
+            // initiates the block. Its own listed constructor must still
+            // return this family under every possible regrouping.
+            let (_, levels, _) = decoder.syntax();
+            if let [prior, own] = all
+                && let [ctor] = request.constructors
+                && singleton(names, constructors, ctor.name, budget).map_err(resource)?
+                && same(names, ctor.inductive, *own, budget).map_err(resource)?
+                && let ExprKind::Constant(result, _) = expressions
+                    .get(ctor.ty, budget)
+                    .map_err(resource)?
+                    .kind(expressions, levels, budget)
+                    .map_err(resource)?
+                && same(names, result, *prior, budget).map_err(resource)?
+                && same(names, *own, family.name, budget).map_err(resource)?
+                && !same(names, *prior, *own, budget).map_err(resource)?
+                && let Some(entry) = self
+                    .environment
+                    .lookup(*prior, self.environment.len(), names, budget)
+                    .map_err(resource)?
+                && matches!(entry.kind, StoredKind::Signature(SignatureKind::Inductive))
+            {
                 return Ok(Admission::TypeMismatch);
             }
+            return Err(unsupported());
+        }
+        // Replay resolves constructor names across blocks. The local
+        // array must be complete to install, but its size proves no error.
+        if constructors.len() != request.constructors.len() {
+            // Even across blocks, a constructor cannot return this
+            // constructorless family. Only inspect a literal result.
+            if constructors.is_empty() {
+                let (_, levels, _) = decoder.syntax();
+                for c in request.constructors {
+                    budget.charge_work(1).map_err(resource)?;
+                    if let ExprKind::Constant(target, _) = expressions
+                        .get(c.ty, budget)
+                        .map_err(resource)?
+                        .kind(expressions, levels, budget)
+                        .map_err(resource)?
+                        && same(names, target, family.name, budget).map_err(resource)?
+                    {
+                        return Ok(Admission::TypeMismatch);
+                    }
+                }
+            }
+            return Err(unsupported());
+        }
+        let [recursor] = request.recursors else {
             budget
                 .charge_work(request.recursors.len() as u64)
                 .map_err(resource)?;
-            if request.recursors.is_empty() || request.recursors.iter().any(|r| r.num_motives == 0)
-            {
-                // An inductive block exports a recursor even if its rule list is empty.
+            if request.recursors.iter().any(|r| r.num_motives == 0) {
+                // A motive is mandatory even for a foreign recursor.
                 return Ok(Admission::TypeMismatch);
             }
-            return Admission::profile_dependent_mismatch(decoder);
+            if request.recursors.is_empty() {
+                let renovation = family.renovation.is_some();
+                let mismatch = if renovation {
+                    Admission::RenovationMismatch
+                } else {
+                    Admission::TypeMismatch
+                };
+                {
+                    use crate::decode::primitive_decode::declarations::Kind;
+                    use crate::syntax::levels::ScopeError;
+                    match decoder
+                        .syntax()
+                        .1
+                        .check_scope(names, parameters, &[], budget)
+                    {
+                        Ok(()) => {}
+                        Err(ScopeError::DuplicateParameter(_)) => {
+                            return Ok(mismatch);
+                        }
+                        Err(ScopeError::Resource(e)) => return Err(resource(e)),
+                        Err(_) => return Err(unsupported()),
+                    }
+                    // A bare axiom is neutral. A definition with an
+                    // outer lambda stays a lambda at every universe.
+                    // Neither can expose a Pi or Sort without arguments.
+                    let (_, levels, _) = decoder.syntax();
+                    if let ExprKind::Constant(name, _) = expressions
+                        .get(family.ty, budget)
+                        .map_err(resource)?
+                        .kind(expressions, levels, budget)
+                        .map_err(resource)?
+                        && let Some(entry) = self
+                            .environment
+                            .lookup(name, self.environment.len(), names, budget)
+                            .map_err(resource)?
+                    {
+                        match (entry.kind, entry.value) {
+                            (StoredKind::Ordinary(Kind::Axiom), _) if !renovation => {
+                                return Ok(mismatch);
+                            }
+                            (StoredKind::Ordinary(Kind::Definition), Some(value))
+                                if matches!(
+                                    expressions
+                                        .get(value, budget)
+                                        .map_err(resource)?
+                                        .kind(expressions, levels, budget)
+                                        .map_err(resource)?,
+                                    ExprKind::Lambda(..)
+                                ) =>
+                            {
+                                return Ok(mismatch);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Each literal Pi opens a fresh local, never a let. A
+                // variable bound here cannot reduce to a Pi or Sort,
+                // even if its type is a Sort. Stop at any other head.
+                let (_, levels, expressions) = decoder.syntax();
+                let mut ty = family.ty;
+                for depth in 0..u32::MAX {
+                    if !renovation && depth == family.num_params {
+                        break;
+                    }
+                    budget.charge_work(1).map_err(resource)?;
+                    match expressions
+                        .get(ty, budget)
+                        .map_err(resource)?
+                        .kind(expressions, levels, budget)
+                        .map_err(resource)?
+                    {
+                        ExprKind::Pi(_, _, body, _) => ty = body,
+                        ExprKind::Sort(_) if depth < family.num_params => return Ok(mismatch),
+                        ExprKind::Bound(index) if renovation && index < depth => {
+                            return Ok(mismatch);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            if let [a, b] = request.recursors
+                && same(names, a.name, b.name, budget).map_err(resource)?
+            {
+                // Relocation cannot account for a duplicate canonical name.
+                return Ok(Admission::TypeMismatch);
+            }
+            // Additional records may belong to another declaration.
+            return Err(unsupported());
         };
         let rec_all = list(request.names, recursor.all).map_err(resource)?;
         let rec_parameters = list(request.names, recursor.parameters).map_err(resource)?;
@@ -765,6 +896,16 @@ impl State {
             Admission::TypeMismatch
         };
         if !suffix(names, recursor.name, family.name, "rec", budget).map_err(resource)? {
+            // A generated name for a different family can occur here
+            // when records are relocated, including nested auxiliaries.
+            if !singleton(names, rec_all, family.name, budget).map_err(resource)?
+                || matches!(
+                    names.view(recursor.name, budget).map_err(resource)?,
+                    Some((_, Component::String(s))) if s == "rec" || s.starts_with("rec_")
+                )
+            {
+                return Err(unsupported());
+            }
             return Ok(bad_name);
         }
         if !singleton(names, rec_all, family.name, budget).map_err(resource)? {
@@ -782,7 +923,7 @@ impl State {
                 }
             }
             let Some(c) = found else {
-                return Ok(Admission::TypeMismatch);
+                return Err(unsupported());
             };
             for &prior in &constructors[..index] {
                 budget.charge_work(1).map_err(resource)?;
@@ -934,7 +1075,7 @@ impl State {
         if !has_equations && (recursor.rules.len != 0 || !request.rules.is_empty()) {
             return Ok(Admission::RenovationMismatch);
         }
-        if family.num_indices != num_indices
+        if (family.renovation.is_some() && family.num_indices != num_indices)
             || recursor.num_params != family.num_params
             || recursor.num_indices != num_indices
             || recursor.num_motives != 1
@@ -942,13 +1083,20 @@ impl State {
             || recursor.rules.start != 0
             || recursor.rules.len != expected_rules
             || request.rules.len() != expected_rules as usize
-            || recursor.is_unsafe
         {
+            if family.renovation.is_some() {
+                return Ok(Admission::RenovationMismatch);
+            }
             if recursor.num_motives == 0 {
                 // Every recursor for an inductive block has a motive.
                 return Ok(Admission::TypeMismatch);
             }
             return Admission::profile_dependent_mismatch(decoder);
+        }
+        // Lean 4.36 replay tolerates a stale family count. Never install
+        // it, but keep independently contradictory recursor counts above.
+        if family.num_indices != num_indices {
+            return Err(unsupported());
         }
         let mut phase = self
             .environment
@@ -993,8 +1141,8 @@ impl State {
                         scope(Some(phase), parameters),
                         &self.environment,
                     )? {
-                        // A checked field can expose a Pi with the family itself
-                        // as domain. Only that completed negative survives wrappers.
+                        // The entire unreduced Pi domain is scanned for
+                        // any member of the expanded block, even in erased arguments.
                         renovation_mismatch = s.renovation_field_mismatch
                             || (family.renovation.is_some() && s.negative_domain);
                         #[cfg(feature = "introspection")]
@@ -1060,9 +1208,12 @@ impl State {
                             },
                         )?;
                     }
-                    if family.is_recursive != recursive
-                        || (family.renovation.is_none() && family.is_reflexive != s.reflexive)
+                    if family.renovation.is_none()
+                        && (family.is_recursive != recursive || family.is_reflexive != s.reflexive)
                     {
+                        return Err(Stop::Unsupported);
+                    }
+                    if family.is_recursive != recursive {
                         matched = false;
                         return Ok(());
                     }
@@ -1149,9 +1300,6 @@ impl State {
                     // relation above permits only a fresh elimination universe here.
                     checking_generated = true;
                     let recursor_scope = scope(Some(phase), rec_parameters);
-                    if family.renovation.is_some() {
-                        s.select_ih_domain(work, recursor.ty, recursor_scope, &self.environment)?;
-                    }
                     s.add_motives(work, universe, recursor_scope, &self.environment)?;
                     s.with_rule_domains(work, |work, domains| {
                         let generated = domains.recursor(work, family.name)?;
@@ -1170,8 +1318,17 @@ impl State {
                                 &self.environment,
                             )?;
                         }
-                        matched = scheme::matches(work, generated, recursor.ty)?;
+                        matched = if family.renovation.is_some() {
+                            crate::check::environment::validation::schema_match::recursor_signature(
+                                work,
+                                generated,
+                                recursor.ty,
+                            )?
+                        } else {
+                            scheme::matches(work, generated, recursor.ty)?
+                        };
                         if !matched {
+                            renovation_mismatch = family.renovation.is_some();
                             #[cfg(feature = "introspection")]
                             capture_work(
                                 work,

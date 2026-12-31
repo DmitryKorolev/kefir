@@ -39,7 +39,7 @@ fn capture_result(
             Rule::DeclarationPolicy
         }
         Err(_) => Rule::QuotientValidation,
-        Ok(Admission::Installed) => unreachable!(),
+        Ok(Admission::Installed | Admission::MissingConstant) => unreachable!(),
     };
     let values = [
         Value {

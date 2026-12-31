@@ -521,15 +521,23 @@ impl<'k, 'e, 'w> Dag<'k, 'e, 'w> {
 
     // The caller charges the entire skipped distance, including any
     // pending slot. Keep the same short walk for both mask encodings.
-    #[inline]
+    #[inline(always)]
     fn ancestor(&mut self, mut env: u32, skip: u32) -> R<u32> {
-        if env != 0 && self.display.root == env && skip as usize <= self.display.depth {
+        // Neither the current row nor its immediate parent needs a
+        // display lookup. Skipping the entire prefix may yield zero.
+        if skip == 0 {
+            return Ok(env);
+        }
+        if env == 0 {
+            return no();
+        }
+        if skip == 1 {
+            return Ok(self.outer(env));
+        }
+        if self.display.root == env && skip as usize <= self.display.depth {
             return Ok(self.display.rows[(self.display.start + skip as usize) & (WINDOW - 1)]);
         }
         if skip >= 8 {
-            if env == 0 {
-                return no();
-            }
             return self.displayed(env, skip);
         }
         for _ in 0..skip {

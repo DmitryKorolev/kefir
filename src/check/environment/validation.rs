@@ -201,6 +201,8 @@ fn capture_ordinary_result(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Admission {
     Installed,
+    /// Prefix evidence only. The stream owns the terminality check.
+    MissingConstant,
     Duplicate,
     TypeMismatch,
     /// A completed format-3.2.0 permission or exact export check failed.
@@ -688,11 +690,31 @@ impl Ordinary<'_> {
                 | Negative::RenovationProjectionField
                 | Negative::RenovationLiteralCarrier
                 | Negative::RenovationRigidNonSort => Ok(Some(Admission::RenovationMismatch)),
+                Negative::MissingConstant => {
+                    // Checks this singleton body without its own fresh
+                    // name. No later distinct declaration can supply that name.
+                    // Inspect only the original root, after successful cleanup.
+                    if request.kind == Kind::Definition
+                        && request.safety == Safety::Safe
+                        && request.all == [request.name]
+                        && let Some(body) = request.value
+                    {
+                        let (_, levels, expressions) = decoder.syntax();
+                        let root = expressions
+                            .get(body, budget)
+                            .and_then(|e| e.kind(expressions, levels, budget))
+                            .map_err(ResourceError::failure_report)?;
+                        if matches!(root, crate::syntax::expressions::ExprKind::Constant(name, _) if name == request.name)
+                        {
+                            return Ok(Some(Admission::TypeMismatch));
+                        }
+                    }
+                    Ok(Some(Admission::MissingConstant))
+                }
                 Negative::ExpectedProposition
                 | Negative::DuplicateUniverseParameter
                 | Negative::UnknownUniverseParameter
                 | Negative::OpenDeclaration
-                | Negative::MissingConstant
                 | Negative::UnsafeReference
                 | Negative::UniverseArity => Ok(Some(Admission::TypeMismatch)),
                 Negative::ExpectedSort
@@ -789,6 +811,18 @@ impl State {
         #[cfg(feature = "introspection")]
         let expected_ordinal = self.checked.checked_add(1);
         let mut result = self.check_inner(request, ordinal, decoder, budget, axiom_policy, pending);
+        // The prior-only route cannot determine whether replay would
+        // accept a partial body with private recursive visibility.
+        if request.safety == Safety::Partial
+            && matches!(
+                result,
+                Ok(Admission::MissingConstant
+                    | Admission::TypeMismatch
+                    | Admission::RenovationMismatch)
+            )
+        {
+            result = Err(unsupported());
+        }
         if matches!(result, Ok(Admission::Installed)) {
             // All fallible checks, session rollback, publication and checked-count
             // updates completed. This phase flip cannot allocate or fail.
@@ -823,9 +857,12 @@ impl State {
         capture_ordinary_result(&result, request, ordinal, expected_ordinal, decoder, budget);
         budget.switch_bucket(crate::resource::Bucket::Input);
         self.failure = match result {
-            Ok(Admission::Duplicate | Admission::TypeMismatch | Admission::RenovationMismatch) => {
-                Some(ResourceError::Invariant.failure_report())
-            }
+            Ok(
+                Admission::MissingConstant
+                | Admission::Duplicate
+                | Admission::TypeMismatch
+                | Admission::RenovationMismatch,
+            ) => Some(ResourceError::Invariant.failure_report()),
             _ => result.as_ref().err().copied(),
         };
         result
@@ -850,6 +887,77 @@ impl State {
         Ok(())
     }
 
+    // No publication, queued jobs or positive replay after a failed
+    // reader guard. The fresh lane can supply a single negative only.
+    fn check_byte_reader_conflict(
+        &mut self,
+        request: &Request<'_>,
+        decoder: &mut Decoder,
+        budget: &mut Budget,
+    ) -> Result<Admission, FailureReport> {
+        let (names, levels, expressions) = decoder.syntax();
+        let value = request.value.ok_or_else(unsupported)?;
+        if request.kind != Kind::Theorem
+            || request.safety != Safety::Safe
+            || !request.parameters.is_empty()
+            || self
+                .environment
+                .lookup(request.name, self.environment.len(), names, budget)
+                .map_err(ResourceError::failure_report)?
+                .is_some()
+            || self
+                .universe
+                .scan(
+                    &self.environment,
+                    &[request.ty, value],
+                    names,
+                    expressions,
+                    levels,
+                    budget,
+                )
+                .map_err(ResourceError::failure_report)?
+        {
+            return Err(unsupported());
+        }
+        let scope = Scope {
+            formation: None,
+            parameters: request.parameters,
+            before: self.environment.len(),
+            mode: Mode::Safe,
+            expression_end: expressions.len(),
+            level_end: levels.len(),
+        };
+        let result = decoder
+            .declaration_session(budget, |work| {
+                work.check_input_scope_with_summary(
+                    request.parameters,
+                    &[request.ty, value],
+                    None,
+                )?;
+                if super::kernel::byte_reader_difference(
+                    &self.environment,
+                    request,
+                    &scope,
+                    work.names,
+                    work.expressions,
+                    work.levels,
+                    work.budget,
+                    work.session.lane,
+                )
+                .map_err(Stop::Normalization)?
+                {
+                    return Err(Stop::Judgment(Negative::RenovationConcreteMismatch));
+                }
+                Ok(())
+            })
+            .map_err(|error| error.failure_report())?;
+        if result == Some(Negative::RenovationConcreteMismatch) {
+            Ok(Admission::RenovationMismatch)
+        } else {
+            Err(unsupported())
+        }
+    }
+
     fn check_inner(
         &mut self,
         request: &Request<'_>,
@@ -859,7 +967,12 @@ impl State {
         axiom_policy: crate::AxiomPolicy,
         pending: Option<&mut super::frozen::Pending>,
     ) -> Result<Admission, FailureReport> {
-        self.guard_byte_readers(decoder, budget)?;
+        if let Err(failure) = self.guard_byte_readers(decoder, budget) {
+            if failure == unsupported() && self.checked.checked_add(1) == Some(ordinal) {
+                return self.check_byte_reader_conflict(request, decoder, budget);
+            }
+            return Err(failure);
+        }
         budget
             .charge_work(1)
             .map_err(ResourceError::failure_report)?;
@@ -898,8 +1011,16 @@ impl State {
             // The owner remains poisoned; only retirement and reporting may follow.
             return Ok(Admission::Duplicate);
         }
-        if request.kind == Kind::Definition && request.safety == Safety::Unsafe {
-            return self.check_unsafe_candidate(request, next, decoder, budget);
+        if request.kind == Kind::Definition {
+            match request.safety {
+                Safety::Safe => {}
+                // With no group information keep the prior-only judgment.
+                Safety::Partial if request.all.is_empty() => {}
+                Safety::Partial if request.all != [request.name] => return Err(unsupported()),
+                Safety::Unsafe | Safety::Partial => {
+                    return self.check_unsafe_candidate(request, next, decoder, budget);
+                }
+            }
         }
         // The original roots and committed prefix stay fixed until publication.
         // Preparation may create temporary syntax, never change these roots.

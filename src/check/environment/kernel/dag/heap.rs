@@ -720,37 +720,18 @@ impl Dag<'_, '_, '_> {
         self.h.envs[(env - 1) as usize].0
     }
     #[inline(always)]
-    pub(super) fn slot(&mut self, mut env: u32, i: u32) -> R<Id> {
+    pub(super) fn slot(&mut self, env: u32, i: u32) -> R<Id> {
         if i >= env {
             return no();
         }
         self.k.steps_by(u64::from(i) + 1)?;
-        // Same immutable environment and an already materialized
-        // prefix. The final row may denote the empty parent.
-        if self.display.root == env && (i as usize) <= self.display.depth {
-            let at = self.display.start.wrapping_add(i as usize) & (WINDOW - 1);
-            let row = self.display.rows[at];
-            if row == 0 {
-                return no();
-            }
-            return Ok(self.h.envs[(row - 1) as usize].1);
+        // A variable needs the value at this position. Unlike a
+        // prefix key, it cannot denote the empty environment.
+        let row = self.ancestor(env, i)?;
+        if row == 0 {
+            return no();
         }
-        // Keep the short walk inline. Longer walks span at least a
-        // cache line's worth of binding records, even when adjacent.
-        if i >= 8 {
-            env = self.displayed(env, i)?;
-            if env == 0 {
-                return no();
-            }
-            return Ok(self.h.envs[(env - 1) as usize].1);
-        }
-        for _ in 0..i {
-            env = self.h.envs[(env - 1) as usize].0;
-            if env == 0 {
-                return no();
-            }
-        }
-        Ok(self.h.envs[(env - 1) as usize].1)
+        Ok(self.h.envs[(row - 1) as usize].1)
     }
 
     // Caller charges the full logical distance. The last parent may

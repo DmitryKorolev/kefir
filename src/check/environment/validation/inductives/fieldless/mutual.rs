@@ -17,6 +17,58 @@ struct Plan {
     recursors: Vec<u32>,
     indices: Vec<u32>,
 }
+// With separate singleton specifications there must be a first family
+// whose constructors type-check before the second name exists. Only
+// literal references in both directions disprove every ordering.
+// Replay compares each supplied safe recursor against the generated
+// recursor, including its family list. Thus a third initiator cannot
+// regroup these singletons to remove the cycle. The constructor types
+// alone supply the edges.
+fn separate_cycle(
+    request: &Request<'_>,
+    decoder: &Decoder,
+    budget: &mut Budget,
+) -> Result<bool, ResourceError> {
+    let ([a, b], [ca, cb], [ra, rb]) = (request.types, request.constructors, request.recursors)
+    else {
+        return Ok(false);
+    };
+    let (names, levels, expressions) = decoder.syntax();
+    if same(names, a.name, b.name, budget)? || same(names, ca.name, cb.name, budget)? {
+        return Ok(false);
+    }
+    for (family, ctor, rec, other) in [(a, ca, ra, b), (b, cb, rb, a)] {
+        if !singleton(names, list(request.names, family.all)?, family.name, budget)?
+            || !singleton(names, list(request.names, rec.all)?, family.name, budget)?
+            || !suffix(names, rec.name, family.name, "rec", budget)?
+            || !same(names, ctor.inductive, family.name, budget)?
+            || !singleton(
+                names,
+                list(request.names, family.constructors)?,
+                ctor.name,
+                budget,
+            )?
+        {
+            return Ok(false);
+        }
+        // Every Pi domain is checked even when its binder is unused.
+        // The decoder guarantees strictly earlier subexpressions.
+        let mut ty = ctor.ty;
+        loop {
+            budget.charge_work(1)?;
+            match expressions
+                .get(ty, budget)?
+                .kind(expressions, levels, budget)?
+            {
+                ExprKind::Pi(_, domain, _, _) => ty = domain,
+                ExprKind::Constant(name, _) if same(names, name, other.name, budget)? => break,
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn mismatch() -> Stop {
     Stop::Judgment(Negative::TypeMismatch)
 }
@@ -37,25 +89,21 @@ impl Plan {
     }
     fn fill(&mut self, work: &mut Working<'_>, request: &Request<'_>) -> Result<(), Stop> {
         let first = request.types.first().ok_or(Stop::Unsupported)?;
-        // Unsafe and nested groups remain outside this admission slice, including
-        // malformed metadata on such groups. Neither is a negative rule.
-        if request
-            .types
-            .iter()
-            .any(|f| f.is_unsafe || f.num_nested != 0)
-            || request.constructors.iter().any(|c| c.is_unsafe)
-            || request.recursors.iter().any(|r| r.is_unsafe)
-        {
-            return Err(Stop::Unsupported);
-        }
-        let has_equations = first.renovation.is_none_or(RenovationFlags::large);
-        let rule_count = if has_equations {
-            request.constructors.len()
-        } else {
-            0
+        // Only direct schema contradictions in the non-nested plan have
+        // this authority. Other plan failures keep their original classification.
+        let layout_mismatch = || {
+            if first.renovation.is_some() {
+                Stop::Judgment(Negative::RenovationInductiveMismatch)
+            } else {
+                mismatch()
+            }
         };
-        if request.recursors.len() != request.types.len() || request.rules.len() != rule_count {
-            return Err(mismatch());
+        let has_equations = first.renovation.is_none_or(RenovationFlags::large);
+        // Missing and surplus records are indistinguishable from
+        // relocation until global name resolution. Never install a
+        // partial plan or use foreign equation counts as evidence.
+        if request.recursors.len() != request.types.len() {
+            return Err(Stop::Unsupported);
         }
         let total = request
             .types
@@ -96,11 +144,18 @@ impl Plan {
                 .ok_or(ResourceError::Counter)?,
         )?;
         self.entries.sort_unstable_by_key(|e| e.canonical);
-        if self
-            .entries
-            .windows(2)
-            .any(|e| e[0].canonical == e[1].canonical)
-        {
+        // Equal keys are adjacent, but their order is unspecified. An
+        // unrelated duplicate must not hide a recursor collision.
+        let mut duplicate = false;
+        for pair in self.entries.windows(2) {
+            if pair[0].canonical == pair[1].canonical {
+                if pair[0].kind == 2 || pair[1].kind == 2 {
+                    return Err(layout_mismatch());
+                }
+                duplicate = true;
+            }
+        }
+        if duplicate {
             return Err(mismatch());
         }
         work.budget
@@ -112,16 +167,24 @@ impl Plan {
         let parameters = list(request.names, first.parameters)?;
         let mut rule_end = 0usize;
         for (position, recursor) in request.recursors.iter().enumerate() {
-            let Some((owner, Component::String("rec"))) =
-                work.names.view(recursor.name, work.budget)?
-            else {
-                return Err(mismatch());
+            let Some((owner, component)) = work.names.view(recursor.name, work.budget)? else {
+                return Err(layout_mismatch());
             };
+            // Generated recursors end in rec or rec_N, regardless
+            // of the block in which they are serialized.
+            if !matches!(component, Component::String(s) if s == "rec" || s.starts_with("rec_")) {
+                return Err(layout_mismatch());
+            }
             let Some(entry) = self.find(owner, work.names, work.budget)? else {
-                return Err(mismatch());
+                return Err(Stop::Unsupported);
             };
+            // Even a local prefix can name a displaced nested recursor
+            // when the exported nesting count is stale.
+            if !matches!(component, Component::String("rec")) {
+                return Err(Stop::Unsupported);
+            }
             if entry.kind != 0 || self.recursors[entry.position as usize] != u32::MAX {
-                return Err(mismatch());
+                return Err(layout_mismatch());
             }
             self.recursors[entry.position as usize] =
                 u32::try_from(position).map_err(|_| ResourceError::Counter)?;
@@ -141,7 +204,7 @@ impl Plan {
         let result = (|| {
             work.budget
                 .grow_vec(&mut used, request.constructors.len())?;
-            for (member, family) in request.types.iter().enumerate() {
+            for family in request.types {
                 if family.num_params != first.num_params
                     || !parameters_equal(
                         work.names,
@@ -152,39 +215,11 @@ impl Plan {
                 {
                     return Err(mismatch());
                 }
-                let all = list(request.names, family.all)?;
-                if all.len() != request.types.len() {
-                    if family.renovation.is_some() {
-                        return Err(Stop::Judgment(Negative::RenovationInductiveMismatch));
-                    }
-                    return Err(mismatch());
-                }
-                for (&name, expected) in all.iter().zip(request.types) {
-                    if !same(work.names, name, expected.name, work.budget)? {
-                        return Err(mismatch());
-                    }
-                }
-                let recursor = &request.recursors[self.recursors[member] as usize];
-                if !parameters_equal(
-                    work.names,
-                    all,
-                    list(request.names, recursor.all)?,
-                    work.budget,
-                )? || recursor.num_params != first.num_params
-                    || recursor.num_motives as usize != request.types.len()
-                    || recursor.num_minors as usize != request.constructors.len()
-                    || recursor.k
-                {
-                    return Err(mismatch());
-                }
                 let constructors = list(request.names, family.constructors)?;
-                let expected = if has_equations { constructors.len() } else { 0 };
-                if recursor.rules.len as usize != expected {
-                    return Err(mismatch());
-                }
                 for (position, &name) in constructors.iter().enumerate() {
                     let Some(entry) = self.find(name, work.names, work.budget)? else {
-                        return Err(mismatch());
+                        // The specification names a constructor that is absent.
+                        return Err(Stop::Unsupported);
                     };
                     if entry.kind != 1 {
                         return Err(mismatch());
@@ -206,21 +241,41 @@ impl Plan {
                     scheme::push(work, &mut used, entry.position)?;
                 }
             }
-            if used.len() != request.constructors.len() {
-                return Err(mismatch());
-            }
             work.budget.charge_work(
                 (used.len() as u64)
                     .checked_mul(u64::from(used.len().checked_ilog2().unwrap_or(0)) + 2)
                     .ok_or(ResourceError::Counter)?,
             )?;
             used.sort_unstable();
-            if used
-                .iter()
-                .enumerate()
-                .any(|(i, &actual)| i != actual as usize)
-            {
+            if used.windows(2).any(|pair| pair[0] == pair[1]) {
                 return Err(mismatch());
+            }
+            // Only now is the partition injective. Any remaining
+            // serialized constructor has no owner in the specification.
+            if used.len() != request.constructors.len() {
+                return Err(Stop::Unsupported);
+            }
+            for (member, family) in request.types.iter().enumerate() {
+                let all = list(request.names, family.all)?;
+                let recursor = &request.recursors[self.recursors[member] as usize];
+                if !parameters_equal(
+                    work.names,
+                    all,
+                    list(request.names, recursor.all)?,
+                    work.budget,
+                )? || recursor.num_params != first.num_params
+                    // Small elimination drops equations, never minor premises.
+                    || recursor.num_motives as usize != request.types.len()
+                    || recursor.num_minors as usize != used.len()
+                    || recursor.k
+                {
+                    return Err(layout_mismatch());
+                }
+                let constructors = list(request.names, family.constructors)?;
+                let expected = if has_equations { constructors.len() } else { 0 };
+                if recursor.rules.len as usize != expected {
+                    return Err(layout_mismatch());
+                }
             }
             Ok(())
         })();
@@ -275,6 +330,34 @@ impl State {
             return Err(resource(ResourceError::Invariant));
         }
         let first = request.types.first().ok_or_else(unsupported)?;
+        // Unsafe and nested groups remain outside this admission slice, including
+        // malformed metadata on such groups. Neither is a negative rule.
+        if request
+            .types
+            .iter()
+            .any(|f| f.is_unsafe || f.num_nested != 0)
+            || request.constructors.iter().any(|c| c.is_unsafe)
+            || request.recursors.iter().any(|r| r.is_unsafe)
+        {
+            return Err(unsupported());
+        }
+        // A split, merged or permuted block may be reconstructible by
+        // name. Establish the local grouping before comparing joint flags.
+        let names = decoder.syntax().0;
+        for family in request.types {
+            let all = list(request.names, family.all).map_err(resource)?;
+            if all.len() != request.types.len() {
+                if separate_cycle(request, decoder, budget).map_err(resource)? {
+                    return Ok(Admission::TypeMismatch);
+                }
+                return Err(unsupported());
+            }
+            for (&name, expected) in all.iter().zip(request.types) {
+                if !same(names, name, expected.name, budget).map_err(resource)? {
+                    return Err(unsupported());
+                }
+            }
+        }
         let flags = first.renovation;
         let has_equations = flags.is_none_or(RenovationFlags::large);
         if let Some(flags) = flags {
@@ -294,9 +377,7 @@ impl State {
                     return Ok(Admission::RenovationMismatch);
                 }
             }
-            if (flags.impredicative() && flags.large())
-                || (!has_equations && !request.rules.is_empty())
-            {
+            if flags.impredicative() && flags.large() {
                 return Ok(Admission::RenovationMismatch);
             }
         }
@@ -343,6 +424,7 @@ impl State {
             level_end,
             formation,
         };
+        let mut legacy_index_gap = false;
         let mut valid = true;
         let mut elimination = EliminationPermissions::default();
         let mut data_major = false;
@@ -419,10 +501,14 @@ impl State {
                     for (member, family) in request.types.iter().enumerate() {
                         let count = s.family_indices(member)?;
                         plan.indices[member] = count;
-                        if family.num_indices != count
+                        // Complete every recursor comparison before declining
+                        // an isolated legacy family count mismatch.
+                        legacy_index_gap |= flags.is_none() && family.num_indices != count;
+                        if (flags.is_some() && family.num_indices != count)
                             || request.recursors[plan.recursors[member] as usize].num_indices
                                 != count
                         {
+                            renovation_mismatch = flags.is_some();
                             valid = false;
                         }
                     }
@@ -439,6 +525,9 @@ impl State {
         }
         if negative.is_some() || !valid {
             return Admission::profile_dependent_mismatch(decoder);
+        }
+        if legacy_index_gap {
+            return Err(unsupported());
         }
         // Multi-member groups never gain singleton elimination or K authority.
         // Direction of use: Proven selects the recursor
@@ -503,7 +592,8 @@ impl State {
                     s.family(work, request, scope, &self.environment)?;
                     s.explicit_impredicativity = flags.map(RenovationFlags::impredicative);
                     if !s.constructors(work, request, scope, &self.environment)? {
-                        renovation_mismatch = s.renovation_field_mismatch;
+                        renovation_mismatch =
+                            s.renovation_field_mismatch || (flags.is_some() && s.negative_domain);
                         valid = false;
                         return Ok(());
                     }
@@ -512,6 +602,9 @@ impl State {
                         f.is_recursive != s.recursive
                             || (f.renovation.is_none() && f.is_reflexive != s.reflexive)
                     }) {
+                        if flags.is_none() {
+                            return Err(Stop::Unsupported);
+                        }
                         valid = false;
                         return Ok(());
                     }
@@ -616,11 +709,16 @@ impl State {
                             scope,
                             &self.environment,
                         )?;
-                        if !scheme::matches(
-                            work,
-                            generated,
-                            request.recursors[plan.recursors[member] as usize].ty,
-                        )? {
+                        let supplied = request.recursors[plan.recursors[member] as usize].ty;
+                        let matched = if flags.is_some() {
+                            crate::check::environment::validation::schema_match::recursor_signature(
+                                work, generated, supplied,
+                            )?
+                        } else {
+                            scheme::matches(work, generated, supplied)?
+                        };
+                        if !matched {
+                            renovation_mismatch = flags.is_some();
                             valid = false;
                             break;
                         }
@@ -631,6 +729,9 @@ impl State {
             .map_err(|e| e.failure_report())?;
         if negative.is_some() {
             return Err(resource(ResourceError::Invariant));
+        }
+        if renovation_mismatch {
+            return Ok(Admission::RenovationMismatch);
         }
         if !valid {
             return Admission::profile_dependent_mismatch(decoder);

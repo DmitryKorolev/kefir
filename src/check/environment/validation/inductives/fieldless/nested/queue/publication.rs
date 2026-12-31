@@ -1,5 +1,6 @@
 //! Move only exactly matched imported associations beyond generated cleanup.
 use super::*;
+use crate::decode::primitive_decode::ordinary_session::Negative;
 impl Queue {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_publication(
@@ -54,6 +55,12 @@ impl Queue {
                     let prior = environment
                         .inductive(helper.prior, environment.len(), work.names, work.budget)?
                         .ok_or(ResourceError::Invariant)?;
+                    // The expanded block has an original family and at least
+                    // this helper. In 3.2 the helper inherits its source's K
+                    // flag, but no member of a mutual block may carry K.
+                    if renovation && prior.permissions.k() {
+                        return Err(Stop::Judgment(Negative::RenovationInductiveMismatch));
+                    }
                     let permissions = renovation.then(|| {
                         InductivePermissions::renovation(
                             derived.elimination,
@@ -69,9 +76,7 @@ impl Queue {
             if let Some(permissions) = permissions
                 && request.recursors[derived.exported[index] as usize].k != permissions.k()
             {
-                return Err(Stop::Judgment(
-                    crate::decode::primitive_decode::ordinary_session::Negative::TypeMismatch,
-                ));
+                return Err(Stop::Judgment(Negative::TypeMismatch));
             }
             push(
                 &mut output.recursors,

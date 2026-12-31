@@ -256,6 +256,8 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     let mut next = [second, third, last].into_iter();
     let mut attempted = 0u64;
     let mut rejection = None;
+    let mut missing = false;
+    let mut unclaimed = None;
     let mut kind;
     budget.switch_bucket(crate::resource::Bucket::Input);
     let result = loop {
@@ -279,6 +281,22 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
                     .ok_or_else(|| ResourceError::Counter.failure_report())?;
                 kind = Some(declaration_kind);
                 let admission = match item {
+                    Item::Declaration(request) if unclaimed.is_some() => {
+                        let name = unclaimed.take().ok_or_else(super::unsupported)?;
+                        if !super::inductives::missing_proof(
+                            name,
+                            &request,
+                            state.proof_environment(),
+                            decoder,
+                            budget,
+                        )
+                        .map_err(ResourceError::failure_report)?
+                        {
+                            return Err(super::unsupported());
+                        }
+                        Admission::MissingConstant
+                    }
+                    _ if unclaimed.is_some() => return Err(super::unsupported()),
                     Item::Declaration(request) => state.ordinary(
                         &request,
                         attempted,
@@ -287,8 +305,26 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
                         axiom_policy,
                         pending.as_mut().map(|(_, jobs)| jobs),
                     )?,
-                    Item::Inductive(request) => {
-                        state.inductive(&request, attempted, decoder, budget)?
+                    Item::Inductive(mut request) => {
+                        unclaimed = super::inductives::extra_constructor(
+                            &request,
+                            state.proof_environment(),
+                            decoder,
+                            budget,
+                        )
+                        .map_err(ResourceError::failure_report)?;
+                        if unclaimed.is_some() {
+                            // Only the complete owner-listed block is staged.
+                            request.constructors = request
+                                .constructors
+                                .get(..1)
+                                .ok_or_else(super::unsupported)?;
+                        }
+                        let result = state.inductive(&request, attempted, decoder, budget)?;
+                        if unclaimed.is_some() && result != Admission::Installed {
+                            return Err(super::unsupported());
+                        }
+                        result
                     }
                     Item::Quotient(request) => {
                         state.quotient(&request, attempted, decoder, budget)?
@@ -323,6 +359,7 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
                     }
                 }
                 if admission != Admission::Installed {
+                    missing = admission == Admission::MissingConstant;
                     rejection = Some(Rejection {
                         record: std::num::NonZeroU64::new(budget.progress().records)
                             .ok_or_else(|| ResourceError::Invariant.failure_report())?,
@@ -335,15 +372,56 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
             Ok(())
         });
         match next {
+            Ok(Next::End) if unclaimed.is_some() => {
+                break Err(Mapped::Consumer(super::unsupported()));
+            }
             Ok(Next::End) => break Ok(()),
-            Ok(Next::Item(())) if rejection.is_some() => break Ok(()),
+            Ok(Next::Item(())) if rejection.is_some() => {
+                if !missing {
+                    break Ok(());
+                }
+                // Ordinary failure poisons state. A surplus-name witness
+                // bypasses ordinary checking. In both cases decode only,
+                // without re-entering it. A later declaration could supply the
+                // missing constant. Only clean EOF discharges this obligation.
+                break loop {
+                    match stream.next_ignoring_syntax(budget, |item, _, _| match item {
+                        Item::Syntax(_) => Ok(()),
+                        _ => Err(super::unsupported()),
+                    }) {
+                        Ok(Next::End) => break Ok(()),
+                        Ok(Next::Header | Next::Item(())) => (),
+                        Err(error) => {
+                            if !matches!(error, Failure::Consumer(_)) {
+                                // The suffix failed to decode. Its record owns
+                                // the diagnostic, without the pending ordinal.
+                                kind = None;
+                                #[cfg(feature = "introspection")]
+                                budget.replace_failure(
+                                    crate::report::failure_snapshot::Snapshot::rule_invariant(
+                                        crate::report::failure_snapshot::Rule::Decode,
+                                        None,
+                                    ),
+                                );
+                            }
+                            break Err(map_stream_failure(&stream, budget, error));
+                        }
+                    }
+                };
+            }
             Ok(Next::Header | Next::Item(())) => (),
             Err(error) => break Err(map_stream_failure(&stream, budget, error)),
         }
     };
     let records = stream.decoded_records();
     let input_bytes = stream.admitted_bytes();
-    let record = stream.failure_record();
+    let record = if missing && matches!(result, Err(Mapped::Consumer(_))) {
+        // The later declaration only invalidated terminality. Attribute
+        // the decline to the unresolved lookup in the earlier declaration.
+        rejection.as_ref().map(|r| r.record)
+    } else {
+        stream.failure_record()
+    };
     // Retire on every terminal path, including an early justified negative.
     // Evaluate both cleanups before choosing their error; neither can be skipped.
     let retained_cleanup = state.retire_retention(budget);

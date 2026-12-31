@@ -97,21 +97,41 @@ impl Queue {
                 || exported.num_motives != motives
                 || exported.num_minors != minors
                 || exported.rules.len != equation_count
-                || !parameters_equal(
-                    work.names,
-                    parameters,
-                    list(request.names, exported.parameters)?,
-                    work.budget,
-                )?
-                || !parameters_equal(
-                    work.names,
-                    all,
-                    list(request.names, exported.all)?,
-                    work.budget,
-                )?
-                || !scheme::matches(work, expected.ty, exported.ty)?
             {
+                return Err(Stop::Judgment(if first.renovation.is_some() {
+                    Negative::RenovationInductiveMismatch
+                } else {
+                    Negative::TypeMismatch
+                }));
+            }
+            if !parameters_equal(
+                work.names,
+                parameters,
+                list(request.names, exported.parameters)?,
+                work.budget,
+            )? || !parameters_equal(
+                work.names,
+                all,
+                list(request.names, exported.all)?,
+                work.budget,
+            )? {
                 return Err(Stop::Judgment(Negative::TypeMismatch));
+            }
+            let matched = if first.renovation.is_some() {
+                crate::check::environment::validation::schema_match::recursor_signature(
+                    work,
+                    expected.ty,
+                    exported.ty,
+                )?
+            } else {
+                scheme::matches(work, expected.ty, exported.ty)?
+            };
+            if !matched {
+                return Err(Stop::Judgment(if first.renovation.is_some() {
+                    Negative::RenovationInductiveMismatch
+                } else {
+                    Negative::TypeMismatch
+                }));
             }
             let end = offset
                 .checked_add(expected.rules as usize)

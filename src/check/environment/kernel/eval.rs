@@ -721,6 +721,12 @@ impl<'e, 'w> Kernel<'e, 'w> {
         self.eval_memoized(e, env, li, node, kind)
     }
     pub(super) fn byte_symbols(&mut self) -> R<[NameId; 7]> {
+        if self.byte_negative {
+            return self
+                .env
+                .byte_constructors(self.before, self.formation, self.b)?
+                .ok_or(KErr::Abort);
+        }
         self.env
             .byte_symbols(self.before, self.formation, self.names, self.b)?
             .ok_or(KErr::Abort)

@@ -1,4 +1,4 @@
-//! Unsafe ordinary definitions have a private full-body candidate, never a stub.
+//! Unsafe and singleton partial definitions have a private full-body candidate, never a stub.
 use super::*;
 
 impl State {
@@ -17,7 +17,11 @@ impl State {
             formation: None,
             parameters: request.parameters,
             before,
-            mode: Mode::Unsafe,
+            mode: match request.safety {
+                Safety::Partial => Mode::Partial,
+                Safety::Unsafe => Mode::Unsafe,
+                Safety::Safe => return Err(ResourceError::Invariant.failure_report()),
+            },
             expression_end,
             level_end,
         };
@@ -42,8 +46,18 @@ impl State {
                 result
             })
             .map_err(|error| error.failure_report())?;
-        if negative.is_some() {
-            return Admission::profile_dependent_mismatch(decoder);
+        if let Some(reason) = negative {
+            // Replay may omit this declaration. A failed partial check
+            // cannot establish a negative about the remaining export.
+            if request.safety == Safety::Partial {
+                return Err(unsupported());
+            }
+            let mismatch = Admission::profile_dependent_mismatch(decoder)?;
+            return Ok(if reason == Negative::MissingConstant {
+                Admission::MissingConstant
+            } else {
+                mismatch
+            });
         }
         let type_path = type_path.ok_or_else(|| ResourceError::Invariant.failure_report())?;
         let phase = self
@@ -94,8 +108,18 @@ impl State {
                 result
             })
             .map_err(|error| error.failure_report())?;
-        if negative.is_some() {
-            return Admission::profile_dependent_mismatch(decoder);
+        if let Some(reason) = negative {
+            // Replay may omit this declaration. A failed partial check
+            // cannot establish a negative about the remaining export.
+            if request.safety == Safety::Partial {
+                return Err(unsupported());
+            }
+            let mismatch = Admission::profile_dependent_mismatch(decoder)?;
+            return Ok(if reason == Negative::MissingConstant {
+                Admission::MissingConstant
+            } else {
+                mismatch
+            });
         }
         let committed = self.environment.len();
         self.environment
@@ -106,7 +130,7 @@ impl State {
             .map_err(ResourceError::failure_report)?
             .commit();
         // Infallible publication tail; no axiom or annotation certificate exists
-        // for an unsafe definition. State.check supplies terminal failure poison.
+        // for this non-safe definition. State.check supplies terminal failure poison.
         self.checked = next;
         budget.checked_declarations(next);
         budget.observe(Event::DeclarationsInstalled, 1);

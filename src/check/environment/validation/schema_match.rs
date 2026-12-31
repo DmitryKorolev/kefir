@@ -10,22 +10,40 @@ fn same(names: &Names, a: NameId, b: NameId, bgt: &mut Budget) -> Result<bool, R
     Ok(names.summary(a, bgt)?.canonical == names.summary(b, bgt)?.canonical)
 }
 // General exact generated/export relation, including raw universe structure.
+// At rule RHS call sites the generated tree is metadata-free by construction:
+// it uses checked domains and fields (formation stops at metadata), and rule
+// synthesis and restoration introduce no metadata nodes. Thus an exported
+// MData differs in kind. Revisit before admitting metadata in formation.
 #[derive(Clone, Copy)]
 enum Pair {
     Expression(ExprId, ExprId),
     Level(LevelId, LevelId),
 }
 pub(super) fn matches(work: &mut Working<'_>, a: ExprId, b: ExprId) -> Result<bool, Stop> {
-    compare::<false>(work, a, b)
+    compare::<false, false>(work, a, b)
 }
 
 /// Raw identity for specialization keys includes the exact metadata payload.
 /// Schema matching retains its own eligibility rule for metadata.
 pub(super) fn nested_key(work: &mut Working<'_>, a: ExprId, b: ExprId) -> Result<bool, Stop> {
-    compare::<true>(work, a, b)
+    compare::<true, false>(work, a, b)
 }
 
-fn compare<const KEY: bool>(work: &mut Working<'_>, a: ExprId, b: ExprId) -> Result<bool, Stop> {
+/// A negative here can reject a 3.2 recursor signature. Metadata has no
+/// supported schema relation, so its unavailability must not look unequal.
+pub(super) fn recursor_signature(
+    work: &mut Working<'_>,
+    a: ExprId,
+    b: ExprId,
+) -> Result<bool, Stop> {
+    compare::<false, true>(work, a, b)
+}
+
+fn compare<const KEY: bool, const REQUIRE_WITNESS: bool>(
+    work: &mut Working<'_>,
+    a: ExprId,
+    b: ExprId,
+) -> Result<bool, Stop> {
     let mut pairs = Vec::new();
     let mut memo = Memo::default();
     work.budget.reserve(96)?;
@@ -149,6 +167,15 @@ fn compare<const KEY: bool>(work: &mut Working<'_>, a: ExprId, b: ExprId) -> Res
                             if a != b {
                                 return Ok(false);
                             }
+                        }
+                        // Byte symbols are unavailable during staged formation.
+                        // Do not treat a missing literal comparison as a refutation
+                        // if that boundary changes.
+                        (ExprKind::ByteArray(_), ExprKind::ByteArray(_)) if REQUIRE_WITNESS => {
+                            return Err(Stop::Unsupported);
+                        }
+                        (ExprKind::MData(..), _) | (_, ExprKind::MData(..)) if REQUIRE_WITNESS => {
+                            return Err(Stop::Unsupported);
                         }
                         (ExprKind::MData(a, c), ExprKind::MData(b, d)) if KEY => {
                             work.budget.charge_work(a.len() as u64 + 1)?;

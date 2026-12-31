@@ -72,8 +72,8 @@ use spines::Spines;
 mod table;
 mod values;
 pub(super) use declaration_witness::{
-    Witness, different as different_theorem, different_open as different_open_proposition,
-    witness_probe_fits,
+    Witness, byte_reader_difference, different as different_theorem,
+    different_open as different_open_proposition, witness_probe_fits,
 };
 pub(super) mod negative;
 mod read_key_cache;
@@ -1222,6 +1222,8 @@ pub(crate) struct Kernel<'e, 'w> {
     fold_recovery_left: u64,
     restored_end: usize,
     restored_hits: u64,
+    // Set only inside a fresh byte-reader witness. Never retained.
+    byte_negative: bool,
     refute_body: bool,
     neutral_head_only: bool,
     /// Scheduling only, reset at every new attempt. A failed full comparison
@@ -1401,6 +1403,7 @@ impl<'e, 'w> Kernel<'e, 'w> {
             fold_recovery_left: 1 << 22,
             restored_end: 0,
             restored_hits: 0,
+            byte_negative: false,
             refute_body: false,
             neutral_head_only: false,
             full_capture_after: 0,

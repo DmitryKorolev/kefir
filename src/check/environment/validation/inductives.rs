@@ -144,6 +144,65 @@ fn suffix(
     }
 }
 
+/// Identify only an unlisted trailing record on an otherwise exact
+/// singleton. The caller must validate the listed block and can never
+/// accept this stream. The prior family cannot acquire a constructor.
+pub(super) fn extra_constructor(
+    request: &Request<'_>,
+    env: &crate::check::environment::Environment<'_>,
+    decoder: &Decoder,
+    budget: &mut Budget,
+) -> Result<Option<NameId>, ResourceError> {
+    use crate::check::environment::StoredKind;
+    let ([f], [local, extra]) = (request.types, request.constructors) else {
+        return Ok(None);
+    };
+    if f.constructors.len != 1 || f.num_nested != 0 || extra.is_unsafe {
+        return Ok(None);
+    }
+    let names = decoder.syntax().0;
+    if singleton(names, list(request.names, f.all)?, f.name, budget)?
+        && singleton(
+            names,
+            list(request.names, f.constructors)?,
+            local.name,
+            budget,
+        )?
+        && !same(names, extra.inductive, f.name, budget)?
+        && let Some(owner) = env.lookup(extra.inductive, env.len(), names, budget)?
+        && matches!(owner.kind, StoredKind::Signature(SignatureKind::Inductive))
+    {
+        return Ok(Some(extra.name));
+    }
+    Ok(None)
+}
+
+/// A direct proof constant must exist even if its type is proof irrelevant.
+/// The checked environment includes all generated names of the local block.
+pub(super) fn missing_proof(
+    name: NameId,
+    request: &crate::decode::primitive_decode::declarations::Request<'_>,
+    env: &crate::check::environment::Environment<'_>,
+    decoder: &Decoder,
+    budget: &mut Budget,
+) -> Result<bool, ResourceError> {
+    use crate::decode::primitive_decode::declarations::{Kind, Safety};
+    let (names, levels, expressions) = decoder.syntax();
+    if request.kind == Kind::Theorem
+        && request.safety == Safety::Safe
+        && let Some(value) = request.value
+        && let ExprKind::Constant(target, _) =
+            expressions
+                .get(value, budget)?
+                .kind(expressions, levels, budget)?
+        && same(names, name, target, budget)?
+        && env.lookup(target, env.len(), names, budget)?.is_none()
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 impl State {
     pub(crate) fn check_inductive(
         &mut self,
