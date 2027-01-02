@@ -46,6 +46,7 @@ pub(crate) use nullary::{
 pub(crate) mod normalization;
 
 mod frozen;
+mod jobs;
 pub(crate) mod validation;
 
 /// Internal storage kinds are not input declaration kinds or axiom policy.
@@ -677,6 +678,16 @@ impl<'source> Environment<'source> {
         self.names.owned()?.truncate(name_end);
         self.stage = None;
         Ok(())
+    }
+
+    fn capacity(&self) -> u64 {
+        (self.entries.capacity() * crate::resource::charged::bytes::<Template>()
+            + self.by_name.capacity() * 4
+            + self.names.capacity() * 4
+            + self.hints.capacity()
+            + self.recursors.capacity() * crate::resource::charged::bytes::<RecursorRecord>()
+            + self.rules.capacity() * crate::resource::charged::bytes::<NullaryRule>()
+            + self.no_rule.capacity() * 8) as u64
     }
 }
 fn span(offset: usize, len: usize) -> Result<Span, ResourceError> {

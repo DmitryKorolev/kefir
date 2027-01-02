@@ -1366,7 +1366,14 @@ impl State {
                         {
                             let (rhs, inputs) = domains.planned_rhs(work, recursor.name, i)?;
                             work.check_root_scope(rec_parameters, &[rhs])?;
-                            s.recheck(work, rhs, i, scope, &self.environment)?;
+                            s.recheck_with(
+                                work,
+                                rhs,
+                                i,
+                                Some(domains.shared()),
+                                scope,
+                                &self.environment,
+                            )?;
                             if !scheme::matches(work, rhs, rule.rhs)? {
                                 renovation_mismatch = family.renovation.is_some();
                                 #[cfg(feature = "introspection")]

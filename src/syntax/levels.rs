@@ -213,17 +213,21 @@ impl Levels {
             profile: self.profile,
         }
     }
-    pub(crate) fn advance_original(
+    pub(crate) fn advance_with_base(
         &mut self,
         end: usize,
         source: &Self,
         scope: Option<&OriginalUniverseScope>,
         b: &mut Budget,
+        base: usize,
     ) -> Result<(), ResourceError> {
+        if base < source.nodes.len() || base > u32::MAX as usize {
+            return Err(ResourceError::Invariant);
+        }
         if b.fast
             && (end > source.nodes.len()
                 || (self.generated_base != 0
-                    && (self.generated_base != source.nodes.len()
+                    && (self.generated_base != base
                         || self.visible != self.nodes.len()
                         || !self.generated.is_empty())))
         {
@@ -239,7 +243,7 @@ impl Levels {
         // Publish only after successful growth. A storage retry must still
         // see exactly the old prefix and the old generated slot mapping.
         if b.fast {
-            self.generated_base = source.nodes.len();
+            self.generated_base = base;
             self.visible = end;
         }
         if let Some(s) = scope {

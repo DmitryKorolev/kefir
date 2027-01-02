@@ -102,6 +102,8 @@ impl Job {
 }
 #[derive(Default)]
 pub(crate) struct Pending {
+    pub(super) prepare: bool,
+
     pub(super) scope_summary: crate::syntax::levels::OriginalScopeSummary,
     // Buckets select an earlier job. Reuse requires the full original type,
     // declaration kind and ordered universe parameters to match.
@@ -164,6 +166,73 @@ fn reflection(
         names.prefix_with_string(name, "of_decide_eq_true", b)? == Some(NameId::ANONYMOUS)
             || names.prefix_with_string(name, "of_decide_eq_false", b)? == Some(NameId::ANONYMOUS),
     )
+}
+
+// These tags exist only between the first join and reverse repair.
+// Strict inequality keeps the last tagged slot distinct from DONE.
+const RETRY: u32 = 1 << 31;
+const DONE: u32 = u32::MAX;
+fn retry_enabled(fast: bool, n: usize, count: usize) -> bool {
+    fast && n >= 4 && count < RETRY as usize
+}
+
+fn retry_pairs(
+    workers: &mut [WorkerResult],
+    b: &mut Budget,
+    run: impl Fn(usize, Budget) -> Option<WorkerResult> + Sync,
+) -> Option<()> {
+    let mut todo = workers
+        .iter_mut()
+        .flat_map(|(_, v, _)| v)
+        .filter(|i| **i & RETRY != 0);
+    while let Some(first) = todo.next() {
+        let second = todo.next();
+        let left = b.group_budget(2, 1)?;
+        let index = (*first & !RETRY) as usize;
+        let (a, other) = if let Some(slot) = second {
+            let right = b.group_budget(2, 1)?;
+            let j = (*slot & !RETRY) as usize;
+            let task = &run;
+            std::thread::scope(|scope| {
+                let handle = std::thread::Builder::new()
+                    .stack_size(kernel::CHECK_STACK)
+                    .spawn_scoped(scope, move || {
+                        super::jobs::worker_thread();
+                        super::jobs::route("pair", None, None);
+                        task(j, right)
+                    })
+                    .ok()?;
+                super::jobs::route("pair", None, None);
+                let a = run(index, left);
+                let mark = super::jobs::begin();
+                let c = handle.join().ok()??;
+                super::jobs::wait(mark, "join");
+                Some((a?, Some((slot, c))))
+            })?
+        } else {
+            (run(index, left)?, None)
+        };
+        let mut peak = 0u64;
+        for (slot, (snapshot, misses, visited)) in std::iter::once((first, a)).chain(other) {
+            if visited != 1 {
+                return None;
+            }
+            peak = peak.checked_add(snapshot.peak_live_capacity_bytes)?;
+            b.charge_work(snapshot.work_charged).ok()?;
+            let original = *slot & !RETRY;
+            *slot = match misses.as_slice() {
+                [] => DONE,
+                [i] if *i == original => original,
+                _ => return None,
+            };
+        }
+        b.reserve(peak).ok()?;
+        b.release(peak).ok()?;
+    }
+    for (_, v, _) in workers {
+        v.retain(|i| *i != DONE);
+    }
+    Some(())
 }
 
 fn groups_per_thread(n: usize, passes: usize) -> usize {
@@ -333,6 +402,7 @@ impl Pending {
                 && previous.parameters == request.parameters
             {
                 if older.body == body {
+                    super::jobs::outcome("reused");
                     return Ok(());
                 }
                 formed_by = direct;
@@ -383,6 +453,8 @@ impl Pending {
         if let Some(cell) = self.statements.get_mut(slot) {
             *cell = u32len(self.jobs.len())?;
         }
+        super::jobs::outcome("deferred");
+        super::jobs::event("enqueue", ordinal, self.jobs.len() as u64);
         Ok(())
     }
     fn allocation(&self) -> u64 {
@@ -392,6 +464,10 @@ impl Pending {
             + self.authorities.capacity() as u64 * bytes::<Authorities>() as u64
             + self.universes.capacity() as u64 * bytes::<OriginalUniverseScope>() as u64
     }
+    pub(super) fn ready(&self, team: usize, refill: bool) -> bool {
+        self.jobs.len() / 2048 >= team && (!refill || self.jobs.len() >= 32768)
+    }
+
     pub(super) fn launch(
         &mut self,
         source: &Environment,
@@ -425,6 +501,7 @@ impl Pending {
         let handle = std::thread::Builder::new()
             .stack_size(kernel::CHECK_STACK)
             .spawn(move || {
+                super::jobs::worker_thread();
                 let anchor = 0u8;
                 frozen.set_stack_base(&anchor);
                 let verdict = jobs.verify_all(&env, &mut frozen, policy, n - 1, &mut local)?;
@@ -476,6 +553,7 @@ impl Pending {
         } else {
             threads.min(self.jobs.len())
         };
+        super::jobs::event("batch", self.jobs.len() as u64, n as u64);
         // Additional cuts are useful only on long histories. Keep
         // coarse ranges so one lane can reuse adjacent proof graphs.
         let rows = self.jobs.last()?.scheduling_rows as usize;
@@ -546,6 +624,7 @@ impl Pending {
         workers.resize_with(groups, Default::default);
         let syntax = decoder.syntax();
         let boundaries = boundaries.as_slice();
+        let retry = retry_enabled(b.fast, n, self.jobs.len());
         let slots = std::sync::Mutex::new(workers);
         let cursor = std::sync::atomic::AtomicUsize::new(0);
         let budget = &*b;
@@ -557,11 +636,13 @@ impl Pending {
                 let handle = std::thread::Builder::new()
                     .stack_size(kernel::CHECK_STACK)
                     .spawn_scoped(scope, || {
+                        super::jobs::worker_thread();
                         loop {
                             let id = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if id >= groups {
                                 break;
                             }
+                            super::jobs::route("partition", None, Some(id));
                             let divisor = if factor == 1 {
                                 1
                             } else if id < n {
@@ -578,6 +659,8 @@ impl Pending {
                                 env,
                                 syntax,
                                 local,
+                                retry,
+                                None,
                             )?;
                             *slots.lock().ok()?.get_mut(id)? = result;
                         }
@@ -592,7 +675,9 @@ impl Pending {
                 }
             }
             for handle in handles {
+                let mark = super::jobs::begin();
                 complete &= handle.join().ok().flatten().is_some();
+                super::jobs::wait(mark, "join");
             }
             complete.then_some(())
         })?;
@@ -621,6 +706,9 @@ impl Pending {
             sum.checked_add(v.capacity() as u64 * bytes::<u32>() as u64)
         })?;
         b.reserve(capacity).ok()?;
+        if retry {
+            self.retry_storage(&mut workers, env, syntax, b)?;
+        }
         let checked = b.progress().checked_declarations;
         let completed = self.repair(&mut workers, boundaries, n, env, decoder, policy, b);
         b.checked_declarations(checked);
@@ -639,7 +727,7 @@ impl Pending {
         b: &mut Budget,
     ) -> Option<bool> {
         let mut env = Environment::default();
-        let last_part = boundaries.len() - 2;
+        let last_part = boundaries.len().saturating_sub(2);
         let mut part = last_part;
         let n = workers.len();
         let mut lane = reflect(part / n, part % n, n);
@@ -648,9 +736,22 @@ impl Pending {
                 part -= 1;
                 lane = reflect(part / n, part % n, n);
             }
-            let owner = job
-                .reflection
-                .map_or_else(|| lane, |slot| (slot.get() as usize - 1) % threads);
+            // Published packets bypass reflection routing. Each list is
+            // increasing and the reverse replay consumes the largest
+            // remaining miss first. The final emptiness check remains
+            // mandatory even if a job could not be located.
+            let owner = if boundaries.is_empty() {
+                let Some(id) = workers
+                    .iter()
+                    .position(|(_, v, _)| v.last().is_some_and(|&x| x as usize == index))
+                else {
+                    continue;
+                };
+                id
+            } else {
+                job.reflection
+                    .map_or_else(|| lane, |slot| (slot.get() as usize - 1) % threads)
+            };
             let last = &mut workers[owner].1;
             if last.last().copied() != Some(u32::try_from(index).ok()?) {
                 continue;
@@ -671,20 +772,46 @@ impl Pending {
                 )
                 .ok()?;
             let request = job.request(source)?;
-            if !super::validation::State::verify_original_declaration(
+            let mark = super::jobs::begin();
+            let verified = super::validation::State::verify_original_declaration(
                 &env,
                 &request,
                 job.ordinal,
                 decoder,
                 b,
                 policy,
-            )? {
+            );
+            super::jobs::attempt(
+                mark,
+                job.ordinal,
+                "repair",
+                match verified {
+                    Some(true) => "checked",
+                    Some(false) => "stopped",
+                    None => "abandoned",
+                },
+            );
+            if !verified? {
                 return Some(false);
             }
         }
         env.retire(b).ok()?;
         Some(workers.iter().all(|(_, v, _)| v.is_empty()))
     }
+    // A singleton worker owns the same immutable job and captures as
+    // its first attempt. It borrows no graph or authority from its peer.
+    fn retry_storage(
+        &self,
+        workers: &mut [WorkerResult],
+        env: &Environment,
+        syntax: (&Names, &Levels, &Expressions),
+        b: &mut Budget,
+    ) -> Option<()> {
+        retry_pairs(workers, b, |index, local| {
+            self.worker(std::iter::once(index), env, syntax, local, false, None)
+        })
+    }
+
     // The readback release peeks at the next index only on Linux.
     #[cfg_attr(not(target_os = "linux"), allow(clippy::while_let_on_iterator))]
     fn worker(
@@ -693,6 +820,8 @@ impl Pending {
         source: &Environment,
         syntax: (&Names, &Levels, &Expressions),
         mut b: Budget,
+        tag_storage: bool,
+        parked: Option<(&mut Parked, u64)>,
     ) -> Option<(crate::resource::Snapshot, Vec<u32>, u64)> {
         let anchor = 0u8;
         let mut env = Environment::default();
@@ -700,10 +829,31 @@ impl Pending {
         let mut last_universes = None;
         let mut last_authority = None;
         let mut retention = kernel::Retention::default();
+        if let Some((state, _)) = parked.as_ref() {
+            b.reserve(state.1).ok()?;
+        }
+        let mut parked = parked;
+        let mut base = syntax.1.len();
+        // Only a numeric gap. No padding rows. Stored graph IDs must
+        // keep the exact same split across all subsequent input views.
+        if let Some((state, _)) = parked.as_mut() {
+            base = base.checked_next_power_of_two()?;
+            if !b.fast {
+                return None;
+            }
+            if base != state.2 {
+                state.0.retire(&mut b).ok()?;
+                state.2 = base;
+            }
+        }
+        if let Some((state, _)) = parked.as_mut() {
+            retention = std::mem::take(&mut state.0);
+        }
         let mut lane = kernel::Lane::default();
         lane.set_stack_base(&anchor);
         let mut missed = Vec::new();
         let mut visited = 0u64;
+
         let mut indices = indices.peekable();
         #[cfg(target_os = "linux")]
         let mut first: Option<usize> = None;
@@ -720,7 +870,7 @@ impl Pending {
             let mut previous_graph = retention.has_published_graph();
             loop {
                 let advance = levels
-                    .advance_original(job.level_end as usize, syntax.1, change, &mut b)
+                    .advance_with_base(job.level_end as usize, syntax.1, change, &mut b, base)
                     .and_then(|()| {
                         env.borrow_prefix(
                             source,
@@ -756,7 +906,9 @@ impl Pending {
             // private allowance. Retry this exact declaration once with the
             // graph retired. The source, scope and remaining work are identical.
             let mut retry_cold = retention.has_published_graph();
+            let mut tag = 0;
             let checked = loop {
+                let mark = super::jobs::begin();
                 let result = kernel::frozen_declaration(
                     &env,
                     &request,
@@ -772,13 +924,31 @@ impl Pending {
                 // Upstream keeps generated levels until attempt rollback,
                 // including on storage failure before a cold retry.
                 finish_levels(&mut levels, job.level_end as usize, &mut b).ok()?;
+                let storage = matches!(&result, Err(e) if *e == ResourceError::Storage.into());
+                super::jobs::attempt(
+                    mark,
+                    job.ordinal,
+                    "",
+                    match &result {
+                        Ok(true) => "checked",
+                        Ok(false) => "deferred",
+                        Err(_) if storage && retry_cold => "retry",
+                        Err(_) if storage => "deferred",
+                        Err(_) => "abandoned",
+                    },
+                );
                 match result {
                     Ok(checked) => break checked,
                     Err(e) if e == ResourceError::Storage.into() && retry_cold => {
                         retention.retire(&mut b).ok()?;
                         retry_cold = false;
                     }
-                    Err(e) if e == ResourceError::Storage.into() => break false,
+                    Err(e) if e == ResourceError::Storage.into() => {
+                        if tag_storage {
+                            tag = RETRY;
+                        }
+                        break false;
+                    }
                     Err(_) => return None,
                 }
             };
@@ -788,7 +958,7 @@ impl Pending {
                 retention.publish();
             } else {
                 retention.retire(&mut b).ok()?;
-                append(&mut missed, u32::try_from(index).ok()?, &mut b).ok()?;
+                append(&mut missed, u32::try_from(index).ok()? | tag, &mut b).ok()?;
             }
             // Release at the end of each contiguous run: reflection jobs
             // owned by other workers break this worker's index sequence.
@@ -805,7 +975,12 @@ impl Pending {
                 }
             }
         }
-        retention.retire(&mut b).ok()?;
+        if let Some((state, allowance)) = parked {
+            state.1 = retention.park(&mut b, allowance)?;
+            state.0 = retention;
+        } else {
+            retention.retire(&mut b).ok()?;
+        }
         Some((b.snapshot(), missed, visited))
     }
 }
@@ -870,7 +1045,9 @@ pub(super) struct Early {
 }
 impl Early {
     pub(super) fn finish(mut self, b: &mut Budget) -> Option<()> {
+        let mark = super::jobs::begin();
         let snapshot = self.handle.take()?.join().ok().flatten();
+        super::jobs::wait(mark, "join");
         b.end_overlap(self.limits.take()?, snapshot)?;
         b.release(self.allocation).ok()
     }
@@ -880,5 +1057,524 @@ impl Drop for Early {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+// Every transfer owns a separate metadata snapshot.
+// The decoder shares only sealed expression rows with the producer.
+struct Published {
+    jobs: Pending,
+    env: Environment<'static>,
+    frozen: Decoder,
+    budget: Budget,
+    held: u64,
+}
+
+pub(super) struct Pipeline {
+    team: Team,
+    packets: std::collections::VecDeque<Packet>,
+    policy: crate::AxiomPolicy,
+    limits: Option<crate::resource::ConcurrentLimits>,
+    account: Budget,
+    pending: usize,
+    previous: u64,
+    peaks: Vec<u64>,
+    controls: u64,
+}
+
+impl Pending {
+    pub(super) fn packet_ready(&self, active: bool) -> bool {
+        self.jobs.len() >= if active { 16384 } else { 1024 }
+    }
+}
+
+impl Environment<'static> {
+    // The view belongs to this export alone. Only committed rows
+    // survive between views. Staged signatures may be rolled back and
+    // must never enter the reusable prefix. No worker mutates these rows.
+    fn extend_view(&mut self, source: &Environment, names: &Names, b: &mut Budget) -> Option<()> {
+        fn extend<T: Copy + crate::resource::charged::Charged>(
+            out: &mut Vec<T>,
+            src: &[T],
+            b: &mut Budget,
+        ) -> Option<()> {
+            let suffix = src.get(out.len()..)?;
+            b.charge_work(suffix.len() as u64).ok()?;
+            b.grow_vec(out, src.len()).ok()?;
+            out.extend_from_slice(suffix);
+            Some(())
+        }
+        if source.entries.len() != source.len() {
+            return None;
+        }
+        b.reserve(self.capacity()).ok()?;
+        let prior = self.entries.len();
+        let index = self.by_name.owned().ok()?;
+        if prior == 0 {
+            extend(index, &source.by_name, b)?;
+        } else {
+            // Unlike the columns, existing name slots can change from
+            // absent to present. Replay inserts at the canonical key,
+            // checking both the source owner and the old empty slot.
+            let len = source.by_name.len();
+            b.charge_work(len.checked_sub(index.len())? as u64).ok()?;
+            b.grow_vec(index, len).ok()?;
+            index.resize(len, 0);
+            for (offset, entry) in source.entries.get(prior..)?.iter().enumerate() {
+                let key = names.summary(entry.name, b).ok()?.canonical as usize;
+                let value = u32::try_from(prior + offset + 1).ok()?;
+                if *source.by_name.get(key)? != value || *index.get(key)? != 0 {
+                    return None;
+                }
+                index[key] = value;
+            }
+        }
+        extend(self.entries.owned().ok()?, &source.entries, b)?;
+        extend(self.names.owned().ok()?, &source.names, b)?;
+        extend(self.hints.owned().ok()?, &source.hints, b)?;
+        extend(self.recursors.owned().ok()?, &source.recursors, b)?;
+        extend(self.rules.owned().ok()?, &source.rules, b)?;
+        Some(())
+    }
+}
+
+impl Pipeline {
+    pub(super) fn start(b: &mut Budget, policy: crate::AxiomPolicy, n: usize) -> Option<Self> {
+        let lanes = n.checked_sub(1)?;
+        let help = n == 4;
+        let groups = lanes + usize::from(help);
+        // Two packet headers plus their result tables, the peak vector
+        // and heap, parked group headers, handles and channel controls.
+        // Fixed logical overhead covers both one-slot channels per lane.
+        // Logical charges must stay identical with introspection enabled.
+        const VIEW: usize = 64 << 10;
+        const LANE: usize = 8 << 10;
+        const _: () = assert!(size_of::<(Published, Ready)>() + 256 <= VIEW);
+        const _: () = assert!(size_of::<Group>() + 2 * size_of::<WorkerResult>() + 4096 <= LANE);
+        let controls = u64::try_from((2 * VIEW).checked_add(groups.checked_mul(LANE)?)?).ok()?;
+        b.reserve(controls).ok()?;
+        let mut peaks = Vec::new();
+        peaks.try_reserve_exact(groups).ok()?;
+        let mut packets = std::collections::VecDeque::new();
+        packets.try_reserve_exact(2).ok()?;
+        let team = Team::new(lanes, help)?;
+        let account = b.worker_budget(2)?;
+        #[cfg(feature = "introspection")]
+        b.discard_detail();
+        Some(Self {
+            team,
+            policy,
+            packets,
+            peaks,
+            controls,
+            limits: Some(b.begin_overlap()),
+            account,
+            pending: 0,
+            previous: 0,
+        })
+    }
+
+    fn collect(&mut self, b: &mut Budget) -> Option<Environment<'static>> {
+        let policy = self.policy;
+        let packet = self.packets.pop_front()?;
+        if self.team.help {
+            packet.1.drain(&packet.0)?;
+        }
+        let (mut view, mut results) = self.team.collect(packet)?;
+        let lanes = results.len();
+        if lanes != self.team.groups.len() {
+            return None;
+        }
+        let anchor = 0u8;
+        view.frozen.set_stack_base(&anchor);
+        let mut count = 0;
+        let mut cap = 0u64;
+        for (snapshot, misses, visited) in &results {
+            view.budget.charge_work(snapshot.work_charged).ok()?;
+            count += visited;
+            cap += misses.capacity() as u64 * 4;
+        }
+        if count != view.jobs.jobs.len() as u64 {
+            return None;
+        }
+        // A group owns exactly one graph, including while parked.
+        // Adjacent packets may run at once, but their visits to a
+        // particular group are exclusive. Keep the largest lanes peaks
+        // across both. Miss buffers survive the workers and are separately
+        // reserved in the metadata budget through any ordinary repair.
+        let peaks = results.iter().map(|r| r.0.peak_live_capacity_bytes);
+        let concurrent = concurrent_peak(peaks.clone().chain(self.peaks.iter().copied()), lanes)?;
+        self.peaks.clear();
+        self.peaks.extend(peaks);
+        if results.iter().any(|r| !r.1.is_empty()) {
+            view.budget.reserve(cap).ok()?;
+            if !view.jobs.repair(
+                &mut results,
+                // Published slices keep reflections in place. Resolve misses
+                // by recorded owner, never by the static reflection schedule.
+                &[],
+                lanes,
+                &view.env,
+                &mut view.frozen,
+                policy,
+                &mut view.budget,
+            )? {
+                return None;
+            }
+            view.budget.release(cap).ok()?;
+        }
+        drop(results);
+        let done = (view.budget.snapshot(), view.held);
+        // The producer can replace this lease only after receipt.
+        let recycled = std::mem::take(&mut view.env);
+        drop(view);
+        let (snapshot, held) = done;
+        self.pending = self.pending.checked_sub(1)?;
+        b.release(held).ok()?;
+        self.account.charge_work(snapshot.work_charged).ok()?;
+        // Only consecutive publications can coexist. Count both peaks,
+        // including queued metadata even when the first completed early.
+        let peak = snapshot
+            .peak_live_capacity_bytes
+            .checked_add(self.previous)?
+            .checked_add(concurrent)?;
+        self.account.reserve(peak).ok()?;
+        self.account.release(peak).ok()?;
+        self.previous = snapshot.peak_live_capacity_bytes;
+        Some(recycled)
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        pending: &mut Pending,
+        source: &Environment,
+        decoder: &mut Decoder,
+        b: &mut Budget,
+        tail: bool,
+    ) -> Option<()> {
+        if pending.jobs.is_empty() {
+            return Some(());
+        }
+        let mut env = if self.pending == 2 {
+            self.collect(b)?
+        } else {
+            Environment::default()
+        };
+        let (frozen, mut budget) =
+            decoder.copy_for_workers(&mut self.account, self.team.cursor.is_some())?;
+        budget.admitted_input(b.progress().input_bytes);
+        env.extend_view(source, decoder.syntax().0, &mut budget)?;
+        let mut jobs = std::mem::take(pending);
+        pending.scope_summary = std::mem::take(&mut jobs.scope_summary);
+
+        pending.prepare = self.team.cursor.is_some();
+        if pending.prepare {
+            let summary = std::mem::take(&mut pending.scope_summary);
+            let bytes = summary.bytes();
+            drop(summary);
+            b.release(bytes).ok()?;
+        }
+        let held = jobs.allocation();
+        let packet = self.team.issue(Published {
+            jobs,
+            env,
+            frozen,
+            budget,
+            held,
+        })?;
+        if tail && self.team.cursor.is_none() {
+            packet.1.drain(&packet.0)?;
+        }
+        self.packets.push_back(packet);
+        self.pending += 1;
+        Some(())
+    }
+
+    pub(super) fn finish(mut self, b: &mut Budget) -> Option<()> {
+        while self.pending != 0 {
+            self.collect(b)?;
+        }
+        self.team.close()?;
+        b.end_overlap(self.limits.take()?, Some(self.account.snapshot()))?;
+        let controls = self.controls;
+        drop(self);
+        b.release(controls).ok()
+    }
+}
+
+type Parked = (kernel::Retention, u64, usize);
+type Packet = std::sync::Arc<(Published, Ready)>;
+
+type Groups = std::sync::Arc<[Group]>;
+#[derive(Default)]
+struct Group {
+    generation: std::sync::atomic::AtomicUsize,
+    parked: std::sync::Mutex<Parked>,
+}
+impl Group {
+    // A future visitor cannot temporarily own a previous generation's
+    // lock and make its last eligible worker skip the group. The lane
+    // completing g also receives g+1 in FIFO order. A failed claimant
+    // leaves the group unavailable and cannot send a success receipt.
+    fn claim(&self, generation: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        generation != usize::MAX
+            && self
+                .generation
+                .compare_exchange(generation, usize::MAX, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+    }
+    fn advance(&self, generation: usize) {
+        self.generation
+            .store(generation + 1, std::sync::atomic::Ordering::Release);
+    }
+}
+struct Ready {
+    results: std::sync::Mutex<Vec<WorkerResult>>,
+    groups: Groups,
+    generation: usize,
+    guided: bool,
+    prepared: std::sync::Mutex<Option<crate::resource::Snapshot>>,
+}
+
+impl Ready {
+    fn range(&self, group: usize, count: usize) -> impl Iterator<Item = usize> {
+        let width = self.groups.len();
+        let initial = count.div_ceil(width.saturating_mul(2)).max(1);
+        let minimum = initial.div_ceil(8);
+        let stripes = (count / width / 256).max(1) * width;
+        let edge = move |i: usize| (i as u128 * count as u128 / stripes as u128) as usize;
+        let mut offset = 0;
+        let mut part = 0;
+        let start_group = if self.guided {
+            (group + width - self.generation % width) % width
+        } else {
+            group
+        };
+        std::iter::from_fn(move || {
+            if self.guided {
+                if offset == count {
+                    return None;
+                }
+                let start = offset;
+                let remaining = count - start;
+                offset += remaining
+                    .div_ceil(width)
+                    .clamp(minimum, initial)
+                    .min(remaining);
+                Some(start..offset)
+            } else if part < stripes {
+                let start = edge(part);
+                part += 1;
+                Some(start..edge(part))
+            } else {
+                None
+            }
+        })
+        .skip(start_group)
+        .step_by(width)
+        .flatten()
+    }
+
+    // Only the lock holder may use a group's history. A later view
+    // can take it only after the preceding view has committed the
+    // complete range. Failed workers make collection fail closed.
+    fn drain(&self, view: &Published) -> Option<()> {
+        for (id, group) in self.groups.iter().enumerate() {
+            if !group.claim(self.generation) {
+                continue;
+            }
+            self.run_group(view, id)?;
+        }
+        Some(())
+    }
+    fn run_group(&self, view: &Published, id: usize) -> Option<()> {
+        let group = self.groups.get(id)?;
+        super::jobs::event("claim", self.generation as u64, id as u64);
+        super::jobs::route("published", Some(self.generation), Some(id));
+        let mark = super::jobs::begin();
+        let mut slot = group.parked.lock().ok()?;
+        super::jobs::wait(mark, "group");
+        let local = view.budget.group_budget(self.groups.len(), 1)?;
+        let result = view.jobs.worker(
+            self.range(id, view.jobs.jobs.len()),
+            &view.env,
+            view.frozen.syntax(),
+            local,
+            false,
+            Some((
+                &mut slot,
+                if self.guided {
+                    crate::resource::profile::CACHE_BYTES_PER_SESSION / self.groups.len() as u64
+                } else {
+                    u64::MAX
+                },
+            )),
+        )?;
+        drop(slot);
+        self.results.lock().ok()?.push(result);
+        group.advance(self.generation);
+        super::jobs::event("release", self.generation as u64, id as u64);
+        Some(())
+    }
+}
+mod cursor;
+fn prepare(
+    packet: &Packet,
+    summary: &mut crate::syntax::levels::OriginalScopeSummary,
+) -> Option<()> {
+    let view = &packet.0;
+    let mut local = view.budget.group_budget(packet.1.groups.len(), 1)?;
+    local.reserve(summary.bytes()).ok()?;
+    let (names, levels, exprs) = view.frozen.syntax();
+    for job in &view.jobs.jobs {
+        let request = job.request(&view.env)?;
+        exprs
+            .check_original_coverage(
+                levels,
+                names,
+                request.parameters,
+                &[job.ty, job.body],
+                &mut local,
+                Some(&mut *summary),
+            )
+            .ok()?;
+    }
+    *packet.1.prepared.lock().ok()? = Some(local.snapshot());
+    Some(())
+}
+struct Team {
+    cursor: Option<std::sync::Arc<cursor::Cursor>>,
+    help: bool,
+    groups: Groups,
+    generation: usize,
+    lanes: Vec<(
+        std::sync::mpsc::SyncSender<Packet>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+    joins: Vec<std::thread::JoinHandle<Option<()>>>,
+}
+impl Drop for Team {
+    fn drop(&mut self) {
+        if let Some(c) = &self.cursor {
+            c.close();
+        }
+        self.lanes.clear();
+        for join in self.joins.drain(..) {
+            let _ = join.join();
+        }
+    }
+}
+impl Team {
+    fn new(n: usize, help: bool) -> Option<Self> {
+        use std::sync::mpsc::sync_channel;
+        let mut team = Team {
+            cursor: (n == 7).then(Default::default),
+            help,
+            groups: (0..n + usize::from(help))
+                .map(|_| Group::default())
+                .collect(),
+            generation: 0,
+            lanes: vec![],
+            joins: vec![],
+        };
+
+        team.lanes.try_reserve_exact(n).ok()?;
+        team.joins.try_reserve_exact(n).ok()?;
+        for _ in 0..n {
+            if let Some(c) = team.cursor.clone() {
+                team.joins.push(
+                    std::thread::Builder::new()
+                        .stack_size(kernel::CHECK_STACK)
+                        .spawn(move || {
+                            super::jobs::worker_thread();
+                            c.run()
+                        })
+                        .ok()?,
+                );
+                continue;
+            }
+            let (send, input) = sync_channel::<Packet>(1);
+            let (reply, out) = sync_channel(1);
+            team.joins.push(
+                std::thread::Builder::new()
+                    .stack_size(kernel::CHECK_STACK)
+                    .spawn(move || {
+                        super::jobs::worker_thread();
+
+                        loop {
+                            let mark = super::jobs::begin();
+                            let Ok(packet) = input.recv() else { break };
+                            super::jobs::wait(mark, "packet");
+
+                            packet.1.drain(&packet.0)?;
+                            drop(packet);
+                            let mark = super::jobs::begin();
+                            reply.send(()).ok()?;
+                            super::jobs::wait(mark, "reply");
+                        }
+                        Some(())
+                    })
+                    .ok()?,
+            );
+            team.lanes.push((send, out));
+        }
+        Some(team)
+    }
+    fn close(&mut self) -> Option<()> {
+        if let Some(c) = &self.cursor {
+            c.close();
+        }
+        self.lanes.clear();
+        while let Some(h) = self.joins.pop() {
+            h.join().ok()??;
+        }
+        Some(())
+    }
+    fn issue(&mut self, view: Published) -> Option<Packet> {
+        let mut results = Vec::new();
+        results.try_reserve_exact(self.groups.len()).ok()?;
+        let ready = Ready {
+            results: std::sync::Mutex::new(results),
+            groups: self.groups.clone(),
+            generation: self.generation,
+            guided: self.help,
+            prepared: Default::default(),
+        };
+        self.generation = self.generation.checked_add(1)?;
+        let packet = std::sync::Arc::new((view, ready));
+        super::jobs::event(
+            "dispatch",
+            packet.1.generation as u64,
+            packet.0.jobs.jobs.len() as u64,
+        );
+        if let Some(c) = &self.cursor {
+            c.extend(packet.clone())?;
+        }
+        for (tx, _) in &self.lanes {
+            let mark = super::jobs::begin();
+            tx.send(packet.clone()).ok()?;
+            super::jobs::wait(mark, "send");
+        }
+        Some(packet)
+    }
+    fn collect(&self, packet: Packet) -> Option<(Published, Vec<WorkerResult>)> {
+        if let Some(c) = &self.cursor {
+            let mark = super::jobs::begin();
+            c.collect(packet.1.generation)?;
+            super::jobs::wait(mark, "result");
+        }
+        for (_, rx) in &self.lanes {
+            let mark = super::jobs::begin();
+            rx.recv().ok()?;
+            super::jobs::wait(mark, "result");
+        }
+        let (mut view, ready) = std::sync::Arc::try_unwrap(packet).ok()?;
+        if view.jobs.prepare {
+            let cost = ready.prepared.into_inner().ok()??;
+            view.budget.charge_work(cost.work_charged).ok()?;
+            view.budget.reserve(cost.peak_live_capacity_bytes).ok()?;
+        }
+        Some((view, ready.results.into_inner().ok()?))
     }
 }

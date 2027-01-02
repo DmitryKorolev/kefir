@@ -2,7 +2,7 @@
 use super::{Nodes, StoredExpression, layout};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 // The supported 64-bit ABIs use a signed 64-bit off_t.
 unsafe extern "C" {
@@ -27,38 +27,40 @@ const ROWS: usize = BYTES / size_of::<StoredExpression>();
 const THRESHOLD: usize = (1 << 20) / size_of::<StoredExpression>();
 const _: () = assert!(BYTES <= isize::MAX as usize && size_of::<StoredExpression>() == 16);
 
-/// At most one writer and one immutable prefix reader. The optional
-/// flag lives in a separate fallible allocation and is true exactly while
-/// the two owners share this mapping. Never duplicate a handle by copying.
-pub(super) struct Reservation(NonNull<StoredExpression>, Option<NonNull<AtomicBool>>);
+/// At most one writer and two immutable prefix readers. The optional
+/// count lives in a separate fallible allocation and counts each live
+/// handle, including the writer. Never duplicate a handle by copying.
+pub(super) struct Reservation(NonNull<StoredExpression>, Option<NonNull<AtomicU8>>);
 
 impl Reservation {
     pub(super) fn exclusive(&self) -> bool {
         // SAFETY: each live handle keeps the flag and mapping allocated.
         self.1
-            .is_none_or(|flag| !unsafe { flag.as_ref() }.load(Ordering::Acquire))
+            .is_none_or(|flag| unsafe { flag.as_ref() }.load(Ordering::Acquire) == 1)
     }
     pub(super) fn lease(&mut self, b: &mut super::Budget) -> Option<Self> {
         let flag = match self.1 {
             Some(flag) => flag,
             None => {
-                let layout = std::alloc::Layout::new::<AtomicBool>();
+                let layout = std::alloc::Layout::new::<AtomicU8>();
                 b.reserve(layout.size() as u64).ok()?;
                 // SAFETY: nonzero layout, initialized before either handle escapes.
                 let Some(flag) =
-                    NonNull::new(unsafe { std::alloc::alloc(layout) }.cast::<AtomicBool>())
+                    NonNull::new(unsafe { std::alloc::alloc(layout) }.cast::<AtomicU8>())
                 else {
                     b.release(layout.size() as u64).ok()?;
                     return None;
                 };
-                unsafe { flag.as_ptr().write(AtomicBool::new(false)) };
+                unsafe { flag.as_ptr().write(AtomicU8::new(1)) };
                 self.1 = Some(flag);
                 flag
             }
         };
-        // SAFETY: &mut self is the sole issuer. No third owner is permitted.
+        // SAFETY: &mut self is the sole issuer. Only one active and one queued reader may coexist.
         unsafe { flag.as_ref() }
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 3).then_some(n + 1)
+            })
             .ok()?;
         Some(Self(self.0, Some(flag)))
     }
@@ -91,17 +93,14 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(flag) = self.1 {
-            // SAFETY: both owners release their row accesses before swapping.
-            // The first drop leaves exactly one owner, which may reissue
-            // a reader or free both allocations. No flag access after release.
-            if unsafe { flag.as_ref() }.swap(false, Ordering::AcqRel) {
+            // SAFETY: every handle releases its row accesses before the
+            // decrement. Exactly the last handle frees both allocations.
+            // No other drop reads the count after decrementing it.
+            if unsafe { flag.as_ref() }.fetch_sub(1, Ordering::AcqRel) != 1 {
                 return;
             }
             unsafe {
-                std::alloc::dealloc(
-                    flag.as_ptr().cast(),
-                    std::alloc::Layout::new::<AtomicBool>(),
-                )
+                std::alloc::dealloc(flag.as_ptr().cast(), std::alloc::Layout::new::<AtomicU8>())
             };
         }
         // SAFETY: sole remaining owner of this live mapping.

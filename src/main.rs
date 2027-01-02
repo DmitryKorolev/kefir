@@ -17,7 +17,7 @@ struct Arguments {
     proof_threads: Option<usize>,
     low_memory: bool,
     memory: Option<u64>,
-    file: Option<std::ffi::OsString>,
+    files: Vec<std::ffi::OsString>,
 }
 
 fn memory_size(value: &str) -> Option<u64> {
@@ -49,22 +49,23 @@ fn arguments_from(
     let mut proof_threads = None;
     let mut low_memory = false;
     let mut memory = None;
-    let mut file = None;
-    let mut positional_only = false;
+    let mut files = Vec::new();
+    let mut delimiter = None;
     let mut args = args.into_iter().peekable();
     let check = args.next_if(|arg| arg == "check").is_some();
     for arg in args {
-        if !positional_only && arg == "--" {
-            if file.is_some() {
+        if delimiter.is_none() && arg == "--" {
+            if !check && !files.is_empty() {
                 return Err(InputError::Arguments);
             }
-            positional_only = true;
+            delimiter = Some(files.len());
             continue;
         }
-        if positional_only || !arg.as_encoded_bytes().starts_with(b"-") {
-            if arg.is_empty() || file.replace(arg).is_some() {
+        if delimiter.is_some() || !arg.as_encoded_bytes().starts_with(b"-") {
+            if arg.is_empty() || (!check && !files.is_empty()) {
                 return Err(InputError::Arguments);
             }
+            files.push(arg);
             continue;
         }
         if arg == "--low-memory" && !low_memory {
@@ -104,7 +105,7 @@ fn arguments_from(
             return Err(InputError::Arguments);
         }
     }
-    if (check || positional_only) && file.is_none() {
+    if (check && files.is_empty()) || delimiter == Some(files.len()) {
         return Err(InputError::Arguments);
     }
     Ok(Arguments {
@@ -114,7 +115,7 @@ fn arguments_from(
         declarations,
         policy: policy.unwrap_or_default(),
         proof_threads,
-        file,
+        files,
     })
 }
 fn arguments() -> Result<Arguments, InputError> {
@@ -162,8 +163,213 @@ fn run_main() -> i32 {
     pin_glibc_mmap_threshold(128 * 1024);
     // No raw panic payload or attacker-controlled string reaches stderr.
     std::panic::set_hook(Box::new(|_| {}));
+    catch_unwind(|| match arguments() {
+        Err(error) => check_one(Err(error), None, Admission::Standalone, std::io::stdout()),
+        Ok(args) if args.files.len() < 2 => check_one(
+            Ok(&args),
+            args.files.first().cloned(),
+            Admission::Standalone,
+            std::io::stdout(),
+        ),
+        Ok(args) => batch(&args),
+    })
+    .unwrap_or(3)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Admission {
+    Standalone,
+    Serial,
+    #[cfg(not(target_family = "wasm"))]
+    Small,
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn lanes(args: &Arguments, available: usize) -> usize {
+    if args.low_memory || args.memory.is_some() {
+        return 1;
+    }
+    available
+        .min(args.proof_threads.unwrap_or(usize::MAX))
+        .clamp(1, 4)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn small_file(meta: std::fs::Metadata) -> bool {
+    // Keep in step with Run::check_file_here. These inputs use streaming
+    // without pre-scan or a proof team when checked independently.
+    meta.is_file() && meta.len() < 8 << 20
+}
+
+fn batch(args: &Arguments) -> i32 {
+    let mut status = 0;
+    let mut paths = args.files.as_slice();
+    #[cfg(not(target_family = "wasm"))]
+    let width = lanes(
+        args,
+        std::thread::available_parallelism().map_or(1, usize::from),
+    );
+    while !paths.is_empty() {
+        // All drivers and proof teams from the last window have joined.
+        pin_glibc_mmap_threshold(128 * 1024);
+        #[cfg(not(target_family = "wasm"))]
+        if width > 1 {
+            let count = paths
+                .iter()
+                .take_while(|path| std::fs::metadata(path).is_ok_and(small_file))
+                .count();
+            if count > 1 {
+                let prefix = &paths[..count];
+                let result = if count > 8 * width {
+                    rolling_window(args, prefix, width)
+                } else {
+                    window(args, prefix, width)
+                };
+                let Some(code) = result else {
+                    return 3;
+                };
+                status = status.max(code);
+                paths = &paths[count..];
+                continue;
+            }
+        }
+        status = status.max(check_one(
+            Ok(args),
+            Some(paths[0].clone()),
+            Admission::Serial,
+            std::io::stdout(),
+        ));
+        paths = &paths[1..];
+    }
+    status
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn window(args: &Arguments, paths: &[std::ffi::OsString], width: usize) -> Option<i32> {
+    use std::io::Write;
+    // Each claim transfers one disjoint report slot. No checker, budget
+    // or semantic state is carried from one claim to the next.
+    let mut slots = vec![(3, Vec::new()); paths.len()];
+    let pending = std::sync::Mutex::new(paths.iter().zip(&mut slots));
+    let drive = || loop {
+        let job = pending.lock().unwrap().next();
+        let Some((path, (code, bytes))) = job else {
+            break;
+        };
+        *code = check_one(Ok(args), Some(path.clone()), Admission::Small, bytes);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..width.min(paths.len()) {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, drive)
+                .is_err()
+            {
+                break;
+            }
+        }
+        drive();
+    });
+    let mut writer = std::io::stdout().lock();
+    let mut status = 0;
+    for (code, bytes) in slots {
+        if bytes.is_empty() {
+            return None;
+        }
+        writer.write_all(&bytes).ok()?;
+        status = status.max(code);
+    }
+    writer.flush().ok()?;
+    Some(status)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn rolling_window(args: &Arguments, paths: &[std::ffi::OsString], width: usize) -> Option<i32> {
+    use std::io::Write;
+    use std::sync::{Mutex, mpsc::channel};
+
+    let (issue, pending) = channel::<usize>();
+    let pending = Mutex::new(pending);
+    std::thread::scope(|scope| {
+        // Own the sender inside the scope so any early return wakes
+        // every waiting driver before joining.
+        let issue = issue;
+        let (finish, completed) = channel();
+        let mut drivers = 0;
+        for _ in 0..width {
+            let pending = &pending;
+            let finish = finish.clone();
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let drive = || {
+                        loop {
+                            let next = pending.lock().unwrap().recv();
+                            let Ok(index) = next else { break };
+                            let mut bytes = Vec::new();
+                            let code = check_one(
+                                Ok(args),
+                                Some(paths[index].clone()),
+                                Admission::Small,
+                                &mut bytes,
+                            );
+                            if finish.send(Some((index, code, bytes))).is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    if catch_unwind(AssertUnwindSafe(drive)).is_err() {
+                        let _ = finish.send(None);
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+            drivers += 1;
+        }
+        drop(finish);
+        if drivers == 0 {
+            return paths
+                .chunks(8 * width)
+                .try_fold(0, |status, chunk| Some(status.max(window(args, chunk, 1)?)));
+        }
+
+        let bound = 8 * width;
+        let mut slots = vec![None; bound];
+        let mut issued = 0;
+        let mut written = 0;
+        let mut status = 0;
+        let mut writer = std::io::stdout().lock();
+        while written < paths.len() {
+            // Channels cannot hold more than this single shared window
+            // of outstanding jobs, even when the first file runs slowly.
+            let end = paths.len().min(written.saturating_add(bound));
+            for index in issued..end {
+                issue.send(index).ok()?;
+            }
+            issued = end;
+            let (index, code, bytes) = completed.recv().ok()??;
+            if bytes.is_empty() {
+                return None;
+            }
+            slots[index % bound] = Some((code, bytes));
+            while let Some((code, bytes)) = slots[written % bound].take() {
+                writer.write_all(&bytes).ok()?;
+                written += 1;
+                status = status.max(code);
+            }
+        }
+        writer.flush().ok()?;
+        Some(status)
+    })
+}
+
+fn check_one(
+    arguments: Result<&Arguments, InputError>,
+    path: Option<std::ffi::OsString>,
+    admission: Admission,
+    mut output: impl std::io::Write + Send,
+) -> i32 {
     let setup = catch_unwind(|| {
-        let arguments = arguments();
         let (declarations, policy) = arguments
             .as_ref()
             .map(|a| (a.declarations, a.policy))
@@ -192,7 +398,6 @@ fn run_main() -> i32 {
     let reject_literals = arguments
         .as_ref()
         .is_ok_and(|a| a.reject_malformed_literals);
-    let mut output = std::io::stdout();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let arguments = match arguments {
             Ok(args) => args,
@@ -201,9 +406,7 @@ fn run_main() -> i32 {
         if let Some(outcome) = run.bootstrap_error(&mut output) {
             return outcome;
         }
-        let Some(path) = arguments
-            .file
-            .or_else(|| std::env::var_os("IN").filter(|path| !path.is_empty()))
+        let Some(path) = path.or_else(|| std::env::var_os("IN").filter(|path| !path.is_empty()))
         else {
             return run.input_error(InputError::Io, &mut output);
         };
@@ -211,6 +414,16 @@ fn run_main() -> i32 {
             Ok(input) => input,
             Err(_) => return run.input_error(InputError::Io, &mut output),
         };
+        #[cfg(not(target_family = "wasm"))]
+        if admission == Admission::Small {
+            use std::io::Seek;
+            if !input.metadata().is_ok_and(small_file) || input.rewind().is_err() {
+                return run.input_error(InputError::Io, &mut output);
+            }
+            // A concurrent run cannot retune glibc or start a nested team,
+            // even if a file grows after its handle was checked.
+            return run.check(&mut input, &mut output);
+        }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if large_fast_input(arguments.low_memory, || {
             input.metadata().ok().map(|m| (m.is_file(), m.len()))
@@ -227,9 +440,15 @@ fn run_main() -> i32 {
         catch_unwind(AssertUnwindSafe(|| run.report_panic(&mut output)))
             .unwrap_or(Outcome::InternalError)
     });
-    // Reports have been flushed. Do not run session destructors after publication.
-    if reject_literals && outcome == Outcome::InputError && run.malformed_literal() {
-        std::process::exit(1);
+    let code = if reject_literals && outcome == Outcome::InputError && run.malformed_literal() {
+        1
+    } else {
+        exit_code(outcome)
+    };
+    if admission == Admission::Standalone {
+        // Preserve the single-input exit after publication. Batches must
+        // release this session before admitting the next export.
+        std::process::exit(code);
     }
-    std::process::exit(exit_code(outcome));
+    code
 }

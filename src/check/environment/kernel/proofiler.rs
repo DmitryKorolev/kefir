@@ -12,7 +12,7 @@ const MIN_NS: u64 = 10_000_000;
 const LIMIT: usize = 192;
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn now() -> Option<u64> {
+pub(in crate::check::environment) fn now() -> Option<u64> {
     unsafe extern "C" {
         fn clock_gettime(clock: i32, value: *mut [i64; 2]) -> i32;
     }

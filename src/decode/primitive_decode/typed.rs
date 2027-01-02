@@ -1519,7 +1519,7 @@ impl Decoder {
     /// In streaming mode the growing physical prefix is itself the complete
     /// expression ID index. Keep that frontier private until a run ends. The
     /// first line already passed dense_app. Every later line uses the same
-    /// app or binder parser and checks its IDs against the updated prefix.
+    /// scalar grammar and checks its IDs against the updated prefix.
     /// Never read across a chunk, declaration, or slow-path admission.
     #[inline]
     pub(super) fn publish_resident_apps(
@@ -1569,7 +1569,36 @@ impl Decoder {
                     break;
                 }
                 let Some((length, binder)) = fast::binder_line(&window[used..]) else {
-                    break 'run;
+                    let Some((length, id, name)) = fast::closed_constant_line(&window[used..])
+                    else {
+                        break 'run;
+                    };
+                    if length > line_room || id != next || !self.name_ids.in_prefix(name) {
+                        break 'run;
+                    }
+                    let Ok(slot) = self.imported_name_slot(name) else {
+                        break 'run;
+                    };
+                    let bytes = (length - 1) as u64 * SCRATCH_FACTOR;
+                    if bytes > reserved {
+                        if b.reserve(bytes - reserved).is_err() {
+                            break 'run;
+                        }
+                        reserved = bytes;
+                    }
+                    if !self.expressions.append_resident_constant(
+                        next,
+                        NameId(slot),
+                        &self.names,
+                        b,
+                    ) {
+                        break 'run;
+                    }
+                    // Two ID probes, one name resolution and one name summary.
+                    b.observe(crate::resource::Event::TableLookups, 4);
+                    used += length;
+                    next += 1;
+                    continue;
                 };
                 if length > line_room
                     || binder.id != next

@@ -720,11 +720,11 @@ pub(crate) struct Expressions {
     // One base per 16 nodes; each escaped node stores its exact local ordinal.
     // Append publishes all three owners together, and suffix rollback retires
     // them together. No identity, binder/context/declaration authority is added.
-    extra_bases: Vec<u32>,
-    extra_operands: Vec<u32>,
-    level_lists: Vec<LevelId>,
-    lets: Vec<[u32; 5]>,
-    bytes: Vec<u8>,
+    extra_bases: super::shared::Shared<u32>,
+    extra_operands: super::shared::Shared<u32>,
+    level_lists: super::shared::Shared<LevelId>,
+    lets: super::shared::Shared<[u32; 5]>,
+    bytes: super::shared::Shared<u8>,
     /// Renumbered mode; None in streaming mode.
     renumber: Option<Box<renumber::Plan>>,
     /// A renumbered decode contradicted the hint (see renumber.rs).
@@ -747,6 +747,11 @@ impl Expressions {
     pub(crate) fn detach(&mut self, budget: &mut Budget) -> Result<(), ResourceError> {
         #[cfg(not(target_family = "wasm"))]
         self.nodes.detach(budget)?;
+        self.bytes.detach(budget)?;
+        self.lets.detach(budget)?;
+        self.level_lists.detach(budget)?;
+        self.extra_operands.detach(budget)?;
+        self.extra_bases.detach(budget)?;
         #[cfg(target_family = "wasm")]
         let _ = budget;
         Ok(())
@@ -790,11 +795,11 @@ impl Expressions {
             ..Self::default()
         };
         let mut b = owner.worker_budget(2)?;
-        out.extra_bases = b.copy_prefix(&self.extra_bases)?;
-        out.extra_operands = b.copy_prefix(&self.extra_operands)?;
-        out.level_lists = b.copy_prefix(&self.level_lists)?;
-        out.lets = b.copy_prefix(&self.lets)?;
-        out.bytes = b.copy_prefix(&self.bytes)?;
+        out.extra_bases = self.extra_bases.freeze(&mut b)?;
+        out.extra_operands = self.extra_operands.freeze(&mut b)?;
+        out.level_lists = self.level_lists.freeze(&mut b)?;
+        out.lets = self.lets.freeze(&mut b)?;
+        out.bytes = self.bytes.freeze(&mut b)?;
         out.byte_literal_seen = self.byte_literal_seen;
         Some((out, b))
     }
@@ -942,7 +947,9 @@ impl Expressions {
         // descriptor word fits inline. Its complete reservation therefore needs
         // directory capacity, but no escaped-operand capacity.
         match self.renumber.as_deref_mut() {
-            None => budget.grow_vec(&mut self.extra_bases, nodes.div_ceil(OPERAND_BLOCK))?,
+            None => self
+                .extra_bases
+                .grow(budget, nodes.div_ceil(OPERAND_BLOCK))?,
             Some(plan) => {
                 budget.grow_logical::<u32>(
                     &mut plan.bases_logical,
@@ -955,8 +962,8 @@ impl Expressions {
                     .map_err(|_| ResourceError::Allocation)?;
             }
         }
-        budget.grow_vec(&mut self.level_lists, levels)?;
-        budget.grow_vec(&mut self.bytes, bytes)?;
+        self.level_lists.grow(budget, levels)?;
+        self.bytes.grow(budget, bytes)?;
         Ok(())
     }
     pub(crate) fn watermark(&self) -> Watermark {
@@ -1156,8 +1163,8 @@ impl Expressions {
             return false;
         };
         self.nodes = nodes;
-        self.extra_bases = bases;
-        self.extra_operands = operands;
+        self.extra_bases = bases.into();
+        self.extra_operands = operands.into();
         self.renumber = Some(Box::new(plan));
         true
     }
@@ -1323,7 +1330,9 @@ impl Expressions {
         budget: &mut Budget,
     ) -> Result<(), ResourceError> {
         let Some(plan) = self.renumber.as_deref_mut() else {
-            return budget.grow_vec(&mut self.extra_bases, required.div_ceil(OPERAND_BLOCK));
+            return self
+                .extra_bases
+                .grow(budget, required.div_ceil(OPERAND_BLOCK));
         };
         budget.grow_logical::<u32>(
             &mut plan.bases_logical,
@@ -1346,7 +1355,7 @@ impl Expressions {
         let physical = self.extra_operands.len();
         let Some(plan) = self.renumber.as_deref_mut() else {
             let required = physical.checked_add(1).ok_or(ResourceError::Counter)?;
-            return budget.grow_vec(&mut self.extra_operands, required);
+            return self.extra_operands.grow(budget, required);
         };
         let required = plan
             .operands(physical)
@@ -1372,11 +1381,12 @@ impl Expressions {
             // A renumbered export row fills its pre-sized slot and directory
             // entry; ids below the generated base are never pushed.
             if let Some(base) = plan.block_base {
-                self.extra_bases[plan.slot as usize / OPERAND_BLOCK] = base;
+                self.extra_bases
+                    .overwrite(plan.slot as usize / OPERAND_BLOCK, base);
             }
             if let Some(extra) = plan.extra {
                 let index = renumber.next_escape(plan.slot);
-                self.extra_operands[index as usize] = extra;
+                self.extra_operands.overwrite(index as usize, extra);
                 renumber.escaped(plan.slot);
             }
             self.nodes[plan.slot as usize] = plan.node;
@@ -1487,7 +1497,7 @@ impl Expressions {
         } else {
             self.prepare_append::<false>(facts, budget)?
         };
-        budget.grow_vec(&mut self.bytes, offset as usize + count as usize)?;
+        self.bytes.grow(budget, offset as usize + count as usize)?;
         self.byte_literal_seen = true;
         let nibble = |x: u8| (x & 15) + 9 * (x >> 6);
         self.bytes.extend(
@@ -1620,6 +1630,41 @@ impl Expressions {
         }
         node.pack_interval(x, y);
         self.push_resident(node, budget)
+    }
+
+    #[inline]
+    pub(crate) fn append_resident_constant(
+        &mut self,
+        slot: u32,
+        name: NameId,
+        names: &impl LevelNames,
+        budget: &mut Budget,
+    ) -> bool {
+        if !self.resident_room(slot, budget) {
+            return false;
+        }
+        let (Ok(summary), Ok(offset)) = (
+            names.raw_summary(name),
+            u32::try_from(self.level_lists.len()),
+        ) else {
+            return false;
+        };
+        if summary.depth >= STRUCTURE_DEPTH {
+            return false;
+        }
+        // Zero universes means an inline count and an empty span at the
+        // current frontier, even after a polymorphic constant.
+        let descriptor = Descriptor::new(
+            6,
+            BinderInfo::Default,
+            summary.depth + 1,
+            0,
+            [name.0, offset, 0],
+        );
+        self.push_resident(
+            StoredExpression::encode(descriptor, BoundReads::Mask(0), 0, false),
+            budget,
+        )
     }
 
     #[inline]
@@ -1872,10 +1917,8 @@ impl Expressions {
         )?;
         match kind {
             ExprKind::Constant(_, args) => {
-                budget.grow_vec(
-                    &mut self.level_lists,
-                    fields[1] as usize + fields[2] as usize,
-                )?;
+                self.level_lists
+                    .grow(budget, fields[1] as usize + fields[2] as usize)?;
                 self.level_lists.extend_from_slice(args);
             }
             ExprKind::Let(name, ty, value, body, nondep) => {
@@ -1884,7 +1927,7 @@ impl Expressions {
                     .len()
                     .checked_add(1)
                     .ok_or(ResourceError::Counter)?;
-                budget.grow_vec(&mut self.lets, required)?;
+                self.lets.grow(budget, required)?;
                 self.lets
                     .push([name.0, ty.0, value.0, body.0, u32::from(nondep)]);
             }
@@ -1902,7 +1945,7 @@ impl Expressions {
                 } else {
                     (fields[0], fields[1])
                 };
-                budget.grow_vec(&mut self.bytes, offset as usize + count as usize)?;
+                self.bytes.grow(budget, offset as usize + count as usize)?;
                 self.bytes.extend_from_slice(literal);
             }
             _ => {}

@@ -346,6 +346,27 @@ impl Run {
         }
     }
 
+    fn prefix_schedule(&self, bytes: u64, team: usize) -> (bool, u32) {
+        if !self.budget.fast
+            || team < 4
+            || self.budget.storage_limit() != crate::resource::profile::MANAGED_LIVE_BYTES
+        {
+            return (false, 0);
+        }
+        if bytes >= 640 << 20 {
+            let until = if team >= 8 && bytes < 1 << 30 {
+                (bytes * 3 / 4) as u32
+            } else {
+                0
+            };
+            (true, until)
+        } else if bytes >= 256 << 20 {
+            (false, (bytes / 2) as u32)
+        } else {
+            (false, 0)
+        }
+    }
+
     fn check_file_here(
         &mut self,
         file: &mut std::fs::File,
@@ -354,16 +375,20 @@ impl Run {
     ) -> Outcome {
         let threads = if (self.budget.fast || limit > 1)
             && !cfg!(target_family = "wasm")
-            && file
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() >= 8 << 20)
+            && let Ok(meta) = file.metadata()
+            && meta.is_file()
+            && meta.len() >= 8 << 20
         {
             let system = || std::thread::available_parallelism().map_or(1, usize::from);
             #[cfg(windows)]
             let available = windows::process_cpus().unwrap_or_else(system);
             #[cfg(not(windows))]
             let available = system();
-            Self::proof_team(self.budget.fast, limit, available)
+            let team = Self::proof_team(self.budget.fast, limit, available);
+            (self.budget.early_prefix, self.budget.ready_until) =
+                self.prefix_schedule(meta.len(), team.unwrap_or(0));
+            self.budget.ordered_workers = self.budget.early_prefix && meta.len() >= 2 << 30;
+            team
         } else {
             None
         };

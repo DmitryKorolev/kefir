@@ -583,22 +583,63 @@ fn name<'a, R>(input: &'a [u8], found: impl FnOnce(Plan<'a>) -> R) -> Option<R> 
     )
 }
 
+struct ConstantTokens<'a> {
+    name: (Nat<'a>, u32),
+    universes: Refs<'a>,
+    id: (Nat<'a>, u32),
+}
+
+impl<'a> Cursor<'a> {
+    #[inline(always)]
+    fn constant_tokens<const EMPTY: bool>(&mut self) -> Option<ConstantTokens<'a>> {
+        self.literal(b"{\"const\":{\"name\":")?;
+        let name = self.natural_with_value()?;
+        self.literal(b",\"us\":")?;
+        let universes = if EMPTY {
+            self.literal(b"[]")?;
+            Refs::Canonical {
+                bytes: b"[]",
+                count: 0,
+            }
+        } else {
+            self.references()?
+        };
+        self.literal(b"},\"ie\":")?;
+        let id = self.natural_with_value()?;
+        self.literal(b"}")?;
+        Some(ConstantTokens {
+            name,
+            universes,
+            id,
+        })
+    }
+}
+
+#[inline]
+pub(super) fn closed_constant_line(input: &[u8]) -> Option<(usize, u32, u32)> {
+    let mut c = Cursor::new(input);
+    let tokens = c.constant_tokens::<true>()?;
+    c.literal(b"\n")?;
+    Some((input.len() - c.remaining.len(), tokens.id.1, tokens.name.1))
+}
+
 #[inline(always)]
 fn constant<'a, R>(input: &'a [u8], found: impl FnOnce(Plan<'a>) -> R) -> Option<R> {
     let mut c = Cursor::new(input);
-    c.literal(b"{\"const\":{\"name\":")?;
-    let name = c.reference()?;
-    c.literal(b",\"us\":")?;
-    let universes = c.references()?;
-    c.literal(b"},\"ie\":")?;
-    let (id, id_number) = c.natural_with_value()?;
-    c.literal(b"}")?;
+    let ConstantTokens {
+        name,
+        universes,
+        id: (id, id_number),
+    } = c.constant_tokens::<false>()?;
     c.finish(
         Plan::Syntax {
             id,
             id_number: Some(id_number),
             payload: SyntaxPlan::Constant(object(ConstantFields {
-                f_name: name,
+                f_name: Ref {
+                    raw: name.0,
+                    slot: Cell::new(RefState::Parsed(name.1)),
+                },
                 f_us: universes,
             })),
         },

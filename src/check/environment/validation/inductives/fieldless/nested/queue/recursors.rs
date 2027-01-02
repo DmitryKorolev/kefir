@@ -287,7 +287,14 @@ pub(super) fn derive(
                         let constructor = expanded.constructor(member, index, work)?;
                         let rhs = rules.rhs(work, recursor, offset)?;
                         work.check_root_scope(parameters, &[rhs])?;
-                        scratch.recheck(work, rhs, offset, scope, environment)?;
+                        scratch.recheck_with(
+                            work,
+                            rhs,
+                            offset,
+                            Some(rules.shared()),
+                            scope,
+                            environment,
+                        )?;
                         let ty = rules.rule_type(work, offset)?;
                         work.check_root_scope(parameters, &[ty])?;
                         work.check_type(ty, false, ReductionPath::start(), scope, environment)?;

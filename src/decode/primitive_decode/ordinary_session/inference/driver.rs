@@ -254,9 +254,24 @@ impl Job {
                 owner.resume_comparison(path)
             }
             (
-                Owner::Inference(_),
+                Owner::Inference(owner),
                 Completed::Comparison(comparison::Decision::Different(evidence)),
-            ) => Err(Stop::from_comparison_difference(evidence)),
+            ) => {
+                // Family types run before a formation scope exists and
+                // have their own original-root contradiction rules.
+                if evidence == comparison::Evidence::Sort
+                    && scope.formation.is_none()
+                    && !work.pre_staging_sorts()
+                    && matches!(
+                        work.levels.profile(),
+                        crate::check::rules::RuleProfile::LeanExport320
+                    )
+                    && owner.direct_sort_mismatch(work)?
+                {
+                    return Err(Stop::Judgment(Negative::RenovationSortMismatch));
+                }
+                Err(Stop::from_comparison_difference(evidence))
+            }
             (Owner::Comparison(owner), Completed::Comparison(decision)) => {
                 Ok(owner.resume_comparison(decision)?)
             }

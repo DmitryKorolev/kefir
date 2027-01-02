@@ -5,7 +5,7 @@ use crate::check::environment::nullary::RuleInputs;
 use crate::syntax::expressions::binding::{Abstraction, Binding};
 use crate::syntax::levels::{LevelId, LevelZero};
 use crate::syntax::local_context::{CheckedTy, FreeId};
-mod opened_telescope;
+pub(super) mod opened_telescope;
 mod templates;
 pub(super) use templates::{ConstructorInput, FamilyInput, Templates};
 
@@ -909,6 +909,8 @@ impl Scratch {
     ) -> Result<R, Stop> {
         let mut domains = Vec::new();
         let mut ids = Vec::new();
+        let mut outer_ids = Vec::new();
+        let mut trusted = Vec::new();
         let prepared = (|| -> Result<(), Stop> {
             let outer = self.binders[..self.parameters]
                 .iter()
@@ -919,8 +921,19 @@ impl Scratch {
                 ids.extend(outer.clone().rev().map(|b| b.id.slot()));
                 let positions = Abstraction::new(&ids, work.budget)?;
                 work.budget.grow_vec(&mut domains, n)?;
-                for (k, binder) in outer.enumerate() {
+                for (k, binder) in outer.clone().enumerate() {
                     domains.push(close_domain(work, *binder, &positions, n, k)?);
+                }
+                // Session facts for opened rule checks: the identities each
+                // shared domain was closed over, outermost first, and whether the
+                // generated type is the checked context type's own handle.
+                work.budget.grow_vec(&mut outer_ids, n)?;
+                work.budget.grow_vec(&mut trusted, n)?;
+                for binder in outer {
+                    let slot = binder.id.slot();
+                    let checked = work.context.get(slot, work.budget)?.ty();
+                    outer_ids.push(slot);
+                    trusted.push(checked == binder.generated_ty);
                 }
             }
             Ok(())
@@ -936,11 +949,20 @@ impl Scratch {
                 &RuleDomains {
                     scratch: self,
                     domains: &domains,
+                    shared: opened_telescope::Shared {
+                        domains: &domains,
+                        ids: &outer_ids,
+                        trusted: &trusted,
+                    },
                 },
             )
         })();
-        let domain_bytes = domains.capacity() as u64 * 4;
+        let domain_bytes = domains.capacity() as u64 * 4
+            + outer_ids.capacity() as u64 * 4
+            + trusted.capacity() as u64;
         drop(domains);
+        drop(outer_ids);
+        drop(trusted);
         work.budget.release(domain_bytes)?;
         result
     }
@@ -1267,6 +1289,18 @@ impl Scratch {
         scope: Scope<'_>,
         environment: &Environment,
     ) -> Result<(), Stop> {
+        self.recheck_with(work, rhs, index, None, scope, environment)
+    }
+
+    pub(super) fn recheck_with(
+        &self,
+        work: &mut Working<'_>,
+        rhs: ExprId,
+        index: usize,
+        shared: Option<opened_telescope::Shared<'_>>,
+        scope: Scope<'_>,
+        environment: &Environment,
+    ) -> Result<(), Stop> {
         let base = self.parameters + self.indices;
         let applied = application_binders(work, rhs, &self.binders[..self.parameters])?;
         let mut applied = application_binders(work, applied, &self.binders[base..])?;
@@ -1283,7 +1317,7 @@ impl Scratch {
         // Exact exported schema matching remains separate. This internal typed
         // check uses conversion only after expected itself has checked Sort.
         // No required artifact pass is omitted, and failure proves nothing.
-        if opened_telescope::check(work, rhs, applied, expected, scope, environment)?
+        if opened_telescope::check(work, rhs, applied, expected, shared, scope, environment)?
             || work.check_formation_rule(applied, expected, scope, environment)?
         {
             return Ok(());
@@ -1299,8 +1333,12 @@ impl Scratch {
 pub(super) struct RuleDomains<'a> {
     scratch: &'a Scratch,
     domains: &'a [ExprId],
+    shared: opened_telescope::Shared<'a>,
 }
 impl RuleDomains<'_> {
+    pub(super) fn shared(&self) -> opened_telescope::Shared<'_> {
+        self.shared
+    }
     pub(super) fn recursor(&self, work: &mut Working<'_>, name: NameId) -> Result<ExprId, Stop> {
         self.scratch.recursor_with_domains(work, name, self.domains)
     }

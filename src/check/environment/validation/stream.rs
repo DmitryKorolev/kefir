@@ -250,10 +250,31 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     // Only this invocation can see provisional entries. Its caller publishes a
     // result after the pending jobs succeed, or rechecks the file serially.
     let mut pending = proof_threads.map(|n| (n, super::super::frozen::Pending::default()));
+    let mut pipeline: Option<super::super::frozen::Pipeline> = None;
     let mut early: Option<super::super::frozen::Early> = None;
     let boundaries = [1u64 << 30, 2 << 30, 4 << 30, 6 << 30];
-    let [mut cut, second, third, last] = boundaries;
-    let mut next = [second, third, last].into_iter();
+    // Only the coordinator chooses the initial schedule.
+    // The final boundary remains a join even with an additional launch.
+    let [first, second, third, last] = boundaries;
+    let queued = budget.fast && budget.ordered_workers;
+    let mut cut = if budget.early_prefix {
+        first.min(256 << 20)
+    } else {
+        first
+    };
+    let mut next = budget
+        .early_prefix
+        .then_some(first)
+        .into_iter()
+        .chain([second, third, last]);
+    // Large teams on sub-GiB inputs can refill once after the byte cut.
+    // Consume the deadline exactly once even if the file length hint is stale.
+    let until = u64::from(budget.ready_until);
+    let (mut ready_until, mut refill) = if budget.early_prefix {
+        (0, until)
+    } else {
+        (until, 0)
+    };
     let mut attempted = 0u64;
     let mut rejection = None;
     let mut missing = false;
@@ -331,12 +352,33 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
                     }
                     Item::Syntax(_) => return Err(ResourceError::Invariant.failure_report()),
                 };
-                if budget.fast
-                    && budget.progress().input_bytes >= cut
+                if queued {
+                    if admission == Admission::Installed
+                        && let Some((n, jobs)) = pending.as_mut()
+                        && jobs.packet_ready(pipeline.is_some())
+                        && decoder.syntax().2.can_freeze()
+                    {
+                        if pipeline.is_none() {
+                            pipeline = Some(
+                                super::super::frozen::Pipeline::start(budget, axiom_policy, *n)
+                                    .ok_or_else(super::unsupported)?,
+                            );
+                        }
+                        pipeline
+                            .as_mut()
+                            .ok_or_else(super::unsupported)?
+                            .publish(jobs, state.proof_environment(), decoder, budget, false)
+                            .ok_or_else(super::unsupported)?;
+                    }
+                } else if budget.fast
                     && let Some((n, jobs)) = pending.as_mut()
+                    && (budget.progress().input_bytes >= cut
+                        || (budget.progress().input_bytes <= ready_until
+                            && jobs.ready(*n, budget.early_prefix)))
                     && *n >= 4
                     && decoder.syntax().2.can_freeze()
                 {
+                    ready_until = std::mem::take(&mut refill);
                     if let Some(e) = early.take() {
                         e.finish(budget).ok_or_else(super::unsupported)?;
                     }
@@ -427,7 +469,22 @@ pub(crate) fn check_with_consumer<R: Read, C: Consumer>(
     let retained_cleanup = state.retire_retention(budget);
     let stream_cleanup = stream.retire(budget);
     let cleanup = super::super::kernel::select_cleanup([retained_cleanup, stream_cleanup]).err();
-    let complete = early.is_none_or(|v| v.finish(budget).is_some());
+    // A failed publication may have consumed the tail. Never certify it
+    // by subsequently checking the now empty Pending.
+    let mut published = true;
+    if result.is_ok()
+        && cleanup.is_none()
+        && rejection.is_none()
+        && let Some(pipe) = pipeline.as_mut()
+        && let Some((_, jobs)) = pending.as_mut()
+    {
+        published = pipe
+            .publish(jobs, state.proof_environment(), decoder, budget, true)
+            .is_some();
+    }
+    let complete = early.is_none_or(|v| v.finish(budget).is_some())
+        && pipeline.is_none_or(|v| v.finish(budget).is_some())
+        && published;
     let result_cause = result.err().or_else(|| {
         if !complete {
             return Some(Mapped::Consumer(super::unsupported()));

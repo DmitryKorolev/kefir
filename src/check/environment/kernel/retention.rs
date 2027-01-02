@@ -326,6 +326,22 @@ fn inference_padding(len: usize) -> u64 {
 }
 
 impl Retention {
+    pub(in crate::check::environment) fn park(
+        &mut self,
+        b: &mut Budget,
+        allowance: u64,
+    ) -> Option<u64> {
+        self.source.retire(b).ok()?;
+        let header = self.graph.slot.capacity() as u64
+            * crate::resource::charged::bytes::<Snapshot>() as u64;
+        let footprint = header.checked_add(self.graph.slot.first().map_or(0, |s| s.reserved))?;
+        if footprint > allowance {
+            self.retire(b).ok()?;
+            return Some(0);
+        }
+        Some(footprint)
+    }
+
     pub(in crate::check::environment) fn has_published_graph(&self) -> bool {
         self.graph.published
     }
@@ -540,11 +556,12 @@ impl GraphRetention {
             k.restored_hits,
             k.expression_end,
         );
-        let mut limit = k.b.capture_limit(quota);
-        if k.levels.separated() && !k.b.large_worker {
-            limit = limit.min(64 << 20);
-        }
-        let quota = if k.restored_hits == 0 && limit > 64 << 20 {
+        let limit = k.b.capture_limit(quota);
+        let quota = if k.levels.separated() && !k.b.large_worker {
+            // Extra retention requires headroom. Preserve the historical
+            // allowance even if the worker has little free capacity.
+            k.b.prefix_capture_limit(quota)
+        } else if k.restored_hits == 0 && limit > 64 << 20 {
             let adaptive = (64 << 20) + 3 * k.dag_graph.payload_bytes();
             limit.min(quota.max(adaptive))
         } else {

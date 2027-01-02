@@ -201,16 +201,27 @@ fn match_restored_rule_type(
         return Err(ResourceError::Invariant.into());
     }
     templates.readback = true;
-    let result = work
-        .infer_at(row.rhs, ReductionPath::start(), scope, environment)
-        .and_then(|actual| {
-            if scheme::matches(work, actual.ty, row.ty)? {
-                Ok(())
-            } else {
-                // A generated-template mismatch cannot reject the input.
-                Err(Stop::Unsupported)
-            }
-        });
+    // Positive formation: generated rule checking against the
+    // supplied, already checked expected rule type. Ordinary route on refusal.
+    // `row.ty` was checked to be a type under this scope just above. A false
+    // or refused positive attempt proves nothing and takes the ordinary route.
+    let ready = Ok(());
+    let positive =
+        ready.and_then(|()| work.check_formation_rule(row.rhs, row.ty, scope, environment));
+    let result = positive.and_then(|done| {
+        if done {
+            return Ok(());
+        }
+        work.infer_at(row.rhs, ReductionPath::start(), scope, environment)
+            .and_then(|actual| {
+                if scheme::matches(work, actual.ty, row.ty)? {
+                    Ok(())
+                } else {
+                    // A generated-template mismatch cannot reject the input.
+                    Err(Stop::Unsupported)
+                }
+            })
+    });
     environment
         .stage
         .as_mut()

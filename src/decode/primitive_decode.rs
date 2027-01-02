@@ -208,12 +208,19 @@ fn canonical_u32(digits: &[u8]) -> Option<u32> {
 impl Decoder {
     // Proof-only copy. Never use this decoder to import new records.
     pub(crate) fn proof_copy(&mut self, owner: &mut Budget) -> Option<(Self, Budget)> {
+        self.copy_for_workers(owner, false)
+    }
+    pub(crate) fn copy_for_workers(
+        &mut self,
+        owner: &mut Budget,
+        sealed: bool,
+    ) -> Option<(Self, Budget)> {
         let (expressions, mut local) = self.expressions.copied(owner)?;
         let b = &mut local;
         Some((
             Self {
                 lane: Default::default(),
-                names: self.names.copied(b)?,
+                names: self.names.copied(b, sealed)?,
                 levels: self.levels.copied(b)?,
                 expressions,
                 name_gap: self.name_gap,
@@ -237,6 +244,7 @@ impl Decoder {
         b: &mut Budget,
     ) -> Result<(), ResourceError> {
         self.expressions.detach(b)?;
+        self.names.detach(b)?;
         self.expressions.discard_since(mark, b)?;
         self.levels.discard_since(levels, b)?;
         self.levels.restore_original_scope(scope);

@@ -167,7 +167,7 @@ cargo build --release --locked
 .\target\release\kefir.exe check C:\proofs\export.ndjson
 ```
 
-The `check` command is optional. Options can precede or follow the path.
+For one file, the `check` command is optional. Options can precede or follow the path.
 An explicit path takes precedence over `IN`. The JSON report goes to stdout.
 With `kefir` on your PATH, either of these commands works.
 
@@ -175,6 +175,14 @@ With `kefir` on your PATH, either of these commands works.
 kefir check path/to/export.ndjson --proof-threads=4
 kefir --proof-threads=4 path/to/export.ndjson
 ```
+
+To check several independent exports, run `kefir check a.ndjson b.ndjson`.
+Each file gets its own limits. Kefir prints one JSON report per file in
+argument order and returns the highest individual exit code.
+Up to four small files (under 8 MiB) can run together within the
+thread limit. This can raise peak memory. Use `--low-memory`,
+`--max-checker-memory` or `--proof-threads=1` to process one file
+at a time.
 
 Use `--` before a filename beginning with a dash or named `check`.
 For Lean's `lake comparator`, add this entry to the challenge configuration

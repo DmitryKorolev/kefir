@@ -534,6 +534,20 @@ impl Ordinary<'_> {
                         .completed_definition_scope(root_key, self.environment, work.budget)
                         .map_err(Stop::Resource)?
                 {
+                    super::jobs::outcome("reused");
+                    producer_key = None;
+                    return Ok(());
+                }
+                if eligible
+                    && let Some(jobs) = pending.as_deref_mut()
+                    && jobs.prepare
+                    && matches!(request.kind, Kind::Theorem | Kind::Definition)
+                    && request.safety == Safety::Safe
+                    && request.all == [request.name]
+                    && request.value.is_some()
+                {
+                    jobs.submit(self.environment, work, expression_end, ordinal, request)
+                        .map_err(Stop::Resource)?;
                     producer_key = None;
                     return Ok(());
                 }
@@ -541,7 +555,10 @@ impl Ordinary<'_> {
                 work.check_input_scope_with_summary(
                     request.parameters,
                     &originals,
-                    pending.as_deref_mut().map(|p| &mut p.scope_summary),
+                    pending
+                        .as_deref_mut()
+                        .filter(|p| !p.prepare)
+                        .map(|p| &mut p.scope_summary),
                 )?;
                 // Isolated value-kernel trial: a completed positive check
                 // replaces the ordinary route; anything else falls through
@@ -553,6 +570,7 @@ impl Ordinary<'_> {
                         .lookup(root_key, self.environment, work.budget)
                         .map_err(Stop::Resource)?
                     {
+                        super::jobs::outcome("reused");
                         producer_key = None; // a reused judgment is never a new producer
                         // Only the repeated typing obligations of this same kind are discharged.
                         // Session cleanup and all publication checks below

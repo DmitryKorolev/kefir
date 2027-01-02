@@ -1,6 +1,7 @@
 //! Structured names: raw handles, exact canonical ids and flat payloads.
 //! Canonical identity is name equality only, never declaration installation or
 //! level-scope authority. Every handle and ledger belongs to one originating run.
+use super::shared::Shared;
 use crate::resource::{Budget, ResourceError, STRUCTURE_DEPTH};
 use crate::syntax::levels::{LevelNames, NameId, NameSummary, OrderedLevelNames};
 use std::cmp::Ordering;
@@ -46,9 +47,6 @@ struct Name {
     depth_tag: u32,
     prefix: u32,
     canonical: u32,
-    // Non-root canonical parents own their first child directly. Under
-    // reverse suffix removal it outlives all its siblings.
-    first: u32,
     offset: u32,
     len: u32,
 }
@@ -61,7 +59,7 @@ impl Name {
         self.depth_tag >> 2
     }
 }
-const _: () = assert!(size_of::<Name>() == 24);
+const _: () = assert!(size_of::<Name>() == 20);
 
 #[derive(Clone, Copy, Default)]
 // The hash can be four-byte aligned. Always copy it by value, including
@@ -82,8 +80,9 @@ const _: () = assert!(size_of::<Entry>() == 12);
 /// retired; dropping Names is not permission to reuse that ledger's live count.
 pub(crate) struct Names<'a> {
     prefix: Option<(&'a Names<'a>, usize)>,
-    nodes: Vec<Name>,
-    bytes: Vec<u8>,
+    nodes: Shared<Name>,
+    first: Vec<u32>,
+    bytes: Shared<u8>,
     entries: Vec<Entry>,
     unique: usize,
 }
@@ -99,8 +98,9 @@ impl<'a> TryFrom<(&'a Names<'a>, usize)> for Names<'a> {
         let owner = names.prefix.map_or(names, |(source, _)| source);
         Ok(Self {
             prefix: Some((owner, end)),
-            nodes: Vec::new(),
-            bytes: Vec::new(),
+            nodes: Shared::default(),
+            first: Vec::new(),
+            bytes: Shared::default(),
             entries: Vec::new(),
             unique: 0,
         })
@@ -173,7 +173,23 @@ impl<'a> Names<'a> {
         };
         b.charge_work(bytes.len() as u64 + 1)?;
         let prefix = self.get(prefix)?.canonical;
-        let first = self.nodes[prefix as usize].first;
+        if self.first.is_empty() {
+            // A sealed original prefix has no mutable child index. Only
+            // the first canonical spelling may satisfy the lookup. Resolve
+            // its parent canonically, as in the writer's append path.
+            // Charge the full read span before entering this cold scan.
+            b.charge_work(self.nodes.len() as u64)?;
+            for (i, node) in self.nodes.iter().enumerate().skip(1) {
+                if node.canonical as usize == i
+                    && self.get(NameId(node.prefix))?.canonical == prefix
+                    && self.same_child(node.canonical, tag, bytes, b)?
+                {
+                    return Ok(Some(NameId(node.canonical)));
+                }
+            }
+            return Ok(None);
+        }
+        let first = self.first[prefix as usize];
         if first != 0 && self.same_child(first, tag, bytes, b)? {
             return Ok(Some(NameId(first)));
         }
@@ -205,7 +221,7 @@ impl<'a> Names<'a> {
         b: &mut Budget,
     ) -> Result<(), ResourceError> {
         b.charge_work(1)?;
-        if self.prefix.is_some() || end == 0 || end > self.nodes.len() {
+        if self.prefix.is_some() || self.first.is_empty() || end == 0 || end > self.nodes.len() {
             return Err(ResourceError::Invariant);
         }
         while self.nodes.len() > end {
@@ -217,8 +233,8 @@ impl<'a> Names<'a> {
                 // descendant of this first representative. Its prefix survives.
                 let prefix = self.get(NameId(n.prefix))?.canonical;
                 b.charge_work(n.len as u64 + 1)?;
-                if self.nodes[prefix as usize].first as usize == id {
-                    self.nodes[prefix as usize].first = 0;
+                if self.first[prefix as usize] as usize == id {
+                    self.first[prefix as usize] = 0;
                 } else {
                     let hash = Self::hash(prefix, n.tag(), self.payload(n));
                     let slot = self.position(hash, prefix, n.tag(), self.payload(n), b)?;
@@ -231,6 +247,7 @@ impl<'a> Names<'a> {
             }
             self.bytes.truncate(n.offset as usize);
             self.nodes.pop();
+            self.first.pop();
         }
         Ok(())
     }
@@ -311,14 +328,61 @@ impl<'a> Names<'a> {
             _ => return Err(ResourceError::Invariant),
         })
     }
-    pub(crate) fn copied(&self, b: &mut Budget) -> Option<Names<'static>> {
+    pub(crate) fn detach(&mut self, b: &mut Budget) -> Result<(), ResourceError> {
+        self.nodes.detach(b)?;
+        self.bytes.detach(b)?;
+        if self.first.is_empty() {
+            let end = self.nodes.len();
+            b.charge_work(end as u64)?;
+            b.grow_vec(&mut self.first, end)?;
+            self.first.resize(end, 0);
+            for slot in 1..end {
+                let node = self.nodes[slot];
+                if node.canonical as usize != slot {
+                    continue;
+                }
+                let parent = self.get(NameId(node.prefix))?.canonical;
+                if parent != 0 && self.first[parent as usize] == 0 {
+                    self.first[parent as usize] = slot as u32;
+                    continue;
+                }
+                if self.unique + 1 > self.entries.len() / 4 * 3 {
+                    self.grow_index(b)?;
+                }
+                b.charge_work(1 + u64::from(node.len))?;
+                let hash = Self::hash(parent, node.tag(), self.payload(node));
+                let bucket = self.position(hash, parent, node.tag(), self.payload(node), b)?;
+                if self.entries[bucket].hash != 0 {
+                    return Err(ResourceError::Invariant);
+                }
+                self.entries[bucket] = Entry {
+                    hash,
+                    name: slot as u32,
+                };
+                self.unique += 1;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn copied(&mut self, b: &mut Budget, sealed: bool) -> Option<Names<'static>> {
         if self.prefix.is_some() {
             return None;
         }
+        if sealed {
+            return Some(Names {
+                prefix: None,
+                nodes: self.nodes.freeze(b)?,
+                bytes: self.bytes.freeze(b)?,
+                first: Vec::new(),
+                entries: Vec::new(),
+                unique: 0,
+            });
+        }
         Some(Names {
             prefix: None,
-            nodes: b.copy_prefix(&self.nodes)?,
-            bytes: b.copy_prefix(&self.bytes)?,
+            nodes: self.nodes.freeze(b)?,
+            first: b.copy_prefix(&self.first)?,
+            bytes: self.bytes.freeze(b)?,
             entries: b.copy_prefix(&self.entries)?,
             unique: self.unique,
         })
@@ -328,9 +392,13 @@ impl<'a> Names<'a> {
         let mut nodes = Vec::new();
         b.grow_vec(&mut nodes, 1)?;
         nodes.push(Name::default());
+        let mut first = Vec::new();
+        b.grow_vec(&mut first, 1)?;
+        first.push(0);
         Ok(Self {
-            nodes,
-            bytes: Vec::new(),
+            nodes: nodes.into(),
+            first,
+            bytes: Shared::default(),
             entries: Vec::new(),
             unique: 0,
             prefix: None,
@@ -472,7 +540,7 @@ impl<'a> Names<'a> {
         component: Component<'_>,
         b: &mut Budget,
     ) -> Result<NameId, NameError> {
-        if self.prefix.is_some() {
+        if self.prefix.is_some() || self.first.is_empty() {
             return Err(ResourceError::Invariant.into());
         }
         let (tag, bytes) = match component {
@@ -508,7 +576,7 @@ impl<'a> Names<'a> {
         let slot = crate::resource::traced!("names.slot_limit", self.nodes.len(), {
             u32::try_from(self.nodes.len()).map_err(|_| ResourceError::Storage)
         })?;
-        let first = self.nodes[p.canonical as usize].first;
+        let first = self.first[p.canonical as usize];
         let (canonical, bucket) = if p.canonical != 0 && first == 0 {
             (slot, None)
         } else if first != 0 && self.same_child(first, tag, bytes, b)? {
@@ -534,16 +602,17 @@ impl<'a> Names<'a> {
             .len()
             .checked_add(1)
             .ok_or(ResourceError::Counter)?;
-        b.grow_vec(&mut self.nodes, required)?;
-        b.grow_vec(&mut self.bytes, end)?;
+        self.nodes.grow(b, required)?;
+        b.grow_vec(&mut self.first, required)?;
+        self.bytes.grow(b, end)?;
 
         let offset = self.bytes.len() as u32;
         self.bytes.extend_from_slice(bytes);
+        self.first.push(0);
         self.nodes.push(Name {
             depth_tag: (depth << 2) | tag,
             prefix: prefix.0,
             canonical,
-            first: 0,
             offset,
             len,
         });
@@ -552,7 +621,7 @@ impl<'a> Names<'a> {
             self.entries[position] = Entry { hash, name: slot };
             self.unique += 1;
         } else if canonical == slot {
-            self.nodes[p.canonical as usize].first = slot;
+            self.first[p.canonical as usize] = slot;
         }
         Ok(NameId(slot))
     }
@@ -667,7 +736,7 @@ fn release<T: Copy + crate::resource::charged::Charged>(
 // Fixes logical slot sizes across layouts. Growth, rollback
 // and release all use this same ledger. Physical sizes are pinned above.
 impl crate::resource::charged::Charged for Name {
-    const BYTES: usize = 24;
+    const BYTES: usize = 20;
 }
 impl crate::resource::charged::Charged for Entry {
     const BYTES: usize = 16;

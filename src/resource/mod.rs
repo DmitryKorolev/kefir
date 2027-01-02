@@ -148,6 +148,9 @@ pub(crate) struct Budget {
     work_limit: u64,
     storage_limit: u64,
     pub(crate) fast: bool,
+    pub(crate) ready_until: u32,
+    pub(crate) early_prefix: bool,
+    pub(crate) ordered_workers: bool,
     pub(crate) large_worker: bool,
     snapshot: Snapshot,
     progress: Progress,
@@ -171,6 +174,9 @@ impl Budget {
             work_limit,
             storage_limit,
             fast: false,
+            ready_until: 0,
+            early_prefix: false,
+            ordered_workers: false,
             large_worker: false,
             snapshot: Snapshot::default(),
             progress: Progress::default(),
@@ -195,6 +201,10 @@ impl Budget {
 
     // Retention is optional. The baseline remains available near exhaustion.
     // No capacity is reserved here. Workers use their own remaining share.
+    pub(crate) fn prefix_capture_limit(&self, baseline: u64) -> u64 {
+        self.capture_limit(baseline.min(64 << 20)).min(192 << 20)
+    }
+
     pub(crate) fn capture_limit(&self, baseline: u64) -> u64 {
         if !self.fast {
             return baseline;

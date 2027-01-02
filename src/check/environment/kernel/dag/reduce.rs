@@ -708,6 +708,10 @@ impl Dag<'_, '_, '_> {
         let Some((_, z, s)) = self.k.nat_ctors()? else {
             return Ok(None);
         };
+        if let Node::Small(lo, hi) = self.node(x) {
+            self.k.step()?;
+            return Ok(Some(u64::from(lo) | (u64::from(hi) << 32)));
+        }
         let mut v = x;
         let mut n = 0u64;
         loop {
@@ -741,10 +745,15 @@ impl Dag<'_, '_, '_> {
         if matches!(self.node(b), Node::Var(..)) {
             return Ok(None);
         }
-        let Some(x) = self.small_operand(self.arg(args, 0))? else {
+        let a = self.arg(args, 0);
+        let Some(x) = self.small_operand(a)? else {
             return Ok(None);
         };
-        let Some(y) = self.small_operand(b)? else {
+        let y = if a == b {
+            x
+        } else if let Some(y) = self.small_operand(b)? {
+            y
+        } else {
             return Ok(None);
         };
         if let Some(op) = op {

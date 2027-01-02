@@ -131,6 +131,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
         if self.nat_fold_nesting >= RECOVERY_NESTING && self.recovering_fold {
             return Err(KErr::Abort);
         }
+        // A materialized literal is already its own head. Keep the
+        // admission above, and avoid entering the reducer just to find it.
+        if let Val::Nat(n) = self.vals[v as usize] {
+            return Ok(Some(n));
+        }
         let saved = self.nat_fold_nesting;
         self.nat_fold_nesting = saved.saturating_add(1);
         let w = self.whnf(v);
@@ -474,11 +479,11 @@ impl<'e, 'w> Kernel<'e, 'w> {
         op: Option<Operation>,
         pred: Option<bool>,
     ) -> R<Option<u32>> {
-        let Some(args) = self.spine_args_opt(spine)? else {
+        let tip = self.cells.get(spine);
+        debug_assert_eq!(tip.len, 2);
+        let (Some(a), Some(c)) = (self.arg_item(tip.prev), self.arg_item(spine)) else {
             return Ok(None);
         };
-        let (a, c) = (args[0], args[1]);
-        self.recycle(args)?;
         // The caller has authenticated this Boolean predicate. Unknown
         // shape or overlapping intervals still require the literal path.
         if let Some(equality) = pred
@@ -494,7 +499,10 @@ impl<'e, 'w> Kernel<'e, 'w> {
         // One ≤ n needs only zero versus successor. This is not a claim
         // about strictness of any intervening operation. Suppress only
         // optional recovery and restore the ambient hint before any exit.
-        let rhs = if pred == Some(false) && matches!(nat_literal(&self.nats, x), NatLit::Small(1)) {
+        let rhs = if a == c {
+            // This exact value already reduced to an immutable literal.
+            Ok(Some(x))
+        } else if pred == Some(false) && matches!(nat_literal(&self.nats, x), NatLit::Small(1)) {
             let saved = self.testing_nonzero;
             self.testing_nonzero = true;
             let result = self.nat_value_in(c, lazy);

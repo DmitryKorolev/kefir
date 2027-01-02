@@ -65,7 +65,10 @@ impl Consumer for State {
         axiom_policy: crate::AxiomPolicy,
         pending: Option<&mut super::super::frozen::Pending>,
     ) -> Result<Admission, FailureReport> {
-        self.check_pending(request, ordinal, decoder, budget, axiom_policy, pending)
+        let mark = super::super::jobs::begin();
+        let result = self.check_pending(request, ordinal, decoder, budget, axiom_policy, pending);
+        attempt(mark, ordinal, "ordinary", result.is_ok());
+        result
     }
     fn inductive(
         &mut self,
@@ -74,7 +77,10 @@ impl Consumer for State {
         decoder: &mut Decoder,
         budget: &mut Budget,
     ) -> Result<Admission, FailureReport> {
-        self.check_inductive(request, ordinal, decoder, budget)
+        let mark = super::super::jobs::begin();
+        let result = self.check_inductive(request, ordinal, decoder, budget);
+        attempt(mark, ordinal, "inductive", result.is_ok());
+        result
     }
     fn quotient(
         &mut self,
@@ -83,7 +89,10 @@ impl Consumer for State {
         decoder: &mut Decoder,
         budget: &mut Budget,
     ) -> Result<Admission, FailureReport> {
-        self.check_quotient(request, ordinal, decoder, budget)
+        let mark = super::super::jobs::begin();
+        let result = self.check_quotient(request, ordinal, decoder, budget);
+        attempt(mark, ordinal, "quotient", result.is_ok());
+        result
     }
     fn checked(&self) -> u64 {
         self.checked
@@ -100,4 +109,12 @@ impl Consumer for State {
     fn retire(self, budget: &mut Budget) -> Result<(), ResourceError> {
         State::retire(self, budget)
     }
+}
+
+/// Timing marker only: the disposition is read after the verdict
+/// and never returned to checking.
+fn attempt(mark: super::super::jobs::Mark, ordinal: u64, phase: &'static str, ok: bool) {
+    use super::super::jobs;
+    let disposition = jobs::take_outcome().unwrap_or(if ok { "checked" } else { "stopped" });
+    jobs::attempt(mark, ordinal, phase, disposition);
 }

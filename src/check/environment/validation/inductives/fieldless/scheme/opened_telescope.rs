@@ -1,6 +1,21 @@
 //! Check closed generated telescopes under injective renaming in signature-only staging.
 use super::*;
 
+/// Facts fixed for one `with_rule_domains` session: the closed prefix domains
+/// shared by every generated rule, the session binders they were closed over
+/// (outermost first), and whether each binder's generated type is the same
+/// handle as its checked context type. They are syntactic and local-context
+/// facts: the binders stay entered and the handles stay live for the whole
+/// session, so they hold across the session's signature staging and per-recursor
+/// universe scopes. Borrowed from session-local storage; never stored beyond it.
+/// Tests may opt in to re-verifying each skip; charges are otherwise unchanged.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Shared<'a> {
+    pub(in super::super) domains: &'a [ExprId],
+    pub(in super::super) ids: &'a [u32],
+    pub(in super::super) trusted: &'a [bool],
+}
+
 #[derive(Clone, Copy)]
 enum Query {
     Rule(ExprId),
@@ -9,17 +24,20 @@ enum Query {
 
 // These IDs are innermost first, matching Binding::Instantiate. The bound
 // limits only this query; ordinary formation and applied checking stay available.
+// 256 covers every generated rule on the standing inputs (the largest nested
+// block, Cutsat.EqCnstr, needs about 100); wider rules take the ordinary route.
+const ARITY: usize = 256;
 struct Assumptions {
-    args: [ExprId; 64],
-    ids: [u32; 64],
+    args: [ExprId; ARITY],
+    ids: [u32; ARITY],
     len: usize,
 }
 
 impl Assumptions {
     fn new(root: ExprId) -> Self {
         Self {
-            args: [root; 64],
-            ids: [0; 64],
+            args: [root; ARITY],
+            ids: [0; ARITY],
             len: 0,
         }
     }
@@ -51,11 +69,19 @@ fn query(
     mut head: ExprId,
     bindings: &Assumptions,
     query: Query,
+    shared: Option<Shared<'_>>,
     scope: Scope<'_>,
     environment: &Environment,
 ) -> Result<bool, Stop> {
     let args = &bindings.args[..bindings.len];
     let ids = &bindings.ids[..bindings.len];
+    // The outermost arguments are exactly the session binders, so a shared
+    // domain instantiated here is the binder's generated type (close_domain
+    // abstracted precisely these identities, innermost first).
+    let shared = shared.filter(|s| {
+        let m = s.ids.len().min(ids.len());
+        (0..m).all(|j| ids[ids.len() - 1 - j] == s.ids[j])
+    });
     let expressions = work.expressions.watermark();
     let levels = work.levels.len();
     // Binding and schema matching keep their scratch local; formation_check
@@ -84,6 +110,23 @@ fn query(
                 | (Query::RecursorType, ExprKind::Pi(_, dom, body, _)) => (dom, body),
                 _ => return Ok(false),
             };
+            let outer = args.len() - 1 - i;
+            if let Some(s) = shared
+                && outer < s.ids.len()
+                && s.domains.get(outer) == Some(&dom)
+                && s.trusted.get(outer) == Some(&true)
+            {
+                // Invariant: `with_rule_domains` produced this
+                // handle by abstracting the binder's generated type over exactly
+                // the session identities `s.ids[..outer]`, innermost first, and
+                // the filter above established that `args[i + 1..]` are those
+                // identities. Instantiation inverts abstraction, so the opened
+                // domain is the generated type, which `trusted` records to be the
+                // checked context type of `ids[i]` itself. Tests that opt in
+                // recompute the skipped comparison and require it to hold.
+                head = body;
+                continue;
+            }
             let opened = if work.expressions.get(dom, work.budget)?.loose_range() == 0 {
                 dom
             } else {
@@ -135,6 +178,7 @@ pub(super) fn check(
     rhs: ExprId,
     applied: ExprId,
     expected: ExprId,
+    shared: Option<Shared<'_>>,
     scope: Scope<'_>,
     environment: &Environment,
 ) -> Result<bool, Stop> {
@@ -164,6 +208,7 @@ pub(super) fn check(
         rhs,
         &bindings,
         Query::Rule(expected),
+        shared,
         scope,
         environment,
     )?;
@@ -206,6 +251,7 @@ impl Scratch {
             root,
             &bindings,
             Query::RecursorType,
+            None,
             scope,
             environment,
         )?;

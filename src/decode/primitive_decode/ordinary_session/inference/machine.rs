@@ -1003,6 +1003,33 @@ impl Machine {
         self.response = Some(Response::Head(head));
         Ok(())
     }
+    // Only AppArgument and LetValue issue this demand. Never infer the
+    // argument again after abandoning its local context. A nested sort
+    // difference cannot certify inequality of the two enclosing types.
+    pub(super) fn direct_sort_mismatch(&self, work: &mut Working<'_>) -> Result<bool, Stop> {
+        if self.observation || self.failure.is_some() || self.response.is_some() {
+            return Err(ResourceError::Invariant.into());
+        }
+        let Some(Demand::Comparison { left, right, .. }) = self.request else {
+            return Err(ResourceError::Invariant.into());
+        };
+        let kind = |id, b: &mut Budget| {
+            work.expressions
+                .get(id, b)?
+                .kind(work.expressions, work.levels, b)
+        };
+        let (ExprKind::Sort(a), ExprKind::Sort(b)) =
+            (kind(left, work.budget)?, kind(right, work.budget)?)
+        else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            work.levels
+                .with_helpers(work.names, work.budget, |h| h.compare_universes(a, b))?,
+            crate::syntax::levels::UniverseComparison::NotEqual
+        ))
+    }
+
     pub(super) fn resume_comparison(&mut self, path: ReductionPath) -> Result<(), Stop> {
         if let Some(error) = self.failure {
             return Err(error);

@@ -111,7 +111,7 @@ impl<'r, 'd, R: Read, E: Copy> Stream<'r, 'd, R, E> {
         std::num::NonZeroU64::new(record)
     }
     /// Production and decoder-bench ignore syntax callbacks. Consume only
-    /// eligible applications and binders here; every other record still reaches next().
+    /// eligible dense syntax here. Every other record still reaches next().
     pub(crate) fn next_ignoring_syntax(
         &mut self,
         b: &mut Budget,
